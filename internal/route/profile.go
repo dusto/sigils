@@ -96,7 +96,7 @@ func (h *Handler) ProfileDelete(ctx context.Context, input *ProfilePatchDelete) 
 	}
 
 	if err := h.query.DeleteProfile(ctx, input.Id); err != nil {
-		return nil, huma.Error500InternalServerError(fmt.Sprintf("Could not delete profile %i", input.Id), err)
+		return nil, huma.Error500InternalServerError(fmt.Sprintf("Could not delete profile %d", input.Id), err)
 	}
 
 	return nil, nil

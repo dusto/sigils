@@ -1,0 +1,223 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: build & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: build
+        run: go build ./...
+      - name: vet
+        run: go vet ./...
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: test
+        run: go test -race ./...
+      - name: verify CGO-free static cross-builds
+        run: |
+          if grep -q 'github.com/mattn/go-sqlite3' go.mod; then
+            echo "Legacy CGO sqlite3 dependency still present; skipping CGO_ENABLED=0 cross-build check."
+            exit 0
+          fi
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/sigils-linux-amd64 .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/sigils-darwin-arm64 .
+          rm -f /tmp/sigils-linux-amd64 /tmp/sigils-darwin-arm64
+      - name: test standalone plugin modules
+        run: |
+          shopt -s nullglob
+          for mod in plugins/*/go.mod; do
+            dir=$(dirname "$mod")
+            echo "::group::test $dir"
+            (cd "$dir" && CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./...)
+            echo "::endgroup::"
+          done
+
+  lint:
+    name: golangci-lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: detect legacy v1 baseline
+        id: mode
+        run: |
+          if grep -q 'github.com/danielgtaylor/huma/v2' go.mod; then
+            echo "legacy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "legacy=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: golangci-lint (full)
+        if: steps.mode.outputs.legacy == 'false'
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.16.0
+      - name: golangci-lint (new issues on v1 baseline PR)
+        if: steps.mode.outputs.legacy == 'true' && github.event_name == 'pull_request'
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.16.0
+          only-new-issues: true
+      - name: golangci-lint (new issues on v1 baseline push)
+        if: steps.mode.outputs.legacy == 'true' && github.event_name == 'push'
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.16.0
+          args: --new-from-rev=${{ github.event.before }}
+      - name: golangci-lint standalone plugin modules
+        if: steps.mode.outputs.legacy == 'false'
+        run: |
+          shopt -s nullglob
+          for mod in plugins/*/go.mod; do
+            dir=$(dirname "$mod")
+            echo "::group::lint $dir"
+            (cd "$dir" && golangci-lint run --config ../../.golangci.yml)
+            echo "::endgroup::"
+          done
+
+  verify:
+    name: verify ADRs, specs & boundaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: verify ADR index
+        run: |
+          if [ -x scripts/gen-adr-index.sh ] && [ -d docs/adr ]; then
+            scripts/gen-adr-index.sh docs/adr --check
+          else
+            echo "No ADR index script present; skipping."
+          fi
+      - name: verify ADR references
+        run: |
+          if [ -x scripts/check-adr-refs.sh ]; then
+            scripts/check-adr-refs.sh .
+          else
+            echo "No ADR ref checker present; skipping."
+          fi
+      - name: verify core module boundary (no provider or Temporal SDKs)
+        run: |
+          if grep -Ei 'go\.temporal\.io|gophercloud|aws-sdk-go|azure-sdk-for-go|nautobot|netbox' go.mod; then
+            echo "::error::External provider or Temporal SDK imported in Sigils core go.mod"
+            exit 1
+          fi
+
+  proto:
+    name: protobuf lint, breaking & codegen
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: check protobuf presence
+        id: proto
+        run: |
+          if [ -f buf.yaml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "No buf.yaml present; skipping protobuf checks."
+          fi
+      - name: set up buf
+        if: steps.proto.outputs.present == 'true'
+        uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+      - name: buf lint
+        if: steps.proto.outputs.present == 'true'
+        run: buf lint
+      - name: buf breaking
+        if: >-
+          steps.proto.outputs.present == 'true' &&
+          !contains(github.event.pull_request.labels.*.name, 'buf skip breaking')
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_REF="$PR_BASE_SHA"
+          else
+            BASE_REF="$PUSH_BEFORE_SHA"
+          fi
+          if [ -z "$BASE_REF" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then
+            echo "No base commit available; skipping buf breaking."
+            exit 0
+          fi
+          if ! git cat-file -e "${BASE_REF}:buf.yaml" 2>/dev/null; then
+            echo "Base ref ${BASE_REF} has no buf.yaml yet; skipping initial buf breaking check."
+            exit 0
+          fi
+          buf breaking --against ".git#ref=${BASE_REF}"
+      - name: set up Go for protobuf codegen drift check
+        if: steps.proto.outputs.present == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: check protobuf codegen drift
+        if: steps.proto.outputs.present == 'true'
+        run: |
+          if [ ! -f buf.gen.yaml ]; then
+            echo "No buf.gen.yaml present; skipping codegen drift check."
+            exit 0
+          fi
+          PROTOBUF_VER=$(go list -m -f '{{.Version}}' google.golang.org/protobuf)
+          CONNECT_VER=$(go list -m -f '{{.Version}}' connectrpc.com/connect)
+          go install "google.golang.org/protobuf/cmd/protoc-gen-go@${PROTOBUF_VER}"
+          go install "connectrpc.com/connect/cmd/protoc-gen-connect-go@${CONNECT_VER}"
+          buf generate
+          git diff --exit-code gen/
+
+  goreleaser-check:
+    name: goreleaser config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          install-only: true
+      - run: goreleaser check
+
+  scripts-test:
+    name: release scripts unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: run python script tests
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+
+  pr-title:
+    name: conventional PR title
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@v5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

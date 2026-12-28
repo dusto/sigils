@@ -1,64 +1,100 @@
-name: Publish Docker Image
+name: release
 
+# Builds and publishes a GitHub Release with GoReleaser, builds and pushes the
+# multi-arch sigils OCI image to GHCR, and emits GitHub Artifact Attestations
+# for archives, checksums.txt, and the OCI manifest digest. Fires on v* tag
+# pushes or manual workflow_dispatch on an existing v* tag ref.
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch: {}
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+permissions:
+  contents: read
 
 jobs:
-  build-and-push-registry:
+  goreleaser:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release + upload assets
+      id-token: write # OIDC token for provenance attestation
+      attestations: write # publish GitHub Artifact Attestations
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history + tags for the changelog and version
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Verify release tag
+        id: tag
+        run: python3 .github/scripts/verify_release_tag.py
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Attest release archives and checksums
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/sigils_*.tar.gz
+            dist/checksums.txt
 
+  container-image:
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
-      attestations: write
-      id-token: write
-
+      packages: write # push ghcr.io/dusto/sigils
+      id-token: write # OIDC token for provenance attestation
+      attestations: write # publish GitHub Artifact Attestations
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: "Log into to GHCR"
-        uses: docker/login-action@65b78e6e13532edd9afa3aa52ac7964289d1a9c1
+      - uses: actions/checkout@v4
         with:
-          registry: ${{ env.REGISTRY }}
+          fetch-depth: 0
+      - name: Verify release tag
+        id: tag
+        run: python3 .github/scripts/verify_release_tag.py
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata (tags, labels) for Docker
+      - name: Extract OCI metadata
         id: meta
-        uses: docker/metadata-action@9ec57ed1fcdbf14dcef7dfbe97b2010124a938b7
+        uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
           tags: |
-            type=ref,event=tag
-            type=semver,pattern={{version}}
-
-      - name: Read Version file
-        id: getversion
-        run: echo "::set-output name=version::$(cat version)"
-
-      - name: Build and push Docker image
+            type=raw,value=${{ steps.tag.outputs.tag }}
+            type=semver,pattern=v{{major}}.{{minor}}
+      - name: Build and push sigils OCI image
         id: push
-        uses: docker/build-push-action@f2a1d5e99d037542a71f64918e516c093c6f3fc4
+        uses: docker/build-push-action@v7
         with:
           context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
           push: true
-          build-args: |
-            VERSION=${{ steps.getversion.outputs.version }}
-            GIT_COMMIT_SHA=${{ github.sha }}
-            GIT_REF=${{ github.ref_name }}
-            GIT_BUILD=${{ github.run_number }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-
-      - name: Generate artifact attestation
-        uses: actions/attest-build-provenance@v2
+          build-args: |
+            VERSION=${{ steps.tag.outputs.tag }}
+            GIT_COMMIT_SHA=${{ github.sha }}
+            GIT_REF=${{ steps.tag.outputs.tag }}
+            GIT_BUILD=${{ github.run_number }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Attest sigils OCI image
+        uses: actions/attest-build-provenance@v4
         with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME}}
+          subject-name: ghcr.io/${{ github.repository }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true

@@ -1,0 +1,51 @@
+# GoReleaser config for the sigils release pipeline. Builds static sigils
+# binaries for Linux and macOS with version metadata stamped into
+# internal/version. Validate locally with `goreleaser check`; a release runs
+# in .github/workflows/release.yml on a v* tag.
+version: 2
+
+project_name: sigils
+
+before:
+  hooks:
+    - go mod download
+
+builds:
+  - id: sigils
+    main: .
+    binary: sigils
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+    ldflags:
+      - -s -w
+      - -X github.com/dusto/sigils/internal/version.Version={{ .Tag }}
+      - -X github.com/dusto/sigils/internal/version.GIT_COMMIT={{ .ShortCommit }}
+      - -X github.com/dusto/sigils/internal/version.GIT_BRANCH={{ .Branch }}
+      - -X github.com/dusto/sigils/internal/version.GIT_BUILD={{ .Commit }}
+
+archives:
+  - id: default
+    ids: [sigils]
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  use: github
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "^ci:"
+      - "merge conflict"
+      - "^Merge "
+
+release:
+  # A pre-1.0 tag (v0.x) or one with a -rc/-beta suffix is marked prerelease.
+  prerelease: auto

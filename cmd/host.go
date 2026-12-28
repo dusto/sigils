@@ -148,7 +148,7 @@ func (c *Cmd) host() *cobra.Command {
 			}
 			rep, err := client.GetHost(ctx, uuid.MustParse(hopts.Uuid))
 			if err != nil {
-				fmt.Printf("Failed to get host", err)
+				fmt.Printf("Failed to get host: %v\n", err)
 				os.Exit(1)
 			}
 
