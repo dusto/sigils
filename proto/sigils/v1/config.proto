@@ -1,0 +1,61 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+message ProvenanceEntry {
+  int32 stage = 1;
+  string stage_name = 2;
+  string binding_id = 3;
+  string patch_id = 4;
+  string patch_name = 5;
+  string scope_kind = 6;
+  int32 priority = 7;
+}
+
+message RenderBootstrapConfigRequest {
+  string cluster_id = 1;
+  string role = 2;
+  map<string, string> coarse_labels = 3;
+  string topology_node_id = 4;
+}
+
+message RenderBootstrapConfigResponse {
+  bytes yaml = 1;
+  string desired_config_hash = 2;
+  string schematic_id = 3;
+  string installer_image = 4;
+  repeated ProvenanceEntry provenance = 5;
+  repeated string warnings = 6;
+}
+
+message RenderMachineConfigRequest {
+  string machine_id = 1;
+}
+
+message RenderMachineConfigResponse {
+  bytes yaml = 1;
+  string desired_config_hash = 2;
+  map<string, string> effective_labels = 3;
+  map<string, string> k8s_labels = 4;
+  string schematic_id = 5;
+  string installer_image = 6;
+  repeated ProvenanceEntry provenance = 7;
+  repeated string warnings = 8;
+}
+
+message DiffMachineConfigRequest {
+  string machine_id = 1;
+}
+
+message DiffMachineConfigResponse {
+  string desired_config_hash = 1;
+  string applied_config_hash = 2;
+  bool in_sync = 3;
+  string diff = 4;
+}
+
+service ConfigService {
+  rpc RenderBootstrapConfig(RenderBootstrapConfigRequest) returns (RenderBootstrapConfigResponse);
+  rpc RenderMachineConfig(RenderMachineConfigRequest) returns (RenderMachineConfigResponse);
+  rpc DiffMachineConfig(DiffMachineConfigRequest) returns (DiffMachineConfigResponse);
+}

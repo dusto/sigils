@@ -1,10 +1,9 @@
 package main
 
 import (
-	_ "embed"
 	"log/slog"
+	"os"
 
-	"github.com/go-chi/httplog/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 
@@ -12,29 +11,23 @@ import (
 	"github.com/dusto/sigils/internal/version"
 )
 
-//go:embed schema.sql
-var backendDDL string
-
 func main() {
 	registry := prometheus.NewRegistry()
-	prometheus.NewRegistry()
 	registry.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{
 			Namespace:    "sigils",
 			ReportErrors: true,
-		}))
+		}),
+	)
 
-	logger := httplog.NewLogger("sigils", httplog.Options{
-		JSON:           true,
-		LogLevel:       slog.LevelDebug,
-		RequestHeaders: true,
-		Tags: map[string]string{
-			"version": version.Version,
-			"env":     "prod",
-		},
-	})
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})).With(
+		"service", "sigils",
+		"version", version.Version,
+	)
 
-	cli := cmd.NewCmd(logger, registry, backendDDL)
-	cli.Cli.Execute()
+	root := cmd.NewRoot(logger, registry)
+	if err := root.Execute(); err != nil {
+		os.Exit(1)
+	}
 }

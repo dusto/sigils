@@ -1,0 +1,152 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message Patch {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  string format = 4;
+  string render_mode = 5;
+  string stage = 6;
+  string content = 7;
+  google.protobuf.Timestamp created_at = 8;
+  google.protobuf.Timestamp updated_at = 9;
+}
+
+message PatchBinding {
+  string id = 1;
+  string patch_id = 2;
+  string scope_kind = 3;
+  string cluster_id = 4;
+  string topology_node_id = 5;
+  bool include_descendants = 6;
+  map<string, string> selector = 7;
+  string pool_id = 8;
+  string machine_id = 9;
+  string target_role = 10;
+  int32 priority = 11;
+  google.protobuf.Timestamp created_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+}
+
+message CreatePatchRequest {
+  string name = 1;
+  string description = 2;
+  string format = 3;
+  string render_mode = 4;
+  string stage = 5;
+  string content = 6;
+}
+
+message CreatePatchResponse {
+  Patch patch = 1;
+}
+
+message GetPatchRequest {
+  string id = 1;
+  string name = 2;
+}
+
+message GetPatchResponse {
+  Patch patch = 1;
+}
+
+message ListPatchesRequest {}
+
+message ListPatchesResponse {
+  repeated Patch patches = 1;
+}
+
+message UpdatePatchRequest {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  string format = 4;
+  string render_mode = 5;
+  string stage = 6;
+  string content = 7;
+}
+
+message UpdatePatchResponse {
+  Patch patch = 1;
+}
+
+message DeletePatchRequest {
+  string id = 1;
+}
+
+message DeletePatchResponse {}
+
+message ValidatePatchRequest {
+  string format = 1;
+  string render_mode = 2;
+  string content = 3;
+}
+
+message ValidatePatchResponse {
+  bool valid = 1;
+  string error = 2;
+}
+
+message CreatePatchBindingRequest {
+  string patch_id = 1;
+  string scope_kind = 2;
+  string cluster_id = 3;
+  string topology_node_id = 4;
+  bool include_descendants = 5;
+  map<string, string> selector = 6;
+  string pool_id = 7;
+  string machine_id = 8;
+  string target_role = 9;
+  int32 priority = 10;
+}
+
+message CreatePatchBindingResponse {
+  PatchBinding binding = 1;
+}
+
+message UpdatePatchBindingRequest {
+  string id = 1;
+  string patch_id = 2;
+  string scope_kind = 3;
+  string cluster_id = 4;
+  string topology_node_id = 5;
+  bool include_descendants = 6;
+  map<string, string> selector = 7;
+  string pool_id = 8;
+  string machine_id = 9;
+  string target_role = 10;
+  int32 priority = 11;
+}
+
+message UpdatePatchBindingResponse {
+  PatchBinding binding = 1;
+}
+
+message ListPatchBindingsRequest {}
+
+message ListPatchBindingsResponse {
+  repeated PatchBinding bindings = 1;
+}
+
+message DeletePatchBindingRequest {
+  string id = 1;
+}
+
+message DeletePatchBindingResponse {}
+
+service PatchService {
+  rpc CreatePatch(CreatePatchRequest) returns (CreatePatchResponse);
+  rpc GetPatch(GetPatchRequest) returns (GetPatchResponse);
+  rpc ListPatches(ListPatchesRequest) returns (ListPatchesResponse);
+  rpc UpdatePatch(UpdatePatchRequest) returns (UpdatePatchResponse);
+  rpc DeletePatch(DeletePatchRequest) returns (DeletePatchResponse);
+  rpc ValidatePatch(ValidatePatchRequest) returns (ValidatePatchResponse);
+  rpc CreatePatchBinding(CreatePatchBindingRequest) returns (CreatePatchBindingResponse);
+  rpc UpdatePatchBinding(UpdatePatchBindingRequest) returns (UpdatePatchBindingResponse);
+  rpc ListPatchBindings(ListPatchBindingsRequest) returns (ListPatchBindingsResponse);
+  rpc DeletePatchBinding(DeletePatchBindingRequest) returns (DeletePatchBindingResponse);
+}

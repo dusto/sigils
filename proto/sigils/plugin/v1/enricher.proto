@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package sigils.plugin.v1;
+
+message Identifier {
+  string kind = 1;
+  string value = 2;
+}
+
+message TopologySegment {
+  string kind = 1;
+  string name = 2;
+  string external_id = 3;
+  map<string, string> labels = 4;
+  string metadata_json = 5;
+}
+
+message EnrichRequest {
+  string machine_id = 1;
+  string name = 2;
+  string fqdn = 3;
+  string provider_type = 4;
+  repeated Identifier identifiers = 5;
+  string existing_facts_json = 6;
+  repeated TopologySegment existing_topology_path = 7;
+}
+
+message EnrichResponse {
+  repeated Identifier discovered_identifiers = 1;
+  string facts_patch_json = 2;
+  repeated TopologySegment topology_path = 3;
+  repeated string secondary_topology_refs = 4;
+  map<string, string> suggested_auto_labels = 5;
+  string management_address = 6;
+  string async_operation_id = 7;
+}
+
+service EnricherPluginService {
+  rpc Enrich(EnrichRequest) returns (EnrichResponse);
+}

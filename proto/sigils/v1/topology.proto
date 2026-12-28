@@ -1,0 +1,117 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message TopologyNode {
+  string id = 1;
+  string kind = 2;
+  string name = 3;
+  string parent_id = 4;
+  map<string, string> labels = 5;
+  string metadata_json = 6;
+  string source = 7;
+  string external_id = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message TopologySegment {
+  string kind = 1;
+  string name = 2;
+  string external_id = 3;
+  map<string, string> labels = 4;
+  string metadata_json = 5;
+}
+
+message CreateTopologyNodeRequest {
+  string kind = 1;
+  string name = 2;
+  string parent_id = 3;
+  map<string, string> labels = 4;
+  string metadata_json = 5;
+  string source = 6;
+  string external_id = 7;
+}
+
+message CreateTopologyNodeResponse {
+  TopologyNode node = 1;
+}
+
+message GetTopologyNodeRequest {
+  string id = 1;
+}
+
+message GetTopologyNodeResponse {
+  TopologyNode node = 1;
+}
+
+message ListTopologyNodesRequest {}
+
+message ListTopologyNodesResponse {
+  repeated TopologyNode nodes = 1;
+}
+
+message UpdateTopologyNodeRequest {
+  string id = 1;
+  string kind = 2;
+  string name = 3;
+  string parent_id = 4;
+  map<string, string> labels = 5;
+  string metadata_json = 6;
+  string external_id = 7;
+}
+
+message UpdateTopologyNodeResponse {
+  TopologyNode node = 1;
+}
+
+message DeleteTopologyNodeRequest {
+  string id = 1;
+}
+
+message DeleteTopologyNodeResponse {}
+
+message EnsureTopologyPathRequest {
+  repeated TopologySegment segments = 1;
+  string path = 2;
+}
+
+message EnsureTopologyPathResponse {
+  TopologyNode leaf = 1;
+  repeated TopologyNode ancestors = 2;
+}
+
+message TopologyTreeNode {
+  TopologyNode node = 1;
+  repeated TopologyTreeNode children = 2;
+}
+
+message GetTopologyTreeRequest {
+  string root_id = 1;
+}
+
+message GetTopologyTreeResponse {
+  repeated TopologyTreeNode roots = 1;
+}
+
+message ListNodeMachinesRequest {
+  string topology_node_id = 1;
+  bool include_descendants = 2;
+}
+
+message ListNodeMachinesResponse {
+  repeated string machine_ids = 1;
+}
+
+service TopologyService {
+  rpc CreateTopologyNode(CreateTopologyNodeRequest) returns (CreateTopologyNodeResponse);
+  rpc GetTopologyNode(GetTopologyNodeRequest) returns (GetTopologyNodeResponse);
+  rpc ListTopologyNodes(ListTopologyNodesRequest) returns (ListTopologyNodesResponse);
+  rpc UpdateTopologyNode(UpdateTopologyNodeRequest) returns (UpdateTopologyNodeResponse);
+  rpc DeleteTopologyNode(DeleteTopologyNodeRequest) returns (DeleteTopologyNodeResponse);
+  rpc EnsureTopologyPath(EnsureTopologyPathRequest) returns (EnsureTopologyPathResponse);
+  rpc GetTopologyTree(GetTopologyTreeRequest) returns (GetTopologyTreeResponse);
+  rpc ListNodeMachines(ListNodeMachinesRequest) returns (ListNodeMachinesResponse);
+}

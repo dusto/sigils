@@ -1,0 +1,166 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message Operation {
+  string id = 1;
+  string kind = 2;
+  string cluster_id = 3;
+  repeated string machine_ids = 4;
+  string desired_config_hash = 5;
+  string apply_mode = 6;
+  string status = 7;
+  string external_execution_id = 8;
+  string external_run_id = 9;
+  string target_version = 10;
+  string failure_domain_kind = 11;
+  string progress_json = 12;
+  string error_message = 13;
+  string created_by = 14;
+  google.protobuf.Timestamp created_at = 15;
+  google.protobuf.Timestamp updated_at = 16;
+}
+
+message OperationEvent {
+  string operation_id = 1;
+  string machine_id = 2;
+  string status = 3;
+  string step = 4;
+  string message = 5;
+  string applied_config_hash = 6;
+  string observed_talos_version = 7;
+  string observed_k8s_version = 8;
+  string observed_schematic_id = 9;
+  google.protobuf.Timestamp timestamp = 10;
+}
+
+message ApplyMachineConfigRequest {
+  string machine_id = 1;
+  string apply_mode = 2;
+  int32 try_timeout_seconds = 3;
+  bool insecure_maintenance_mode = 4;
+  bool dry_run = 5;
+}
+
+message ApplyMachineConfigResponse {
+  Operation operation = 1;
+}
+
+message BootstrapClusterRequest {
+  string cluster_id = 1;
+  string machine_id = 2;
+}
+
+message BootstrapClusterResponse {
+  Operation operation = 1;
+}
+
+message ReconcileClusterRequest {
+  string cluster_id = 1;
+  string apply_mode = 2;
+  bool dry_run = 3;
+}
+
+message ReconcileClusterResponse {
+  Operation operation = 1;
+}
+
+message DecommissionMachineRequest {
+  string machine_id = 1;
+  bool force = 2;
+}
+
+message DecommissionMachineResponse {
+  Operation operation = 1;
+}
+
+message MoveMachineRequest {
+  string machine_id = 1;
+  string target_cluster_id = 2;
+  string target_role = 3;
+  map<string, string> updated_manual_labels = 4;
+  bool force = 5;
+}
+
+message MoveMachineResponse {
+  Operation operation = 1;
+}
+
+message UpgradeTalosRequest {
+  string cluster_id = 1;
+  string target_talos_version = 2;
+  string failure_domain_kind = 3;
+  int32 max_concurrency_per_domain = 4;
+  bool dry_run = 5;
+}
+
+message UpgradeTalosResponse {
+  Operation operation = 1;
+}
+
+message UpgradeKubernetesRequest {
+  string cluster_id = 1;
+  string target_k8s_version = 2;
+  bool dry_run = 3;
+}
+
+message UpgradeKubernetesResponse {
+  Operation operation = 1;
+}
+
+message ReportOperationProgressRequest {
+  string operation_id = 1;
+  string machine_id = 2;
+  string status = 3;
+  string step = 4;
+  string message = 5;
+  string applied_config_hash = 6;
+  string observed_talos_version = 7;
+  string observed_k8s_version = 8;
+  string observed_schematic_id = 9;
+  string error_message = 10;
+}
+
+message ReportOperationProgressResponse {
+  Operation operation = 1;
+}
+
+message GetOperationRequest {
+  string id = 1;
+}
+
+message GetOperationResponse {
+  Operation operation = 1;
+}
+
+message ListOperationsRequest {
+  string cluster_id = 1;
+}
+
+message ListOperationsResponse {
+  repeated Operation operations = 1;
+}
+
+message WatchOperationRequest {
+  string id = 1;
+}
+
+message WatchOperationResponse {
+  OperationEvent event = 1;
+}
+
+service OperationsService {
+  rpc ApplyMachineConfig(ApplyMachineConfigRequest) returns (ApplyMachineConfigResponse);
+  rpc BootstrapCluster(BootstrapClusterRequest) returns (BootstrapClusterResponse);
+  rpc ReconcileCluster(ReconcileClusterRequest) returns (ReconcileClusterResponse);
+  rpc DecommissionMachine(DecommissionMachineRequest) returns (DecommissionMachineResponse);
+  rpc MoveMachine(MoveMachineRequest) returns (MoveMachineResponse);
+  rpc UpgradeTalos(UpgradeTalosRequest) returns (UpgradeTalosResponse);
+  rpc UpgradeKubernetes(UpgradeKubernetesRequest) returns (UpgradeKubernetesResponse);
+  rpc ReportOperationProgress(ReportOperationProgressRequest) returns (ReportOperationProgressResponse);
+  rpc GetOperation(GetOperationRequest) returns (GetOperationResponse);
+  rpc ListOperations(ListOperationsRequest) returns (ListOperationsResponse);
+  rpc WatchOperation(WatchOperationRequest) returns (stream WatchOperationResponse);
+}

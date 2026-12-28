@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message MachinePool {
+  string id = 1;
+  string name = 2;
+  string cluster_id = 3;
+  string role = 4;
+  string provider_type = 5;
+  string topology_node_id = 6;
+  map<string, string> labels = 7;
+  string schematic_id = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message CreatePoolRequest {
+  string name = 1;
+  string cluster_id = 2;
+  string role = 3;
+  string provider_type = 4;
+  string topology_node_id = 5;
+  map<string, string> labels = 6;
+  string schematic_id = 7;
+  string bootstrap_token = 8;
+}
+
+message CreatePoolResponse {
+  MachinePool pool = 1;
+}
+
+message GetPoolRequest {
+  string id = 1;
+  string name = 2;
+}
+
+message GetPoolResponse {
+  MachinePool pool = 1;
+}
+
+message ListPoolsRequest {}
+
+message ListPoolsResponse {
+  repeated MachinePool pools = 1;
+}
+
+message UpdatePoolRequest {
+  string id = 1;
+  string name = 2;
+  string cluster_id = 3;
+  string role = 4;
+  string provider_type = 5;
+  string topology_node_id = 6;
+  map<string, string> labels = 7;
+  string schematic_id = 8;
+  string bootstrap_token = 9;
+}
+
+message UpdatePoolResponse {
+  MachinePool pool = 1;
+}
+
+message DeletePoolRequest {
+  string id = 1;
+}
+
+message DeletePoolResponse {}
+
+message RenderPoolConfigRequest {
+  string pool_id = 1;
+}
+
+message RenderPoolConfigResponse {
+  bytes yaml = 1;
+  string desired_config_hash = 2;
+  string schematic_id = 3;
+  string installer_image = 4;
+  repeated string warnings = 5;
+}
+
+service MachinePoolService {
+  rpc CreatePool(CreatePoolRequest) returns (CreatePoolResponse);
+  rpc GetPool(GetPoolRequest) returns (GetPoolResponse);
+  rpc ListPools(ListPoolsRequest) returns (ListPoolsResponse);
+  rpc UpdatePool(UpdatePoolRequest) returns (UpdatePoolResponse);
+  rpc DeletePool(DeletePoolRequest) returns (DeletePoolResponse);
+  rpc RenderPoolConfig(RenderPoolConfigRequest) returns (RenderPoolConfigResponse);
+}
