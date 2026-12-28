@@ -1,4 +1,6 @@
-## ADDED Requirements
+# Specification: auth-rbac
+
+## Requirements
 
 ### Requirement: Pluggable configurable multi-backend authentication
 The system SHALL authenticate every control-plane RPC (except health/reflection and

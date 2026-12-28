@@ -1,4 +1,6 @@
-## ADDED Requirements
+# Specification: audit
+
+## Requirements
 
 ### Requirement: Structured and persisted audit trail
 The system SHALL emit structured logs and persist immutable records in `audit_events`

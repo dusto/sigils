@@ -1,0 +1,248 @@
+package auth
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	sigilscrypto "github.com/dusto/sigils/internal/crypto"
+	"github.com/dusto/sigils/internal/store"
+)
+
+// Package sentinel errors and variables.
+var (
+	ErrUnauthenticated  = errors.New("unauthenticated")
+	ErrPermissionDenied = errors.New("permission denied")
+)
+
+// Authenticator authenticates an incoming RPC from context + HTTP headers.
+// Returning (nil, nil) indicates no credentials for this backend were present.
+type Authenticator interface {
+	Name() string
+	Authenticate(ctx context.Context, hdr http.Header) (*Principal, error)
+}
+
+// GenerateServiceToken creates a new prefixed opaque service token ("sgl_<prefix>_<secret>") and Argon2id hash.
+func GenerateServiceToken() (rawToken, prefix, hash string, err error) {
+	b := make([]byte, 24)
+	if _, err = rand.Read(b); err != nil {
+		return "", "", "", fmt.Errorf("generate service token bytes: %w", err)
+	}
+	prefix = hex.EncodeToString(b[:4])
+	secret := hex.EncodeToString(b[4:])
+	rawToken = "sgl_" + prefix + "_" + secret
+	hash, err = sigilscrypto.HashTokenArgon2id(rawToken)
+	if err != nil {
+		return "", "", "", err
+	}
+	return rawToken, prefix, hash, nil
+}
+
+// ServiceTokenAuthenticator validates prefixed Argon2id/SHA-384 bearer tokens (S-0002 R3, S-0009 R1).
+type ServiceTokenAuthenticator struct {
+	store        store.Store
+	staticTokens []StaticBootstrapToken
+}
+
+// NewServiceTokenAuthenticator constructs or handles NewServiceTokenAuthenticator.
+func NewServiceTokenAuthenticator(s store.Store, staticTokens []StaticBootstrapToken) *ServiceTokenAuthenticator {
+	return &ServiceTokenAuthenticator{store: s, staticTokens: staticTokens}
+}
+
+// Name implements ServiceTokenAuthenticator.Name.
+func (a *ServiceTokenAuthenticator) Name() string { return "service_token" }
+
+// Authenticate implements ServiceTokenAuthenticator.Authenticate.
+func (a *ServiceTokenAuthenticator) Authenticate(ctx context.Context, hdr http.Header) (*Principal, error) {
+	authz := strings.TrimSpace(hdr.Get("Authorization"))
+	if !strings.HasPrefix(authz, "Bearer ") {
+		return nil, nil
+	}
+	tok := strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
+	if !strings.HasPrefix(tok, "sgl_") {
+		return nil, nil
+	}
+
+	// Check static in-memory bootstrap tokens first.
+	for _, st := range a.staticTokens {
+		if verifyTokenHash(tok, st.TokenHash) {
+			return &Principal{
+				Issuer:     "sigils:bootstrap",
+				Subject:    st.Subject,
+				Groups:     st.Groups,
+				Roles:      st.Roles,
+				AuthMethod: "bootstrap_token",
+			}, nil
+		}
+	}
+
+	parts := strings.SplitN(tok, "_", 3)
+	if len(parts) != 3 || parts[1] == "" {
+		return nil, ErrUnauthenticated
+	}
+	candidates, err := a.store.ListServiceTokensByPrefix(ctx, parts[1])
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	for _, c := range candidates {
+		if c.RevokedAt != nil {
+			continue
+		}
+		if c.ExpiresAt != nil && now.After(*c.ExpiresAt) {
+			continue
+		}
+		if verifyTokenHash(tok, c.TokenHash) {
+			return &Principal{
+				Issuer:     "sigils:service-token",
+				Subject:    c.Subject,
+				Groups:     c.Groups,
+				Roles:      c.Roles,
+				TokenID:    c.ID,
+				AuthMethod: "service_token",
+			}, nil
+		}
+	}
+	return nil, ErrUnauthenticated
+}
+
+func verifyTokenHash(rawToken, storedHash string) bool {
+	if strings.HasPrefix(storedHash, "$argon2id$") {
+		ok, err := sigilscrypto.VerifyTokenArgon2id(rawToken, storedHash)
+		return err == nil && ok
+	}
+	if strings.HasPrefix(storedHash, "sha384:") {
+		return sigilscrypto.VerifySHA384([]byte(rawToken), storedHash)
+	}
+	return false
+}
+
+// MTLSAuthenticator authenticates direct mTLS clients while guarding trusted proxies (Envoy/mesh) (S-0009 R1).
+type MTLSAuthenticator struct {
+	cfg MTLSConfig
+}
+
+// NewMTLSAuthenticator constructs or handles NewMTLSAuthenticator.
+func NewMTLSAuthenticator(cfg MTLSConfig) *MTLSAuthenticator {
+	return &MTLSAuthenticator{cfg: cfg}
+}
+
+// Name implements MTLSAuthenticator.Name.
+func (a *MTLSAuthenticator) Name() string { return "mtls" }
+
+// Authenticate implements MTLSAuthenticator.Authenticate.
+func (a *MTLSAuthenticator) Authenticate(ctx context.Context, _ http.Header) (*Principal, error) {
+	if !a.cfg.Enabled {
+		return nil, nil
+	}
+	certs := PeerCertificatesFromContext(ctx)
+	if len(certs) == 0 {
+		return nil, nil
+	}
+	leaf := certs[0]
+	// Never authenticate a trusted gateway/Envoy proxy as the caller principal!
+	if isTrustedProxyPeer(ctx, a.cfg.TrustedProxies) {
+		return nil, nil
+	}
+	email := ""
+	if len(leaf.EmailAddresses) > 0 {
+		email = leaf.EmailAddresses[0]
+	}
+	return &Principal{
+		Issuer:     "sigils:mtls",
+		Subject:    leaf.Subject.CommonName,
+		Email:      email,
+		Groups:     append([]string(nil), leaf.Subject.Organization...),
+		AuthMethod: "mtls",
+	}, nil
+}
+
+func isTrustedProxyPeer(ctx context.Context, trustedProxies []string) bool {
+	if len(trustedProxies) == 0 {
+		return false
+	}
+	certs := PeerCertificatesFromContext(ctx)
+	if len(certs) == 0 {
+		return false
+	}
+	leaf := certs[0]
+	if slices.Contains(trustedProxies, leaf.Subject.CommonName) {
+		return true
+	}
+	for _, dns := range leaf.DNSNames {
+		if slices.Contains(trustedProxies, dns) {
+			return true
+		}
+	}
+	for _, uri := range leaf.URIs {
+		if slices.Contains(trustedProxies, uri.String()) {
+			return true
+		}
+	}
+	return false
+}
+
+// Chain executes configured authenticators in operator-defined order (default: service_token -> jwt -> mtls).
+type Chain struct {
+	authenticators []Authenticator
+	mtlsCfg        MTLSConfig
+}
+
+// NewChain constructs or handles NewChain.
+func NewChain(ctx context.Context, s store.Store, cfg Config) (*Chain, error) {
+	jwtAuth, err := NewJWTAuthenticator(ctx, cfg.JWTIssuers, cfg.MTLS)
+	if err != nil {
+		return nil, err
+	}
+	byName := map[string]Authenticator{
+		"service_token": NewServiceTokenAuthenticator(s, cfg.StaticTokens),
+		"jwt":           &jwtAdapter{ja: jwtAuth},
+		"mtls":          NewMTLSAuthenticator(cfg.MTLS),
+	}
+	order := cfg.ChainOrder
+	if len(order) == 0 {
+		order = []string{"service_token", "jwt", "mtls"}
+	}
+	chain := &Chain{mtlsCfg: cfg.MTLS}
+	for _, name := range order {
+		if a, ok := byName[name]; ok {
+			chain.authenticators = append(chain.authenticators, a)
+		}
+	}
+	return chain, nil
+}
+
+type jwtAdapter struct{ ja *JWTAuthenticator }
+
+// Name implements jwtAdapter.Name.
+func (j *jwtAdapter) Name() string { return "jwt" }
+
+// Authenticate implements jwtAdapter.Authenticate.
+func (j *jwtAdapter) Authenticate(ctx context.Context, hdr http.Header) (*Principal, error) {
+	return j.ja.Authenticate(ctx, hdr)
+}
+
+// Authenticate runs each configured authenticator in order and returns the first verified Principal.
+func (c *Chain) Authenticate(ctx context.Context, hdr http.Header) (*Principal, error) {
+	var lastErr error
+	for _, a := range c.authenticators {
+		p, err := a.Authenticate(ctx, hdr)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if p != nil {
+			return p, nil
+		}
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnauthenticated, lastErr)
+	}
+	return nil, ErrUnauthenticated
+}

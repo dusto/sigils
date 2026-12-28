@@ -1,4 +1,6 @@
-## ADDED Requirements
+# Specification: credentials
+
+## Requirements
 
 ### Requirement: Policy-gated short-lived Talos credential minting
 The system SHALL expose `CredentialService.MintTalosConfig` to mint short-lived Talos

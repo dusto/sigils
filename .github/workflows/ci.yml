@@ -85,6 +85,9 @@ jobs:
             exit 0
           fi
           go test -race -v ./internal/repository/... -run 'TestPostgresStoreContract|TestHardenPoolConfig'
+          if [ -d internal/auth ]; then
+            go test -race -v ./internal/auth -run 'TestCallbackAuthorizationSingleConnPoolDoesNotStall'
+          fi
 
   lint:
     name: golangci-lint

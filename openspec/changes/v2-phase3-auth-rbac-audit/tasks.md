@@ -1,9 +1,0 @@
-# Tasks: v2-phase3-auth-rbac-audit
-
-1. [ ] Implement configurable `internal/auth` `Authenticator` chain: multi-issuer OIDC/JWT (OIDC discovery, direct JWKS URL, and static public key/JWKS file modes; configurable header name, audience, allowed algs, and claim mapping), prefixed Argon2id/SHA-384 static/service bearer tokens, and mTLS peer-cert context middleware with trusted-proxy mTLS support (`S-0002 R3`, `S-0009 R1`).
-2. [ ] Implement RBAC policy engine combining YAML server config and `cluster_access_policies` (including scoped `executor-worker` role restricted to config render, 5m ephemeral cert mint, and `ReportOperationProgress`) (`S-0008 R3`, `S-0009 R1`, `S-0009 R2`).
-3. [ ] Wire ConnectRPC authentication, authorization, and audit interceptors on the `:9090` control plane (`S-0009 R1`, `S-0009 R3`).
-4. [ ] Implement `CredentialService`: `GetKubeconfig` (rendering cluster-configured OIDC/`exec` kubeconfigs with server-level defaults and public K8s CA only) and policy-gated `MintTalosConfig` / `MintKubeconfig` (YAML and `ExecCredential` JSON) enforcing per-cluster role, group, and max-TTL policy checks via `CertSigner` (`S-0002 R4`, `S-0009 R2`).
-5. [ ] Implement `AuthService` (`WhoAmI`, `CreateServiceToken`, `ListServiceTokens`, `RevokeServiceToken`, `UpsertClusterPolicy`, `ListClusterPolicies`, `DeleteClusterPolicy`, `ListAuditEvents`) (`S-0009 R3`).
-6. [ ] Add comprehensive unit and integration tests using mock OIDC discovery and raw JWKS HTTP servers, static public-key internal JWTs on custom headers (including Envoy-style trusted-proxy mTLS + forwarded JWT), static/revoked/expired service tokens, direct mTLS CA + client certs, RBAC denial cases, and audit event assertions.
-7. [ ] Archive `v2-phase3-auth-rbac-audit` deltas into `openspec/specs/` before merging Phase 3 (`S-0010 R4`).
