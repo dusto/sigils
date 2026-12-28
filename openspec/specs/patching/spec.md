@@ -1,24 +1,50 @@
-# patching Specification
-
-> Living spec: current v1 profile and patch behavior on `main`. Updated by archiving
-> OpenSpec changes (`S-0010 R4`).
-
-## Purpose
-
-Group Talos strategic merge or JSON6902 patches into named `profiles` that can be
-attached to hosts.
+# Specification: patching
 
 ## Requirements
 
-### Requirement: Profile CRUD via REST API
-The service SHALL expose `GET /profiles`, `GET /profiles/{id}`, `POST /profiles`, and
-`DELETE /profiles/{id}` storing profiles and their child patches (`nodetype`, `fqdn`,
-`patch`) in SQLite.
+### Requirement: Unified Patch and PatchBinding model
+The system SHALL store reusable `Patch` records (`name`, `description`, `format`:
+`strategic` | `json6902`, `render_mode`: `static` | `template`, `stage`: `all` |
+`bootstrap_only` | `post_enrich`, `content`) and bind them via `PatchBinding` scopes
+(`cluster`, `topology_node` with `include_descendants`, `label_selector`,
+`machine_pool`, `machine`) with ascending `priority`.
+(Constrained by: `S-0006 R1`, `S-0006 R3`)
 
-#### Scenario: Create a profile with patches
-- **WHEN** a client sends `POST /profiles` with a unique profile `name` and patch entries
-- **THEN** the profile and its patches are persisted transactionally
+#### Scenario: Static patch validated on save
+- **WHEN** a caller saves a `static` patch with invalid Talos YAML or malformed JSON6902 operations
+- **THEN** validation via Talos `configpatcher.LoadPatch` rejects the patch before persistence
 
-#### Scenario: Attempt to delete an individual patch from a profile
-- **WHEN** a client sends `DELETE /profiles/{id}?patch_id=<n>`
-- **THEN** the service responds with HTTP `501 Not Implemented`
+### Requirement: Opt-in Go text/template patches
+The system SHALL evaluate patches with `render_mode = "template"` using Go
+`text/template` with `Option("missingkey=error")` and safe helpers (`cidrHost`, `join`,
+`default`, `toYaml`) over typed `TemplateContext` (`.Machine`, `.Cluster`, `.Topology`),
+and SHALL validate the rendered output with Talos `configpatcher` and `cfg.Validate`.
+(Constrained by: `S-0006 R2`)
+
+#### Scenario: Missing template fact fails fast
+- **WHEN** a `template` patch references `.Machine.Facts.bgp_peer_ip` and the machine lacks that fact
+- **THEN** rendering fails with a missing-key error rather than outputting `<no value>`
+
+#### Scenario: Static patch ignores braces
+- **WHEN** a `static` patch contains literal `{{ .Name }}` text
+- **THEN** it is passed verbatim without template evaluation
+
+### Requirement: Deterministic 7-stage rendering and two-phase stage gating
+The system SHALL render Talos multi-doc configs in the 7-stage order defined by
+`S-0006 R1` (breaking ties by `priority ASC, patch.name ASC`), returning YAML,
+SHA-384/512 `desired_config_hash`, provenance trace, and warnings; Stage-1
+`RenderBootstrapConfig` SHALL exclude `post_enrich` patches and Stage-2
+`RenderMachineConfig` SHALL exclude `bootstrap_only` patches.
+(Constrained by: `S-0002 R3`, `S-0006 R1`, `S-0006 R3`)
+
+#### Scenario: Deterministic patch precedence and provenance
+- **WHEN** a machine matches global selector, `site`, `cab-pair`, `cabinet`, cluster, cluster selector, pool, and machine-pinned patches
+- **THEN** patches are applied strictly in Stages 0 through 6 and the returned provenance trace lists every binding and patch in exact application order
+
+#### Scenario: Stage-1 bootstrap defers post_enrich patches
+- **WHEN** `RenderBootstrapConfig` renders a Stage-1 config before hardware enrichment
+- **THEN** `bootstrap_only` and `all` patches are applied while `post_enrich` templated patches are skipped without error
+
+#### Scenario: Auto HostnameConfig synthesis
+- **WHEN** `cluster.auto_hostname_config` is enabled and `machine.fqdn` is set
+- **THEN** Stage 1 synthesizes a Talos `HostnameConfig` document using `machine.fqdn`

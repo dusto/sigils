@@ -1,4 +1,6 @@
-## ADDED Requirements
+# Specification: storage
+
+## Requirements
 
 ### Requirement: Unified dual-backend Store interface
 The system SHALL persist all domain entities behind a single `Store` interface

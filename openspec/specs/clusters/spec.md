@@ -1,41 +1,66 @@
-# clusters Specification
-
-> Living spec: current v1 cluster management behavior on `main`. Updated by archiving
-> OpenSpec changes (`S-0010 R4`).
-
-## Purpose
-
-Generate or import Talos v1.9 base cluster configurations (`controlplane`, `worker`,
-`talosctl`) and associate hosts with a cluster.
+# Specification: clusters
 
 ## Requirements
 
 ### Requirement: Cluster generation and import
-The service SHALL expose `POST /clusters/generate` to generate Talos v1.9 base
-`controlplane`, `worker`, and `talosctl` configs (stored plaintext in `cluster_configs`),
-and `POST /clusters` to import pre-existing configs after validating them with Talos
-`configloader` / `clientconfig`.
+The system SHALL generate or import Talos `v1.14+` clusters by persisting the full
+`secrets.Bundle` encrypted at rest via `KeyManager` (`secrets_bundle_enc`, `secrets_nonce`,
+`secrets_key_id`) alongside `talos_version`, `kubernetes_version`, `installer_registry`,
+`default_schematic_id`, `gen_options`, `kubeconfig_auth` (optional OIDC/`exec` auth
+options, server URL override, and default context/namespace for kubeconfig generation),
+`controlplane_selector`, `worker_selector`, `k8s_label_sync`, `auto_hostname_config`,
+and `revision`, rather than storing plaintext static YAML configs.
+(Constrained by: `S-0002 R2`, `S-0005 R1`, `S-0006 R1`)
 
-#### Scenario: Generate a cluster
-- **WHEN** a client sends `POST /clusters/generate` with `name`, `endpoint`, `kubernetesversion`, and `talosversion`
-- **THEN** a cluster UUID is minted and base `controlplane`, `worker`, and `talosctl` configs are stored in SQLite
+#### Scenario: Generate v2 cluster with encrypted secrets bundle
+- **WHEN** a new cluster is created
+- **THEN** a Talos `secrets.Bundle` is generated, encrypted with the active PQC `KeyManager`, and persisted with zero plaintext private keys in the database
 
-#### Scenario: Import invalid Talos config
-- **WHEN** a client sends `POST /clusters` with a malformed controlplane, worker, or talosctl config
-- **THEN** the service responds with HTTP `422` and rolls back the transaction
+### Requirement: Transactional single-cluster membership invariant
+The system SHALL dynamically match machines to clusters via `controlplane_selector`
+and `worker_selector` while transactionally enforcing that every machine belongs to at
+most one cluster and at most one role.
+(Constrained by: `S-0005 R1`, `S-0005 R2`)
 
-### Requirement: Cluster inspection and deletion
-The service SHALL expose `GET /clusters`, `GET /clusters/{uuid}`, and
-`DELETE /clusters/{uuid}`.
+#### Scenario: Reject overlapping cluster selectors
+- **WHEN** updating a cluster's selectors or a machine's effective labels causes any machine to match two clusters (or both `controlplane_selector` and `worker_selector`)
+- **THEN** the entire transaction is rolled back and fails with `ErrSelectorConflict`
 
-#### Scenario: Delete cluster
-- **WHEN** a client sends `DELETE /clusters/{uuid}`
-- **THEN** the cluster and its cascading `cluster_configs` and `host_clusters` links are deleted
+#### Scenario: Preview selector matches without mutating state
+- **WHEN** `PreviewSelectorMatches` is invoked with candidate selectors
+- **THEN** it reports matching machines, role assignments, and any conflicts without writing to storage
 
-### Requirement: Attach host to cluster
-The service SHALL expose `POST /clusters/{cluster_uuid}/attach/{host_uuid}` to link a
-host to a cluster in `host_clusters`.
+### Requirement: Cluster lock and IaC ownership protection
+The system SHALL reject moving or unassigning a machine whose `cluster_locked` is
+`true` or whose `managed_by` is not `sigils` unless `force = true` is explicitly set.
+(Constrained by: `S-0005 R3`)
 
-#### Scenario: Attach host
-- **WHEN** a client attaches a host UUID to a cluster UUID
-- **THEN** a `host_clusters` association is recorded
+#### Scenario: Prevent accidental eviction of Terraform-owned machine
+- **WHEN** a cluster selector change would move a machine with `managed_by = "terraform"` and `force = false`
+- **THEN** the transaction is rejected with `ErrOwnershipLocked`
+
+### Requirement: Kubernetes node label projection (KubeNodeConfig)
+The system SHALL project effective machine labels matched by `cluster.k8s_label_sync`
+into standalone `apiVersion: v1alpha1 / kind: KubeNodeConfig` on Talos `v1.14+` and
+`machine.nodeLabels` on `<v1.14`, excluding `sigils.io/*` by default and emitting a
+warning for `node-role.kubernetes.io/*`.
+(Constrained by: `S-0006 R4`)
+
+#### Scenario: Talos v1.14+ label projection
+- **WHEN** rendering a machine for a cluster on Talos `v1.14.0` with `topology.kubernetes.io/zone=cab-01a` and `sigils.io/internal=true`
+- **THEN** the rendered YAML includes a `KubeNodeConfig` document containing `topology.kubernetes.io/zone: cab-01a` and omitting `sigils.io/internal`
+
+#### Scenario: NodeRestriction warning
+- **WHEN** a projected label uses the `node-role.kubernetes.io/` prefix
+- **THEN** rendering succeeds and includes a warning explaining Kubernetes `NodeRestriction` kubelet self-labeling limits
+
+### Requirement: Image Factory SchematicRules
+The system SHALL resolve each machine's Talos installer image by combining
+`cluster.talos_version` and `cluster.installer_registry` with the highest-precedence
+matching `SchematicRule` (`cluster`, `topology_node`, `label_selector`, `machine_pool`,
+or `machine`).
+(Constrained by: `S-0006 R1`)
+
+#### Scenario: Cluster version bump preserves hardware schematic
+- **WHEN** `cluster.talos_version` is updated from `v1.14.0` to `v1.14.1`
+- **THEN** a GPU worker matched to an NVIDIA `SchematicRule` resolves to `<installer_registry>/installer/<nvidia-schematic-id>:v1.14.1`
