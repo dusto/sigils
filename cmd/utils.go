@@ -14,7 +14,7 @@ import (
 func getClient(ctx context.Context, url string) *sdk.ClientWithResponses {
 	client, err := sdk.NewClientWithResponses(url)
 	if err != nil {
-		fmt.Printf("failed to connect", err)
+		fmt.Printf("failed to connect: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -33,7 +33,7 @@ func parseYamlFile[o any](file string, opts *o) {
 	}
 	err = yaml.Unmarshal(data, opts)
 	if err != nil {
-		fmt.Printf("Could not unmarshal %s:\n %w", file, err)
+		fmt.Printf("Could not unmarshal %s:\n %v", file, err)
 		os.Exit(1)
 	}
 }

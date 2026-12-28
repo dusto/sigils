@@ -119,7 +119,7 @@ func (c *Cmd) server() *cobra.Command {
 					c.httplogger.Info("Server is running", "port", opts.Port)
 					err := srv.ListenAndServe()
 					if err != nil && err != http.ErrServerClosed {
-						c.httplogger.Error("Failed to start api", err)
+						c.httplogger.Error("Failed to start api", "error", err)
 						os.Exit(1)
 					}
 					done <- struct{}{}
@@ -129,7 +129,7 @@ func (c *Cmd) server() *cobra.Command {
 					c.httplogger.Info("Metrics is running", "port", opts.MetricsPort)
 					err := metricssrv.ListenAndServe()
 					if err != nil && err != http.ErrServerClosed {
-						c.httplogger.Error("Failed to start metrics", err)
+						c.httplogger.Error("Failed to start metrics", "error", err)
 						os.Exit(1)
 					}
 					done <- struct{}{}
@@ -143,7 +143,7 @@ func (c *Cmd) server() *cobra.Command {
 			case <-done:
 				// done quit
 			case <-sigC:
-				fmt.Println(os.Stderr, "Gracefully shutting down server...")
+				fmt.Fprintln(os.Stderr, "Gracefully shutting down server...")
 				go func() {
 					go func() {
 						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
