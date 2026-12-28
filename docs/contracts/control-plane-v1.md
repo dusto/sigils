@@ -1,0 +1,97 @@
+# Contract: Control Plane API (`sigils.v1`)
+
+- Package: `proto/sigils/v1/*.proto` (`buf` managed)
+- Listener: ConnectRPC over HTTP/2 (`:9090` default; `127.0.0.1:9090` in `--bootstrap` mode)
+- Protocols: gRPC, gRPC-Web, Connect HTTP/JSON + gRPC reflection + health check
+- Governing rules: `S-0002 R1`, `S-0003 R1`, `S-0003 R3`, `S-0005 R2`, `S-0005 R3`, `S-0009 R1`, `S-0009 R2`
+
+> Living contract. Additive changes only within `sigils.v1` (`S-0003 R3`).
+
+## Authentication & Transport
+
+- TLS 1.3 minimum with hybrid PQC key exchange (`SecP384r1MLKEM1024` / `X25519MLKEM768`) and `VerifyClientCertIfGiven` for mTLS (`S-0002 R1`). Plaintext allowed only on `127.0.0.1` in `--bootstrap` mode or explicit `h2c` behind an internal mesh.
+- Accepted credentials (configurable chain order; default evaluates explicit token/JWT headers before mTLS fallback — `S-0009 R1`):
+  - **OIDC / JWT** (`Authorization: Bearer <jwt>` by default, or a configured custom header such as `X-Internal-JWT` for API gateway / Envoy `ext_authz` minted internal tokens): validated per issuer via OIDC discovery, direct JWKS URL, or static public key / JWKS file, with configurable audience and claim mapping (`subject`, `email`, `groups`).
+  - **Service bearer token** (`Authorization: Bearer <service-token>`): prefixed opaque token, Argon2id/SHA-384 hashed at rest.
+  - **mTLS client certificate** (`CN` → Subject, `O` → Groups, SAN email → Email): authenticates direct mTLS clients, or acts as a trusted proxy transport check (e.g., Envoy/mesh mTLS) while delegating caller identity to a forwarded internal JWT.
+
+## Services & RPCs
+
+### `TopologyService`
+- `CreateTopologyNode`, `GetTopologyNode`, `ListTopologyNodes`, `UpdateTopologyNode`, `DeleteTopologyNode`
+- `EnsureTopologyPath`: declarative idempotent upsert of a path (e.g., `site:dc1 / cab-pair:pair-01 / cabinet:cab-01a`), reusing existing parents and auto-creating missing nodes with `source="auto"` (`S-0004 R1`)
+- `GetTopologyTree`, `ListNodeMachines`
+
+### `MachineService`
+- `CreateMachine`, `UpsertMachine` (supports optional `topology_path` auto-upsert and `enrich=true`), `GetMachine`, `ListMachines` (filters: cluster, topology subtree, provider, label selector, provisioning/sync status, search), `UpdateMachine`, `DeleteMachine`
+- `SetMachineLabels` (mutates `manual_labels` only; never clobbers `auto_labels` or `facts` — `S-0004 R3`)
+- `SetMachineTopology` (primary topology node + secondary `machine_topology_links`)
+- `EnrichMachine` (runs configured enricher chain + CEL `LabelRule`s)
+
+### `MachinePoolService`
+- `CreatePool`, `GetPool`, `ListPools`, `UpdatePool`, `DeletePool`, `RenderPoolConfig`
+
+### `LabelRuleService`
+- `CreateLabelRule`, `GetLabelRule`, `ListLabelRules`, `UpdateLabelRule`, `DeleteLabelRule`
+- `TestLabelRule` (dry-run CEL evaluation against a machine or sample facts)
+
+### `ClusterService`
+- `CreateCluster`, `ImportCluster`, `GetCluster`, `ListClusters`, `UpdateCluster`, `DeleteCluster` (clusters may define `kubeconfig_auth` options — OIDC / `exec` plugin command, args, env, scopes, server URL override, and default namespace — overriding server-level defaults)
+- `ListClusterMachines`, `PreviewSelectorMatches`
+- Selector changes re-evaluate affected machines transactionally and fail with `CodeFailedPrecondition` on overlap or unforced locked/IaC eviction (`S-0005 R2`, `S-0005 R3`)
+
+### `PatchService`
+- `CreatePatch`, `GetPatch`, `ListPatches`, `UpdatePatch`, `DeletePatch`, `ValidatePatch`
+- `CreatePatchBinding`, `UpdatePatchBinding`, `ListPatchBindings`, `DeletePatchBinding`
+- Scopes: `cluster`, `topology_node` (`include_descendants`), `label_selector`, `machine_pool`, `machine`
+
+### `SchematicService`
+- `CreateSchematicRule`, `ListSchematicRules`, `UpdateSchematicRule`, `DeleteSchematicRule`, `ResolveMachineSchematic`
+
+### `ConfigService`
+- `RenderBootstrapConfig`: Stage-1 render from cluster + role + coarse topology/labels (excludes `post_enrich` patches — `S-0006 R3`)
+- `RenderMachineConfig`: Stage-2 full 7-stage multi-doc YAML + SHA-384/512 `desired_config_hash` + effective labels + K8s labels + resolved schematic + applied patch provenance trace + warnings (`S-0006 R1`, `S-0006 R4`)
+- `DiffMachineConfig`: diff between desired and last applied/observed configuration
+
+### `CredentialService` *(policy-gated — `S-0009 R2`)*
+- `GetKubeconfig(cluster_id, context_name, namespace)`: generates `kubeconfig` YAML using the cluster's API endpoint, public Kubernetes CA (`secrets.Bundle.Certs.K8s.Crt`), and configured OIDC / `exec` user auth options (from cluster `kubeconfig_auth` with server-level defaults) — no client cert minting or CA private key access
+- `MintTalosConfig(cluster_id, roles[], ttl, endpoints[])`: signs short-lived client cert via `CertSigner` (`S-0002 R4`) with `secrets.Bundle.Certs.OS` (`CN = email/sub`, `O = roles`); returns `talosconfig` YAML + serial + expiry
+- `MintKubeconfig(cluster_id, groups[], ttl, format)`: policy-gated short-lived client cert minting via `CertSigner` with `secrets.Bundle.Certs.K8s` (`CN = email/sub`, `O = groups`) for Day-0 bootstrap, break-glass, and automated executors; returns standalone `kubeconfig` YAML or `client.authentication.k8s.io/v1` `ExecCredential` JSON
+
+### `AuthService`
+- `WhoAmI`
+- `CreateServiceToken`, `ListServiceTokens`, `RevokeServiceToken`
+- `UpsertClusterPolicy`, `ListClusterPolicies`, `DeleteClusterPolicy`
+- `ListAuditEvents` (`S-0009 R3`)
+
+### `StateService` *(Day-0 State Migration & DR — `S-0001 R4`, `S-0007 R3`)*
+- `ExportState`: versioned, SHA-384/512 checksummed logical snapshot of clusters (+ envelope-encrypted `secrets.Bundle`), topology, machines, pools, patches, bindings, rules, schematics, and policies; supports optional ML-DSA-87 signature (`S-0002 R2`, `S-0002 R3`)
+- `ImportState`: transactional import re-encrypting every `secrets.Bundle` under the target server's `KeyManager`, with `dry_run` conflict report (`S-0007 R3`)
+- `RotateMasterKey`: zero-downtime re-wrapping of stored cluster DEKs (`S-0002 R2`)
+
+### `OperationsService` (Reconcile & Lifecycle)
+- `ApplyMachineConfig` (supports `insecure` Maintenance Mode push, `dry_run`, `TRY` rollback timeout, `NO_REBOOT` / `AUTO` / `STAGED` / `REBOOT`)
+- `BootstrapCluster` (initial etcd bootstrap on first control-plane node)
+- `ReconcileCluster`
+- `DecommissionMachine` (idempotent drain + etcd leave + Talos reset)
+- `MoveMachine` (guarded by `cluster_locked` / `managed_by` unless `force=true` — `S-0005 R3`)
+- `UpgradeTalos`, `UpgradeKubernetes` (Phase 5 failure-domain-aware rolling upgrades)
+- `ReportOperationProgress` (callback RPC for remote/Temporal executors to update step state, `applied_config_hash`, `observed_talos_version`, `observed_k8s_version`, `observed_schematic_id`)
+- `GetOperation`, `ListOperations`, `WatchOperation` (server-streaming progress events)
+
+## Standard Error Mapping
+
+| Condition | Connect Code |
+|-----------|--------------|
+| Missing or invalid credentials | `CodeUnauthenticated` |
+| RBAC policy or cluster TTL/role/group denial | `CodePermissionDenied` |
+| Multi-cluster / dual-role selector overlap, `cluster_locked`, or IaC `managed_by` conflict without `force` | `CodeFailedPrecondition` |
+| Invalid patch syntax, template missing key, or Talos `Validate` failure | `CodeInvalidArgument` |
+| Unknown resource ID or identifier | `CodeNotFound` |
+| Duplicate unique name or `(kind, value)` identifier | `CodeAlreadyExists` |
+
+## Changelog
+
+| Date | Change |
+|------|--------|
+| 2026-12-26 | Initial v2 `sigils.v1` contract drafted from architecture plan |

@@ -1,0 +1,25 @@
+## ADDED Requirements
+
+### Requirement: Logical state export and import
+The system SHALL expose `StateService.ExportState` and `StateService.ImportState` to
+serialize and transactionally restore all clusters (with PQC envelope-encrypted
+`secrets.Bundle`), topology, machines, identifiers, pools, patches, bindings, label
+rules, schematic rules, and access policies across storage backends.
+(Constrained by: `S-0001 R4`, `S-0002 R2`, `S-0002 R3`, `S-0007 R3`)
+
+#### Scenario: Cross-key state migration import
+- **WHEN** Server A exports state and Server B (using a different `KeyManager` master key) runs `ImportState`
+- **THEN** every cluster's `secrets.Bundle` is re-encrypted under Server B's `KeyManager` inside a single transaction and renders identical `desired_config_hash` values for all machines
+
+#### Scenario: Dry-run conflict detection
+- **WHEN** `ImportState` is called with `dry_run = true` against a target containing conflicting names or identifiers
+- **THEN** a conflict report is returned and zero rows are written to the target database
+
+### Requirement: Master key rotation RPC
+The system SHALL expose `StateService.RotateMasterKey` to re-wrap stored cluster DEKs
+under a newly activated `KeyManager` key ID without downtime.
+(Constrained by: `S-0002 R2`)
+
+#### Scenario: Rotate key via RPC
+- **WHEN** an authorized operator calls `StateService.RotateMasterKey`
+- **THEN** all persisted cluster envelopes are updated to the new `key_id` and subsequent renders succeed without accessing the retired key

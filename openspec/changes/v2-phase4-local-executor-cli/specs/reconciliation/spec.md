@@ -1,0 +1,35 @@
+## ADDED Requirements
+
+### Requirement: Built-in local ExecutorPluginService implementation
+The system SHALL ship an in-process `local` executor implementing
+`ExecutorPluginService` (`ApplyMachineConfig`, `BootstrapCluster`,
+`DecommissionMachine`, `MoveMachine`) so Day-0 bootstrap and homelab deployments
+operate without an external orchestrator.
+(Constrained by: `S-0007 R2`, `S-0008 R2`, `S-0008 R3`)
+
+#### Scenario: Outbound Maintenance Mode provisioning
+- **WHEN** `ApplyMachineConfig` is invoked with `insecure_maintenance_mode = true` against a node booted in Talos Maintenance Mode
+- **THEN** the local executor connects outbound to `management_address:50000`, pushes the rendered multi-doc config, and updates `applied_config_hash` and `sync_status = "in_sync"`
+
+#### Scenario: In-place MoveMachine without compute reprovisioning
+- **WHEN** `MoveMachine` targets an unlocked `managed_by = "sigils"` machine
+- **THEN** the executor drains the node, leaves etcd if control plane, issues Talos `Reset` into Maintenance Mode, updates cluster membership, and applies the destination cluster's config outbound
+
+#### Scenario: Reject MoveMachine on Terraform-owned machine without force
+- **WHEN** `MoveMachine` targets a machine with `managed_by = "terraform"` and `force = false`
+- **THEN** the operation is rejected with `CodeFailedPrecondition` (`S-0005 R3`)
+
+### Requirement: Machine sync state machine and reconcile policies
+The system SHALL track per-machine `sync_status` (`pending_bootstrap`,
+`bootstrap_applied`, `out_of_sync`, `applying`, `in_sync`, `apply_failed`) and enforce
+configurable `reconcile_policy` (`manual`, `auto_post_bootstrap`, `auto_no_reboot`,
+`auto`), using Talos `DryRun` pre-checks and `TRY` rollback timeouts when requested.
+(Constrained by: `S-0008 R2`)
+
+#### Scenario: Auto post-bootstrap Stage-2 apply
+- **WHEN** a cluster uses `reconcile_policy = "auto_post_bootstrap"` and a `bootstrap_applied` machine finishes enrichment and becomes reachable on `apid:50000`
+- **THEN** the reconciler automatically pushes the Stage-2 full config and transitions the machine to `in_sync`
+
+#### Scenario: Auto no-reboot gates reboot-requiring changes
+- **WHEN** a cluster uses `reconcile_policy = "auto_no_reboot"` and Talos `DryRun` reports that a config diff requires a reboot
+- **THEN** the reconciler leaves the machine `out_of_sync` and does not reboot the node without explicit operator action
