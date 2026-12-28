@@ -1,4 +1,6 @@
-## ADDED Requirements
+# Specification: reconciliation
+
+## Requirements
 
 ### Requirement: Built-in local ExecutorPluginService implementation
 The system SHALL ship an in-process `local` executor implementing

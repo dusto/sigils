@@ -1,5 +1,4 @@
-
-FROM golang:1.23 AS build
+FROM golang:1.27 AS build
 
 ARG VERSION
 ARG GIT_COMMIT_SHA
@@ -14,7 +13,7 @@ RUN go mod download
 COPY . ./
 
 RUN mkdir -p /data/sigils
-RUN CGO_ENABLED=1 GOOS=linux go build \
+RUN CGO_ENABLED=0 GOOS=linux go build \
  -ldflags " \
  -s -w \
  -X 'github.com/dusto/sigils/internal/version.Version=${VERSION}' \
@@ -22,9 +21,9 @@ RUN CGO_ENABLED=1 GOOS=linux go build \
  -X 'github.com/dusto/sigils/internal/version.GIT_BRANCH=${GIT_REF}' \
  -X 'github.com/dusto/sigils/internal/version.GIT_BUILD=${GIT_BUILD}' \
  " \
- -o /sigils
+ -o /sigils .
 
-FROM gcr.io/distroless/base-debian12 AS release
+FROM gcr.io/distroless/static-debian12 AS release
 
 WORKDIR /
 USER nonroot:nonroot
@@ -32,9 +31,9 @@ USER nonroot:nonroot
 COPY --from=build --chown=nonroot:nonroot /sigils /sigils
 COPY --from=build --chown=nonroot:nonroot /data /data
 
-# Default port if no params passed
-EXPOSE 8888
-# Default port for metrics
+# ConnectRPC control plane
+EXPOSE 9090
+# Prometheus metrics
 EXPOSE 9001
 
 ENTRYPOINT ["/sigils"]
