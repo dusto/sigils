@@ -1,0 +1,914 @@
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	talosmachine "github.com/siderolabs/talos/pkg/machinery/api/machine"
+	talosrole "github.com/siderolabs/talos/pkg/machinery/role"
+	"go.temporal.io/sdk/testsuite"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	pluginv1 "github.com/dusto/sigils/gen/proto/sigils/plugin/v1"
+	"github.com/dusto/sigils/gen/proto/sigils/plugin/v1/pluginv1connect"
+	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
+	"github.com/dusto/sigils/gen/proto/sigils/v1/sigilsv1connect"
+)
+
+type mockMachineSvc struct {
+	sigilsv1connect.UnimplementedMachineServiceHandler
+	mu       sync.Mutex
+	machines map[string]*sigilsv1.Machine
+}
+
+func (m *mockMachineSvc) GetMachine(_ context.Context, req *connect.Request[sigilsv1.GetMachineRequest]) (*connect.Response[sigilsv1.GetMachineResponse], error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if machine, ok := m.machines[req.Msg.GetId()]; ok {
+		return connect.NewResponse(&sigilsv1.GetMachineResponse{Machine: machine}), nil
+	}
+	return nil, connect.NewError(connect.CodeNotFound, errors.New("machine not found"))
+}
+
+type mockConfigSvc struct {
+	mu      sync.Mutex
+	renders []string
+	denyCP  map[string]bool
+	yamlFn  func(machineID string) *sigilsv1.RenderMachineConfigResponse
+}
+
+func (m *mockConfigSvc) RenderBootstrapConfig(context.Context, *connect.Request[sigilsv1.RenderBootstrapConfigRequest]) (*connect.Response[sigilsv1.RenderBootstrapConfigResponse], error) {
+	return nil, nil
+}
+func (m *mockConfigSvc) RenderMachineConfig(_ context.Context, req *connect.Request[sigilsv1.RenderMachineConfigRequest]) (*connect.Response[sigilsv1.RenderMachineConfigResponse], error) {
+	m.mu.Lock()
+	m.renders = append(m.renders, req.Msg.GetMachineId())
+	denied := m.denyCP[req.Msg.GetMachineId()]
+	fn := m.yamlFn
+	m.mu.Unlock()
+	if denied {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("control-plane machine configs cannot be retrieved by external executors"))
+	}
+	if fn != nil {
+		return connect.NewResponse(fn(req.Msg.GetMachineId())), nil
+	}
+	return connect.NewResponse(&sigilsv1.RenderMachineConfigResponse{
+		Yaml:              []byte("version: v1alpha1\nmachine:\n  type: worker\n"),
+		DesiredConfigHash: "sha384:abcdef123456",
+		SchematicId:       "nvidia-schem",
+		InstallerImage:    "factory.talos.dev/installer/nvidia-schem:v1.14.0",
+	}), nil
+}
+func (m *mockConfigSvc) DiffMachineConfig(context.Context, *connect.Request[sigilsv1.DiffMachineConfigRequest]) (*connect.Response[sigilsv1.DiffMachineConfigResponse], error) {
+	return nil, nil
+}
+
+type mockCredSvc struct {
+	mu            sync.Mutex
+	mints         atomic.Int32
+	reqs          []*sigilsv1.MintTalosConfigRequest
+	allowedRoles  map[string][]string // optional clusterID -> allowed roles enforcement
+	enforceGrants bool
+}
+
+func (m *mockCredSvc) GetKubeconfig(context.Context, *connect.Request[sigilsv1.GetKubeconfigRequest]) (*connect.Response[sigilsv1.GetKubeconfigResponse], error) {
+	return nil, nil
+}
+func (m *mockCredSvc) MintTalosConfig(_ context.Context, req *connect.Request[sigilsv1.MintTalosConfigRequest]) (*connect.Response[sigilsv1.MintTalosConfigResponse], error) {
+	if req.Msg.GetTtl().AsDuration() > 5*time.Minute {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("TTL exceeds 5m"))
+	}
+	m.mu.Lock()
+	if m.enforceGrants {
+		allowed := m.allowedRoles[req.Msg.GetClusterId()]
+		for _, r := range req.Msg.GetRoles() {
+			if !slices.Contains(allowed, r) {
+				m.mu.Unlock()
+				return nil, connect.NewError(connect.CodePermissionDenied, errors.New("requested role not permitted by cluster grant: "+r))
+			}
+		}
+	}
+	m.reqs = append(m.reqs, req.Msg)
+	m.mu.Unlock()
+	m.mints.Add(1)
+	return connect.NewResponse(&sigilsv1.MintTalosConfigResponse{
+		TalosconfigYaml: []byte("context: " + req.Msg.GetClusterId() + " roles=" + strings.Join(req.Msg.GetRoles(), ",") + "\n# -----BEGIN PRIVATE KEY----- SUPER_SECRET_EPHEMERAL_KEY"),
+		Serial:          "ser-1",
+		ExpiresAt:       timestamppb.New(time.Now().Add(5 * time.Minute)),
+	}), nil
+}
+func (m *mockCredSvc) MintKubeconfig(context.Context, *connect.Request[sigilsv1.MintKubeconfigRequest]) (*connect.Response[sigilsv1.MintKubeconfigResponse], error) {
+	return nil, nil
+}
+
+type mockOpsSvc struct {
+	mu           sync.Mutex
+	reports      []*sigilsv1.ReportOperationProgressRequest
+	ops          map[string]*sigilsv1.Operation
+	onMaintReady func(machineID string)
+}
+
+func (m *mockOpsSvc) ApplyMachineConfig(context.Context, *connect.Request[sigilsv1.ApplyMachineConfigRequest]) (*connect.Response[sigilsv1.ApplyMachineConfigResponse], error) {
+	return nil, nil
+}
+func (m *mockOpsSvc) BootstrapCluster(context.Context, *connect.Request[sigilsv1.BootstrapClusterRequest]) (*connect.Response[sigilsv1.BootstrapClusterResponse], error) {
+	return nil, nil
+}
+func (m *mockOpsSvc) ReconcileCluster(context.Context, *connect.Request[sigilsv1.ReconcileClusterRequest]) (*connect.Response[sigilsv1.ReconcileClusterResponse], error) {
+	return nil, nil
+}
+func (m *mockOpsSvc) DecommissionMachine(context.Context, *connect.Request[sigilsv1.DecommissionMachineRequest]) (*connect.Response[sigilsv1.DecommissionMachineResponse], error) {
+	return nil, nil
+}
+func (m *mockOpsSvc) MoveMachine(context.Context, *connect.Request[sigilsv1.MoveMachineRequest]) (*connect.Response[sigilsv1.MoveMachineResponse], error) {
+	return nil, nil
+}
+func (m *mockOpsSvc) UpgradeTalos(context.Context, *connect.Request[sigilsv1.UpgradeTalosRequest]) (*connect.Response[sigilsv1.UpgradeTalosResponse], error) {
+	return nil, nil
+}
+func (m *mockOpsSvc) UpgradeKubernetes(context.Context, *connect.Request[sigilsv1.UpgradeKubernetesRequest]) (*connect.Response[sigilsv1.UpgradeKubernetesResponse], error) {
+	return nil, nil
+}
+func (m *mockOpsSvc) ReportOperationProgress(_ context.Context, req *connect.Request[sigilsv1.ReportOperationProgressRequest]) (*connect.Response[sigilsv1.ReportOperationProgressResponse], error) {
+	m.mu.Lock()
+	m.reports = append(m.reports, req.Msg)
+	hook := m.onMaintReady
+	m.mu.Unlock()
+	if req.Msg.GetStep() == "maintenance_ready" && hook != nil {
+		hook(req.Msg.GetMachineId())
+	}
+	return connect.NewResponse(&sigilsv1.ReportOperationProgressResponse{
+		Operation: &sigilsv1.Operation{Id: req.Msg.GetOperationId(), Status: req.Msg.GetStatus()},
+	}), nil
+}
+func (m *mockOpsSvc) GetOperation(_ context.Context, req *connect.Request[sigilsv1.GetOperationRequest]) (*connect.Response[sigilsv1.GetOperationResponse], error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if op, ok := m.ops[req.Msg.GetId()]; ok {
+		return connect.NewResponse(&sigilsv1.GetOperationResponse{Operation: op}), nil
+	}
+	return connect.NewResponse(&sigilsv1.GetOperationResponse{Operation: &sigilsv1.Operation{Id: req.Msg.GetId()}}), nil
+}
+func (m *mockOpsSvc) ListOperations(context.Context, *connect.Request[sigilsv1.ListOperationsRequest]) (*connect.Response[sigilsv1.ListOperationsResponse], error) {
+	return nil, nil
+}
+func (m *mockOpsSvc) WatchOperation(context.Context, *connect.Request[sigilsv1.WatchOperationRequest], *connect.ServerStream[sigilsv1.WatchOperationResponse]) error {
+	return nil
+}
+
+type recordingRunner struct {
+	mu                 sync.Mutex
+	events             []string
+	appliedConfigs     [][]byte
+	applyInsecureFlags []bool
+	upgradeImages      []string
+	upgradeTargets     []string
+	k8sAddrs           []string
+	failFirstUpgrade   bool
+	upgradeAttempts    atomic.Int32
+	waitMaintErr       error
+	precheckQuorumErr  error
+}
+
+func (r *recordingRunner) ApplyConfiguration(_ context.Context, addr string, cfgYAML, _ []byte, _ string, insecureMaintenance, _ bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, "apply:"+addr)
+	r.appliedConfigs = append(r.appliedConfigs, append([]byte(nil), cfgYAML...))
+	r.applyInsecureFlags = append(r.applyInsecureFlags, insecureMaintenance)
+	return nil
+}
+func (r *recordingRunner) EtcdLeave(_ context.Context, addr string, tc []byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, "etcd_leave:"+addr+":"+firstLine(tc))
+	return nil
+}
+func (r *recordingRunner) Reset(_ context.Context, addr string, tc []byte, _ bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, "reset:"+addr+":"+firstLine(tc))
+	return nil
+}
+func (r *recordingRunner) WaitMaintenanceReady(_ context.Context, addr string, _ time.Duration) error {
+	r.mu.Lock()
+	r.events = append(r.events, "wait_maintenance:"+addr)
+	err := r.waitMaintErr
+	r.mu.Unlock()
+	return err
+}
+func (r *recordingRunner) VerifyEtcdQuorumForDisruption(_ context.Context, addr string, tc []byte, _ []string) error {
+	if len(tc) == 0 {
+		return errors.New("missing precheck cert")
+	}
+	r.mu.Lock()
+	r.events = append(r.events, "precheck_quorum:"+addr+":"+firstLine(tc))
+	err := r.precheckQuorumErr
+	r.mu.Unlock()
+	return err
+}
+func (r *recordingRunner) Upgrade(_ context.Context, addr string, tc []byte, installerImage string) error {
+	if len(tc) == 0 {
+		return errors.New("missing ephemeral cert")
+	}
+	if r.failFirstUpgrade && r.upgradeAttempts.Add(1) == 1 {
+		return errors.New("node temporarily unreachable")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, "upgrade:"+addr+":"+firstLine(tc))
+	r.upgradeImages = append(r.upgradeImages, installerImage)
+	r.upgradeTargets = append(r.upgradeTargets, addr)
+	return nil
+}
+func (r *recordingRunner) VerifyNodeUpgrade(_ context.Context, addr string, tc []byte, targetVersion string, _ bool, _ []string, _ int) (string, error) {
+	if len(tc) == 0 {
+		return "", errors.New("missing verify cert")
+	}
+	r.mu.Lock()
+	r.events = append(r.events, "verify:"+addr+":"+firstLine(tc))
+	r.mu.Unlock()
+	return targetVersion, nil
+}
+func (r *recordingRunner) UpgradeKubernetes(_ context.Context, addr string, tc []byte, targetVersion string, _ bool) error {
+	if len(tc) == 0 {
+		return errors.New("missing k8s upgrade cert")
+	}
+	r.mu.Lock()
+	r.events = append(r.events, "upgrade_k8s:"+addr+":"+targetVersion+":"+firstLine(tc))
+	r.k8sAddrs = append(r.k8sAddrs, addr)
+	r.mu.Unlock()
+	return nil
+}
+
+func firstLine(b []byte) string {
+	line, _, _ := strings.Cut(string(b), "\n")
+	return line
+}
+
+func TestRequiredTalosRolesMatchPinnedTalosV114RPCRoleTable(t *testing.T) {
+	// Pinned Talos v1.14.9 machined.go authorization table:
+	//   /machine.MachineService/ApplyConfiguration (configured) -> Admin
+	//   /machine.MachineService/EtcdLeaveCluster               -> Admin
+	//   /machine.MachineService/Reset                          -> Admin
+	//   /machine.MachineService/Upgrade                        -> Admin
+	//   /machine.MachineService/Kubeconfig                     -> Admin
+	//   /machine.MachineService/Version, ServiceList, Etcd*    -> Admin, Operator, Reader
+	upstreamAllowed := map[string]talosrole.Set{
+		"APPLY_CONFIG":         talosrole.MakeSet(talosrole.Admin),
+		"MOVE_MACHINE":         talosrole.MakeSet(talosrole.Admin),
+		"DECOMMISSION_MACHINE": talosrole.MakeSet(talosrole.Admin),
+		"UPGRADE_TALOS":        talosrole.MakeSet(talosrole.Admin),
+		"UPGRADE_KUBERNETES":   talosrole.MakeSet(talosrole.Admin),
+		"precheck_etcd_quorum": talosrole.MakeSet(talosrole.Admin, talosrole.Operator, talosrole.Reader),
+		"verify_upgrade":       talosrole.MakeSet(talosrole.Admin, talosrole.Operator, talosrole.Reader),
+	}
+
+	for step, allowedSet := range upstreamAllowed {
+		requested := requiredTalosRoles(step)
+		parsed, unknown := talosrole.Parse(requested)
+		if len(unknown) > 0 {
+			t.Fatalf("step %s returned unknown Talos roles: %v", step, unknown)
+		}
+		if !allowedSet.IncludesAny(parsed) {
+			t.Fatalf("step %s requested roles %v which are NOT authorized by pinned Talos v1.14.9 RPC role table (allowed=%v)", step, requested, allowedSet.Strings())
+		}
+	}
+	if !slices.Equal(requiredTalosRoles("precheck_etcd_quorum"), []string{"os:reader"}) {
+		t.Fatalf("expected least-privilege os:reader for precheck_etcd_quorum, got %v", requiredTalosRoles("precheck_etcd_quorum"))
+	}
+	if !slices.Equal(requiredTalosRoles("verify_upgrade"), []string{"os:reader"}) {
+		t.Fatalf("expected least-privilege os:reader for verify_upgrade, got %v", requiredTalosRoles("verify_upgrade"))
+	}
+}
+
+func TestTemporalWorkflowControlPlaneUpgradeUsesTargetImageWithoutRenderAndRemints(t *testing.T) {
+	machineSvc := &mockMachineSvc{
+		machines: map[string]*sigilsv1.Machine{
+			"cp-1": {Id: "cp-1", Name: "cp-1", ClusterId: "cluster-prod", Role: "controlplane", ManagementAddress: "10.42.0.11:50000"},
+		},
+	}
+	// Core denies RenderMachineConfig for control-plane machines; UPGRADE_TALOS MUST NOT call it!
+	cfgSvc := &mockConfigSvc{denyCP: map[string]bool{"cp-1": true}}
+	credSvc := &mockCredSvc{
+		enforceGrants: true,
+		allowedRoles: map[string][]string{
+			"cluster-prod": {"os:admin", "os:reader"},
+		},
+	}
+	opsSvc := &mockOpsSvc{
+		ops: map[string]*sigilsv1.Operation{
+			"op-temporal-1": {
+				Id:            "op-temporal-1",
+				Kind:          "UPGRADE_TALOS",
+				TargetVersion: "v1.15.0",
+				ProgressJson:  `{"upgrade_targets":{"cp-1":{"installer_image":"factory.talos.dev/installer/nvidia-schem:v1.15.0","schematic_id":"nvidia-schem","target_version":"v1.15.0"}}}`,
+			},
+		},
+	}
+	mux := http.NewServeMux()
+	mux.Handle(sigilsv1connect.NewMachineServiceHandler(machineSvc))
+	mux.Handle(sigilsv1connect.NewConfigServiceHandler(cfgSvc))
+	mux.Handle(sigilsv1connect.NewCredentialServiceHandler(credSvc))
+	mux.Handle(sigilsv1connect.NewOperationsServiceHandler(opsSvc))
+	sigilsSrv := httptest.NewServer(mux)
+	defer sigilsSrv.Close()
+
+	var ts testsuite.WorkflowTestSuite
+	env := ts.NewTestWorkflowEnvironment()
+	runner := &recordingRunner{failFirstUpgrade: true}
+	acts := &Activities{
+		SigilsEndpoint: sigilsSrv.URL,
+		ServiceToken:   "sgl_worker_scoped",
+		HTTPClient:     sigilsSrv.Client(),
+		Runner:         runner,
+	}
+	env.RegisterWorkflow(SigilsOperationWorkflow)
+	env.RegisterActivity(acts)
+
+	input := OperationWorkflowInput{
+		OperationID:       "op-temporal-1",
+		Kind:              "UPGRADE_TALOS",
+		ClusterID:         "cluster-prod",
+		MachineIDs:        []string{"cp-1"},
+		DesiredConfigHash: "sha384:abcdef123456",
+		ApplyMode:         "AUTO",
+		TargetVersion:     "v1.15.0",
+	}
+
+	inBytes, _ := json.Marshal(input)
+	if strings.Contains(string(inBytes), "PRIVATE KEY") || strings.Contains(string(inBytes), "secrets.Bundle") {
+		t.Fatalf("workflow input contains secret material: %s", string(inBytes))
+	}
+
+	env.ExecuteWorkflow(SigilsOperationWorkflow, input)
+	if !env.IsWorkflowCompleted() || env.GetWorkflowError() != nil {
+		t.Fatalf("workflow failed: completed=%v err=%v", env.IsWorkflowCompleted(), env.GetWorkflowError())
+	}
+
+	var result OperationWorkflowOutput
+	if err := env.GetWorkflowResult(&result); err != nil {
+		t.Fatalf("GetWorkflowResult: %v", err)
+	}
+	resBytes, _ := json.Marshal(result)
+	if strings.Contains(string(resBytes), "PRIVATE KEY") || strings.Contains(string(resBytes), "SUPER_SECRET_EPHEMERAL_KEY") {
+		t.Fatalf("workflow output/history leaked private key material: %s", string(resBytes))
+	}
+
+	// RenderMachineConfig MUST NEVER be called during UPGRADE_TALOS (control-plane secrets stay untouched).
+	cfgSvc.mu.Lock()
+	renderCalls := len(cfgSvc.renders)
+	cfgSvc.mu.Unlock()
+	if renderCalls != 0 {
+		t.Fatalf("expected 0 RenderMachineConfig calls during UPGRADE_TALOS, got %d", renderCalls)
+	}
+
+	// Every mint request must carry the resolved endpoint [10.42.0.11] and least-privilege roles.
+	if credSvc.mints.Load() < 5 {
+		t.Fatalf("expected >= 5 fresh 5m ephemeral cert mints across retry (attempt1 precheck+upgrade + attempt2 precheck+upgrade+verify), got %d", credSvc.mints.Load())
+	}
+	credSvc.mu.Lock()
+	for i, req := range credSvc.reqs {
+		if !slices.Equal(req.GetEndpoints(), []string{"10.42.0.11"}) {
+			t.Fatalf("mint request %d expected Endpoints [10.42.0.11], got %v", i, req.GetEndpoints())
+		}
+	}
+	credSvc.mu.Unlock()
+
+	if len(runner.upgradeTargets) != 1 || runner.upgradeTargets[0] != "10.42.0.11:50000" {
+		t.Fatalf("expected runner Upgrade to target 10.42.0.11:50000, got %v", runner.upgradeTargets)
+	}
+	if len(runner.upgradeImages) != 1 || runner.upgradeImages[0] != "factory.talos.dev/installer/nvidia-schem:v1.15.0" {
+		t.Fatalf("expected runner Upgrade to use target-version v1.15.0 image, got %v", runner.upgradeImages)
+	}
+
+	// Cluster grant lacking os:admin MUST fail mutating UPGRADE_TALOS before calling Upgrade.
+	credSvc.mu.Lock()
+	credSvc.allowedRoles["cluster-prod"] = []string{"os:operator", "os:reader"}
+	credSvc.mu.Unlock()
+	deniedRunner := &recordingRunner{}
+	deniedActs := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "sgl_worker_scoped", HTTPClient: sigilsSrv.Client(), Runner: deniedRunner}
+	if _, err := deniedActs.ExecuteMachineStep(context.Background(), MachineStepInput{
+		OperationID:   "op-temporal-1",
+		Kind:          "UPGRADE_TALOS",
+		ClusterID:     "cluster-prod",
+		MachineID:     "cp-1",
+		AllMachineIDs: []string{"cp-1"},
+		TargetVersion: "v1.15.0",
+	}); err == nil || !strings.Contains(err.Error(), "os:admin") {
+		t.Fatalf("expected cluster grant without os:admin to reject UPGRADE_TALOS, got: %v", err)
+	}
+	if len(deniedRunner.upgradeTargets) != 0 {
+		t.Fatalf("runner Upgrade must not be called when os:admin grant is rejected")
+	}
+
+	// Pre-upgrade etcd quorum check failure MUST abort BEFORE calling Runner.Upgrade.
+	credSvc.mu.Lock()
+	credSvc.allowedRoles["cluster-prod"] = []string{"os:admin", "os:reader"}
+	credSvc.mu.Unlock()
+	precheckFailRunner := &recordingRunner{precheckQuorumErr: errors.New("insufficient etcd quorum margin: 2/2 voters")}
+	precheckActs := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "sgl_worker_scoped", HTTPClient: sigilsSrv.Client(), Runner: precheckFailRunner}
+	if _, err := precheckActs.ExecuteMachineStep(context.Background(), MachineStepInput{
+		OperationID:   "op-temporal-1",
+		Kind:          "UPGRADE_TALOS",
+		ClusterID:     "cluster-prod",
+		MachineID:     "cp-1",
+		AllMachineIDs: []string{"cp-1"},
+		TargetVersion: "v1.15.0",
+	}); err == nil || !strings.Contains(err.Error(), "pre-upgrade etcd quorum check") {
+		t.Fatalf("expected pre-upgrade quorum check error, got: %v", err)
+	}
+	if len(precheckFailRunner.upgradeTargets) != 0 {
+		t.Fatalf("runner Upgrade must NOT be called when pre-upgrade etcd quorum check fails")
+	}
+}
+
+func TestValidateEtcdQuorumRejectsTwoVoterClusterBeforeDisruption(t *testing.T) {
+	status := func(id, leader uint64) *talosmachine.EtcdMemberStatus {
+		return &talosmachine.EtcdMemberStatus{MemberId: id, Leader: leader}
+	}
+	voters2 := []*talosmachine.EtcdMember{{Id: 1, Hostname: "cp-1"}, {Id: 2, Hostname: "cp-2"}}
+	statuses2 := []*talosmachine.EtcdMemberStatus{status(1, 1), status(2, 1)}
+	if err := validateEtcdQuorum(voters2, statuses2, status(1, 1), nil, true); err == nil || !strings.Contains(err.Error(), "insufficient etcd quorum margin") {
+		t.Fatalf("expected 2-voter etcd cluster to fail disruption margin check, got: %v", err)
+	}
+
+	voters3 := []*talosmachine.EtcdMember{{Id: 1, Hostname: "cp-1"}, {Id: 2, Hostname: "cp-2"}, {Id: 3, Hostname: "cp-3"}}
+	if err := validateEtcdQuorum(voters3, []*talosmachine.EtcdMemberStatus{status(1, 1), status(2, 1)}, status(1, 1), nil, true); err == nil || !strings.Contains(err.Error(), "insufficient etcd quorum margin") {
+		t.Fatalf("expected degraded 2/3 etcd cluster to fail disruption margin check, got: %v", err)
+	}
+	if err := validateEtcdQuorum(voters3, []*talosmachine.EtcdMemberStatus{status(1, 1), status(2, 1), status(3, 1)}, status(1, 1), nil, true); err != nil {
+		t.Fatalf("expected healthy 3/3 etcd cluster to pass disruption margin check, got: %v", err)
+	}
+}
+
+func TestTemporalMoveMachineResetsSourceVerifiesMaintenanceAndAppliesDestination(t *testing.T) {
+	ctx := context.Background()
+	currentCluster := "source-cluster"
+	machineSvc := &mockMachineSvc{
+		machines: map[string]*sigilsv1.Machine{
+			"m-move": {Id: "m-move", Name: "cp-move", ClusterId: "source-cluster", Role: "controlplane", ManagementAddress: "10.42.0.20"},
+		},
+	}
+	cfgSvc := &mockConfigSvc{
+		yamlFn: func(_ string) *sigilsv1.RenderMachineConfigResponse {
+			return &sigilsv1.RenderMachineConfigResponse{
+				Yaml:              []byte("cluster: " + currentCluster + "\n"),
+				DesiredConfigHash: "sha384:dest-hash",
+				SchematicId:       "base-schem",
+			}
+		},
+	}
+	credSvc := &mockCredSvc{
+		enforceGrants: true,
+		allowedRoles: map[string][]string{
+			"source-cluster": {"os:admin"},
+		},
+	}
+	opsSvc := &mockOpsSvc{
+		ops: map[string]*sigilsv1.Operation{
+			"op-move-1": {
+				Id:           "op-move-1",
+				Kind:         "MOVE_MACHINE",
+				ProgressJson: `{"move":{"source_cluster_id":"source-cluster","source_role":"controlplane","target_cluster_id":"dest-cluster","target_role":"worker"}}`,
+			},
+		},
+		onMaintReady: func(_ string) {
+			currentCluster = "dest-cluster"
+		},
+	}
+	mux := http.NewServeMux()
+	mux.Handle(sigilsv1connect.NewMachineServiceHandler(machineSvc))
+	mux.Handle(sigilsv1connect.NewConfigServiceHandler(cfgSvc))
+	mux.Handle(sigilsv1connect.NewCredentialServiceHandler(credSvc))
+	mux.Handle(sigilsv1connect.NewOperationsServiceHandler(opsSvc))
+	sigilsSrv := httptest.NewServer(mux)
+	defer sigilsSrv.Close()
+
+	// 1. If WaitMaintenanceReady fails, membership commit MUST NOT happen and ApplyConfiguration MUST NOT run.
+	failRunner := &recordingRunner{waitMaintErr: errors.New("still serving old cluster mTLS")}
+	failActs := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "tok", HTTPClient: sigilsSrv.Client(), Runner: failRunner}
+	if _, err := failActs.ExecuteMachineStep(ctx, MachineStepInput{
+		OperationID: "op-move-1",
+		Kind:        "MOVE_MACHINE",
+		ClusterID:   "dest-cluster",
+		MachineID:   "m-move",
+	}); err == nil {
+		t.Fatalf("expected MOVE_MACHINE to fail when WaitMaintenanceReady fails")
+	}
+	if currentCluster != "source-cluster" {
+		t.Fatalf("expected membership NOT committed on WaitMaintenanceReady failure, got %q", currentCluster)
+	}
+	if len(failRunner.appliedConfigs) != 0 {
+		t.Fatalf("destination config MUST NOT be applied when WaitMaintenanceReady fails")
+	}
+
+	// 2. Full MOVE_MACHINE executes EtcdLeave(source, os:admin) -> Reset(source, os:admin) -> WaitMaintenanceReady -> commit -> ApplyConfiguration(dest, insecureMaintenance=true).
+	okRunner := &recordingRunner{}
+	okActs := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "tok", HTTPClient: sigilsSrv.Client(), Runner: okRunner}
+	res, err := okActs.ExecuteMachineStep(ctx, MachineStepInput{
+		OperationID: "op-move-1",
+		Kind:        "MOVE_MACHINE",
+		ClusterID:   "dest-cluster",
+		MachineID:   "m-move",
+	})
+	if err != nil {
+		t.Fatalf("MOVE_MACHINE failed: %v", err)
+	}
+	if res.AppliedConfigHash != "sha384:dest-hash" || currentCluster != "dest-cluster" {
+		t.Fatalf("expected committed destination move, res=%+v cluster=%q", res, currentCluster)
+	}
+	wantSeq := []string{
+		"etcd_leave:10.42.0.20:context: source-cluster roles=os:admin",
+		"reset:10.42.0.20:context: source-cluster roles=os:admin",
+		"wait_maintenance:10.42.0.20",
+		"apply:10.42.0.20",
+	}
+	if !slices.Equal(okRunner.events, wantSeq) {
+		t.Fatalf("unexpected MOVE_MACHINE execution sequence:\n got: %v\nwant: %v", okRunner.events, wantSeq)
+	}
+	if len(okRunner.appliedConfigs) != 1 || !strings.Contains(string(okRunner.appliedConfigs[0]), "cluster: dest-cluster") {
+		t.Fatalf("expected destination cluster YAML applied, got %q", okRunner.appliedConfigs)
+	}
+	if len(okRunner.applyInsecureFlags) != 1 || !okRunner.applyInsecureFlags[0] {
+		t.Fatalf("expected destination ApplyConfiguration to run in maintenance mode")
+	}
+}
+
+func TestSharedActivitiesSafeUnderConcurrentWorkflows(t *testing.T) {
+	ctx := context.Background()
+	machineSvc := &mockMachineSvc{
+		machines: map[string]*sigilsv1.Machine{
+			"w-1": {Id: "w-1", Name: "w-1", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.42.0.31"},
+			"w-2": {Id: "w-2", Name: "w-2", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.42.0.32"},
+		},
+	}
+	credSvc := &mockCredSvc{}
+	opsSvc := &mockOpsSvc{}
+	mux := http.NewServeMux()
+	mux.Handle(sigilsv1connect.NewMachineServiceHandler(machineSvc))
+	mux.Handle(sigilsv1connect.NewConfigServiceHandler(&mockConfigSvc{}))
+	mux.Handle(sigilsv1connect.NewCredentialServiceHandler(credSvc))
+	mux.Handle(sigilsv1connect.NewOperationsServiceHandler(opsSvc))
+	sigilsSrv := httptest.NewServer(mux)
+	defer sigilsSrv.Close()
+
+	sharedActs := &Activities{
+		SigilsEndpoint: sigilsSrv.URL,
+		ServiceToken:   "tok",
+		HTTPClient:     sigilsSrv.Client(),
+		Runner:         &recordingRunner{},
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := range 8 {
+		wg.Add(1)
+		mID := "w-1"
+		if i%2 == 1 {
+			mID = "w-2"
+		}
+		go func(id string) {
+			defer wg.Done()
+			_, err := sharedActs.ExecuteMachineStep(ctx, MachineStepInput{
+				OperationID: "op-conc",
+				Kind:        "APPLY_CONFIG",
+				ClusterID:   "c-1",
+				MachineID:   id,
+			})
+			errs <- err
+		}(mID)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent ExecuteMachineStep failed: %v", err)
+		}
+	}
+}
+
+type fakeTalosServer struct {
+	talosmachine.UnimplementedMachineServiceServer
+	mu          sync.Mutex
+	appliedData []byte
+}
+
+func (f *fakeTalosServer) Version(_ context.Context, _ *emptypb.Empty) (*talosmachine.VersionResponse, error) {
+	return &talosmachine.VersionResponse{
+		Messages: []*talosmachine.Version{{Version: &talosmachine.VersionInfo{Tag: "v1.14.9"}}},
+	}, nil
+}
+
+func (f *fakeTalosServer) ApplyConfiguration(_ context.Context, req *talosmachine.ApplyConfigurationRequest) (*talosmachine.ApplyConfigurationResponse, error) {
+	f.mu.Lock()
+	f.appliedData = append([]byte(nil), req.GetData()...)
+	f.mu.Unlock()
+	return &talosmachine.ApplyConfigurationResponse{
+		Messages: []*talosmachine.ApplyConfiguration{{ModeDetails: "applied"}},
+	}, nil
+}
+
+func generateTestCertFiles(t *testing.T) (tls.Certificate, *x509.CertPool, string, string, string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "temporal-bridge-test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse cert: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+
+	dir := t.TempDir()
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	certPath := filepath.Join(dir, "server.crt")
+	keyPath := filepath.Join(dir, "server.key")
+	caPath := filepath.Join(dir, "ca.crt")
+	_ = os.WriteFile(certPath, certPEM, 0o600)
+	_ = os.WriteFile(keyPath, keyPEM, 0o600)
+	_ = os.WriteFile(caPath, certPEM, 0o600)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, pool, certPath, keyPath, caPath
+}
+
+func TestTalosNodeRunnerInMemoryAndAnonymousFDZeroTempFiles(t *testing.T) {
+	ctx := context.Background()
+	cert, pool, _, _, _ := generateTestCertFiles(t)
+
+	// 1. In-memory TalosNodeRunner talks directly to the target maintenance-mode API without writing config to disk.
+	maintLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	fakeSrv := &fakeTalosServer{}
+	grpcSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{cert},
+		ClientAuth:   tls.NoClientCert,
+	})))
+	talosmachine.RegisterMachineServiceServer(grpcSrv, fakeSrv)
+	go func() { _ = grpcSrv.Serve(maintLis) }()
+	defer grpcSrv.Stop()
+
+	// Configured mTLS apid must be rejected by WaitMaintenanceReady.
+	mtlsLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mtls: %v", err)
+	}
+	mtlsSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{cert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    pool,
+	})))
+	talosmachine.RegisterMachineServiceServer(mtlsSrv, &fakeTalosServer{})
+	go func() { _ = mtlsSrv.Serve(mtlsLis) }()
+	defer mtlsSrv.Stop()
+
+	runner := &TalosNodeRunner{MaintenancePollInterval: 20 * time.Millisecond}
+	if err := runner.WaitMaintenanceReady(ctx, mtlsLis.Addr().String(), 120*time.Millisecond); err == nil {
+		t.Fatalf("expected WaitMaintenanceReady to reject mTLS configured node")
+	}
+	if err := runner.WaitMaintenanceReady(ctx, maintLis.Addr().String(), 2*time.Second); err != nil {
+		t.Fatalf("WaitMaintenanceReady failed against maintenance API: %v", err)
+	}
+	wantYAML := []byte("version: v1alpha1\nmachine:\n  type: worker\n")
+	if err := runner.ApplyConfiguration(ctx, maintLis.Addr().String(), wantYAML, nil, "AUTO", true, false); err != nil {
+		t.Fatalf("ApplyConfiguration failed: %v", err)
+	}
+	fakeSrv.mu.Lock()
+	gotYAML := string(fakeSrv.appliedData)
+	fakeSrv.mu.Unlock()
+	if gotYAML != string(wantYAML) {
+		t.Fatalf("expected in-memory ApplyConfiguration payload %q, got %q", wantYAML, gotYAML)
+	}
+
+	// 2. UpgradeKubernetes uses the Talos Go SDK in memory with zero external CLI binaries or temp files.
+	t.Setenv("PATH", "")
+	if err := runner.UpgradeKubernetes(ctx, "", []byte("tc"), "v1.33.1", true); err == nil || !strings.Contains(err.Error(), "management address") {
+		t.Fatalf("expected management address validation error, got: %v", err)
+	}
+	if err := runner.UpgradeKubernetes(ctx, "10.42.0.10:50000", []byte("not-a-talosconfig"), "v1.33.1", true); err == nil || !strings.Contains(err.Error(), "parse ephemeral talosconfig") {
+		t.Fatalf("expected in-memory Talos SDK config parse error with empty PATH, got: %v", err)
+	}
+}
+
+func TestValidateBridgeListenerRequiresTLSAndCallerAuth(t *testing.T) {
+	_, _, certPath, keyPath, caPath := generateTestCertFiles(t)
+
+	cases := []struct {
+		name        string
+		socket      string
+		token       string
+		cert        string
+		key         string
+		ca          string
+		insecureH2C bool
+		wantErr     string
+	}{
+		{
+			name:    "tcp with bearer token only (plaintext) rejected",
+			token:   "secret-token",
+			wantErr: "requires TLS",
+		},
+		{
+			name:    "tcp with TLS only (no caller auth) rejected",
+			cert:    certPath,
+			key:     keyPath,
+			wantErr: "requires caller authentication",
+		},
+		{
+			name:        "tcp with insecure-h2c only (no caller auth) rejected",
+			insecureH2C: true,
+			wantErr:     "requires caller authentication",
+		},
+		{
+			name:        "tcp with insecure-h2c and TLS flags rejected",
+			token:       "secret-token",
+			cert:        certPath,
+			key:         keyPath,
+			insecureH2C: true,
+			wantErr:     "cannot be combined",
+		},
+		{
+			name:  "tcp with TLS and bearer token accepted",
+			token: "secret-token",
+			cert:  certPath,
+			key:   keyPath,
+		},
+		{
+			name: "tcp with mTLS accepted",
+			cert: certPath,
+			key:  keyPath,
+			ca:   caPath,
+		},
+		{
+			name:        "tcp with explicit insecure-h2c and bearer token accepted",
+			token:       "secret-token",
+			insecureH2C: true,
+		},
+		{
+			name:   "unix domain socket accepted",
+			socket: "/tmp/sigils-temporal.sock",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := validateBridgeListener(tc.socket, tc.token, tc.cert, tc.key, tc.ca, tc.insecureH2C)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected nil error, got: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestActivitiesRequireRunnerAndProtectDryRunAndBridgeAuth(t *testing.T) {
+	ctx := context.Background()
+	machineSvc := &mockMachineSvc{
+		machines: map[string]*sigilsv1.Machine{
+			"m-1":  {Id: "m-1", Name: "worker-1", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.42.0.50"},
+			"cp-1": {Id: "cp-1", Name: "cp-1", ClusterId: "c-1", Role: "controlplane", ManagementAddress: "10.42.0.10"},
+		},
+	}
+	credSvc := &mockCredSvc{}
+	opsSvc := &mockOpsSvc{}
+	mux := http.NewServeMux()
+	mux.Handle(sigilsv1connect.NewMachineServiceHandler(machineSvc))
+	mux.Handle(sigilsv1connect.NewConfigServiceHandler(&mockConfigSvc{}))
+	mux.Handle(sigilsv1connect.NewCredentialServiceHandler(credSvc))
+	mux.Handle(sigilsv1connect.NewOperationsServiceHandler(opsSvc))
+	sigilsSrv := httptest.NewServer(mux)
+	defer sigilsSrv.Close()
+
+	// 1. Nil Runner MUST fail instead of reporting synthetic SUCCEEDED.
+	noRunnerActs := &Activities{
+		SigilsEndpoint: sigilsSrv.URL,
+		ServiceToken:   "sgl_worker_scoped",
+		HTTPClient:     sigilsSrv.Client(),
+	}
+	if _, err := noRunnerActs.ExecuteMachineStep(ctx, MachineStepInput{
+		OperationID: "op-nil-runner",
+		Kind:        "APPLY_CONFIG",
+		ClusterID:   "c-1",
+		MachineID:   "m-1",
+	}); err == nil {
+		t.Fatalf("expected ExecuteMachineStep to fail when Runner is nil")
+	}
+	if _, err := noRunnerActs.ExecuteK8sUpgrade(ctx, K8sUpgradeInput{
+		OperationID:   "op-nil-k8s",
+		ClusterID:     "c-1",
+		MachineIDs:    []string{"cp-1"},
+		TargetVersion: "v1.33.1",
+	}); err == nil {
+		t.Fatalf("expected ExecuteK8sUpgrade to fail when Runner is nil")
+	}
+
+	// 2. DryRun must NOT report an AppliedConfigHash or ObservedTalosVersion, and ExecuteK8sUpgrade targets CP address with os:admin.
+	okRunner := &recordingRunner{}
+	dryActs := &Activities{
+		SigilsEndpoint: sigilsSrv.URL,
+		ServiceToken:   "sgl_worker_scoped",
+		HTTPClient:     sigilsSrv.Client(),
+		Runner:         okRunner,
+	}
+	res, err := dryActs.ExecuteMachineStep(ctx, MachineStepInput{
+		OperationID:   "op-dry",
+		Kind:          "APPLY_CONFIG",
+		ClusterID:     "c-1",
+		MachineID:     "m-1",
+		TargetVersion: "v1.14.9",
+		DryRun:        true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run ExecuteMachineStep: %v", err)
+	}
+	if res.AppliedConfigHash != "" || res.ObservedVersion != "" {
+		t.Fatalf("dry-run must not report applied hash or observed version, got %+v", res)
+	}
+	if _, err := dryActs.ExecuteK8sUpgrade(ctx, K8sUpgradeInput{
+		OperationID:   "op-k8s-1",
+		ClusterID:     "c-1",
+		MachineIDs:    []string{"m-1", "cp-1"},
+		TargetVersion: "v1.33.1",
+	}); err != nil {
+		t.Fatalf("ExecuteK8sUpgrade: %v", err)
+	}
+	if !slices.Equal(okRunner.k8sAddrs, []string{"10.42.0.10"}) {
+		t.Fatalf("expected ExecuteK8sUpgrade to target controlplane 10.42.0.10, got %v", okRunner.k8sAddrs)
+	}
+
+	// 3. Bridge caller authentication interceptor rejects unauthenticated/wrong-token callers.
+	bridgeMux := http.NewServeMux()
+	bridgeMux.Handle(pluginv1connect.NewExecutorPluginServiceHandler(
+		NewTemporalBridgeHandler(nil, TaskQueue),
+		connect.WithInterceptors(&bridgeAuthInterceptor{expectedToken: "bridge-secret-token"}),
+	))
+	bridgeSrv := httptest.NewServer(bridgeMux)
+	defer bridgeSrv.Close()
+
+	bridgeCli := pluginv1connect.NewExecutorPluginServiceClient(bridgeSrv.Client(), bridgeSrv.URL)
+	if _, err := bridgeCli.StartOperation(ctx, connect.NewRequest(&pluginv1.StartOperationRequest{
+		OperationId: "op-unauth",
+		Kind:        "APPLY_CONFIG",
+	})); connect.CodeOf(err) != connect.CodeUnauthenticated {
+		t.Fatalf("expected CodeUnauthenticated for missing bridge token, got %v", err)
+	}
+	badTokReq := connect.NewRequest(&pluginv1.StartOperationRequest{OperationId: "op-badtok", Kind: "APPLY_CONFIG"})
+	badTokReq.Header().Set("Authorization", "Bearer wrong-token")
+	if _, err := bridgeCli.StartOperation(ctx, badTokReq); connect.CodeOf(err) != connect.CodeUnauthenticated {
+		t.Fatalf("expected CodeUnauthenticated for wrong bridge token, got %v", err)
+	}
+}

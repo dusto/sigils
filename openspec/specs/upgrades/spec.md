@@ -1,4 +1,6 @@
-## ADDED Requirements
+# Specification: upgrades
+
+## Requirements
 
 ### Requirement: Failure-domain-aware rolling Talos upgrades
 The system SHALL expose `OperationsService.UpgradeTalos` to upgrade cluster nodes to a

@@ -33,6 +33,7 @@ func NewRoot(logger *slog.Logger, registry *prometheus.Registry) *cobra.Command 
 		newSchematicCmd(gf),
 		newConfigCmd(gf),
 		newApplyCmd(gf),
+		newUpgradeCmd(gf),
 		newTalosconfigCmd(gf),
 		newKubeconfigCmd(gf),
 		newExecCredentialCmd(gf),
