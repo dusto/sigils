@@ -19,6 +19,7 @@ import (
 
 	"connectrpc.com/connect"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -87,6 +88,19 @@ func mapTemporalStatus(s enumspb.WorkflowExecutionStatus) string {
 	}
 }
 
+func mapDescribeWorkflowError(err error) error {
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		return connect.NewError(connect.CodeNotFound, err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return connect.NewError(connect.CodeDeadlineExceeded, err)
+	}
+	if errors.Is(err, context.Canceled) {
+		return connect.NewError(connect.CodeCanceled, err)
+	}
+	return connect.NewError(connect.CodeUnavailable, err)
+}
+
 // GetOperationStatus queries Temporal workflow status and maps it to Sigils plugin contract states.
 func (h *TemporalBridgeHandler) GetOperationStatus(ctx context.Context, req *connect.Request[pluginv1.GetOperationStatusRequest]) (*connect.Response[pluginv1.GetOperationStatusResponse], error) {
 	wfID := req.Msg.GetExternalExecutionId()
@@ -95,7 +109,7 @@ func (h *TemporalBridgeHandler) GetOperationStatus(ctx context.Context, req *con
 	}
 	desc, err := h.temporalClient.DescribeWorkflowExecution(ctx, wfID, "")
 	if err != nil {
-		return nil, connect.NewError(connect.CodeNotFound, err)
+		return nil, mapDescribeWorkflowError(err)
 	}
 	rawStatus := desc.GetWorkflowExecutionInfo().GetStatus()
 	mapped := mapTemporalStatus(rawStatus)

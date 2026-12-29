@@ -27,6 +27,7 @@ import (
 	"connectrpc.com/connect"
 	talosmachine "github.com/siderolabs/talos/pkg/machinery/api/machine"
 	talosrole "github.com/siderolabs/talos/pkg/machinery/role"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/testsuite"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -1228,5 +1229,17 @@ func TestResolveUpgradePlanSeparatesIdenticallyNamedFailureDomainsByNodeID(t *te
 		if plan.WorkerWaves[0].DomainID == plan.WorkerWaves[1].DomainID {
 			t.Fatalf("%s expected distinct wave DomainIDs, got %q == %q", opID, plan.WorkerWaves[0].DomainID, plan.WorkerWaves[1].DomainID)
 		}
+	}
+}
+
+func TestMapDescribeWorkflowErrorDistinguishesNotFoundFromTransientErrors(t *testing.T) {
+	if got := connect.CodeOf(mapDescribeWorkflowError(serviceerror.NewNotFound("workflow not found"))); got != connect.CodeNotFound {
+		t.Fatalf("expected CodeNotFound for Temporal serviceerror.NotFound, got %v", got)
+	}
+	if got := connect.CodeOf(mapDescribeWorkflowError(context.DeadlineExceeded)); got != connect.CodeDeadlineExceeded {
+		t.Fatalf("expected CodeDeadlineExceeded for polling timeout, got %v", got)
+	}
+	if got := connect.CodeOf(mapDescribeWorkflowError(serviceerror.NewUnavailable("temporal cluster overloaded"))); got != connect.CodeUnavailable {
+		t.Fatalf("expected CodeUnavailable for transient Temporal error, got %v", got)
 	}
 }
