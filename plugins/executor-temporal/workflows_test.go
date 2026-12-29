@@ -1055,3 +1055,104 @@ func TestTemporalUpgradeRespectsFailureDomainOrderAndTryTimeoutPropagation(t *te
 		t.Fatalf("expected TRY timeout 180s propagated to NodeRunner, got %v", applyRunner.applyTryTimeouts)
 	}
 }
+
+func TestTemporalParallelUpgradeWithinFailureDomainAndRefuseControlPlaneMove(t *testing.T) {
+	// 1. Parallel upgrade with MaxConcurrencyPerDomain=2 across pair-01 (3 workers) and pair-02 (2 workers).
+	machineSvc := &mockMachineSvc{
+		machines: map[string]*sigilsv1.Machine{
+			"w-p1-1": {Id: "w-p1-1", Name: "w-p1-1", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.50.1.1"},
+			"w-p1-2": {Id: "w-p1-2", Name: "w-p1-2", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.50.1.2"},
+			"w-p1-3": {Id: "w-p1-3", Name: "w-p1-3", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.50.1.3"},
+			"w-p2-1": {Id: "w-p2-1", Name: "w-p2-1", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.50.2.1"},
+			"w-p2-2": {Id: "w-p2-2", Name: "w-p2-2", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.50.2.2"},
+			"m-cp":   {Id: "m-cp", Name: "m-cp", ClusterId: "src-cluster", Role: "worker", ManagementAddress: "10.50.9.1"},
+		},
+	}
+	opsSvc := &mockOpsSvc{
+		ops: map[string]*sigilsv1.Operation{
+			"op-par-upg": {
+				Id:            "op-par-upg",
+				Kind:          "UPGRADE_TALOS",
+				TargetVersion: "v1.15.0",
+				ProgressJson: `{
+					"upgrade_targets": {
+						"w-p1-1": {"installer_image":"factory.talos.dev/installer/base:v1.15.0","schematic_id":"base","failure_domain":"pair-01"},
+						"w-p1-2": {"installer_image":"factory.talos.dev/installer/base:v1.15.0","schematic_id":"base","failure_domain":"pair-01"},
+						"w-p1-3": {"installer_image":"factory.talos.dev/installer/base:v1.15.0","schematic_id":"base","failure_domain":"pair-01"},
+						"w-p2-1": {"installer_image":"factory.talos.dev/installer/base:v1.15.0","schematic_id":"base","failure_domain":"pair-02"},
+						"w-p2-2": {"installer_image":"factory.talos.dev/installer/base:v1.15.0","schematic_id":"base","failure_domain":"pair-02"}
+					},
+					"upgrade_waves": [
+						{"domain": "pair-01", "machine_ids": ["w-p1-1", "w-p1-2", "w-p1-3"]},
+						{"domain": "pair-02", "machine_ids": ["w-p2-1", "w-p2-2"]}
+					]
+				}`,
+			},
+			"op-move-cp": {
+				Id:           "op-move-cp",
+				Kind:         "MOVE_MACHINE",
+				ProgressJson: `{"move":{"source_cluster_id":"src-cluster","source_role":"worker","target_cluster_id":"dst-cluster","target_role":"controlplane"}}`,
+			},
+		},
+	}
+	mux := http.NewServeMux()
+	mux.Handle(sigilsv1connect.NewMachineServiceHandler(machineSvc))
+	mux.Handle(sigilsv1connect.NewConfigServiceHandler(&mockConfigSvc{denyCP: map[string]bool{"m-cp": true}}))
+	mux.Handle(sigilsv1connect.NewCredentialServiceHandler(&mockCredSvc{}))
+	mux.Handle(sigilsv1connect.NewOperationsServiceHandler(opsSvc))
+	sigilsSrv := httptest.NewServer(mux)
+	defer sigilsSrv.Close()
+
+	var ts testsuite.WorkflowTestSuite
+	env := ts.NewTestWorkflowEnvironment()
+	parRunner := &recordingRunner{}
+	parActs := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "tok", HTTPClient: sigilsSrv.Client(), Runner: parRunner}
+	env.RegisterWorkflow(SigilsOperationWorkflow)
+	env.RegisterActivity(parActs)
+	env.ExecuteWorkflow(SigilsOperationWorkflow, OperationWorkflowInput{
+		OperationID:             "op-par-upg",
+		Kind:                    "UPGRADE_TALOS",
+		ClusterID:               "c-1",
+		MachineIDs:              []string{"w-p1-1", "w-p1-2", "w-p1-3", "w-p2-1", "w-p2-2"},
+		FailureDomainKind:       "cab-pair",
+		MaxConcurrencyPerDomain: 2,
+		TargetVersion:           "v1.15.0",
+	})
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("parallel failure-domain upgrade workflow failed: %v", err)
+	}
+	if len(parRunner.upgradeTargets) != 5 {
+		t.Fatalf("expected all 5 workers upgraded, got %v", parRunner.upgradeTargets)
+	}
+	// All 3 pair-01 workers (10.50.1.*) MUST complete before either pair-02 worker (10.50.2.*) starts.
+	for i := range 3 {
+		if !strings.HasPrefix(parRunner.upgradeTargets[i], "10.50.1.") {
+			t.Fatalf("expected pair-01 workers in first 3 upgrades, got order %v", parRunner.upgradeTargets)
+		}
+	}
+	for i := 3; i < 5; i++ {
+		if !strings.HasPrefix(parRunner.upgradeTargets[i], "10.50.2.") {
+			t.Fatalf("expected pair-02 workers in final 2 upgrades, got order %v", parRunner.upgradeTargets)
+		}
+	}
+
+	// 2. Remote MOVE_MACHINE targeting controlplane destination MUST abort BEFORE Reset so node is never stranded!
+	var tsMove testsuite.WorkflowTestSuite
+	moveEnv := tsMove.NewTestWorkflowEnvironment()
+	moveRunner := &recordingRunner{}
+	moveActs := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "tok", HTTPClient: sigilsSrv.Client(), Runner: moveRunner}
+	moveEnv.RegisterWorkflow(SigilsOperationWorkflow)
+	moveEnv.RegisterActivity(moveActs)
+	moveEnv.ExecuteWorkflow(SigilsOperationWorkflow, OperationWorkflowInput{
+		OperationID: "op-move-cp",
+		Kind:        "MOVE_MACHINE",
+		ClusterID:   "dst-cluster",
+		MachineIDs:  []string{"m-cp"},
+	})
+	if moveEnv.GetWorkflowError() == nil {
+		t.Fatalf("expected MOVE_MACHINE to controlplane destination to fail in Temporal worker")
+	}
+	if moveRunner.resetCalls.Load() != 0 {
+		t.Fatalf("MoveResetSource reset the node before rejecting unsupported controlplane destination! resetCalls=%d", moveRunner.resetCalls.Load())
+	}
+}

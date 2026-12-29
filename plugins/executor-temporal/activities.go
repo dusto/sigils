@@ -355,6 +355,7 @@ func (a *Activities) MoveResetSource(ctx context.Context, in MoveResetInput) (*M
 	}
 	sourceClusterID := m.GetClusterId()
 	sourceRole := m.GetRole()
+	targetRole := ""
 	membershipCommitted := false
 	if raw := opResp.Msg.GetOperation().GetProgressJson(); raw != "" {
 		var prog map[string]any
@@ -366,9 +367,22 @@ func (a *Activities) MoveResetSource(ctx context.Context, in MoveResetInput) (*M
 				if v, ok := mv["source_role"].(string); ok && v != "" {
 					sourceRole = v
 				}
+				if v, ok := mv["target_role"].(string); ok && v != "" {
+					targetRole = v
+				}
 				membershipCommitted, _ = mv["membership_committed"].(bool)
 			}
 		}
+	}
+
+	effectiveTargetRole := targetRole
+	if effectiveTargetRole == "" {
+		effectiveTargetRole = sourceRole
+	}
+	// Defense in depth: external executor-worker principals are denied control-plane configs
+	// (S-0008 R3). Refuse BEFORE resetting the node so it can never be stranded in Maintenance Mode.
+	if effectiveTargetRole == "controlplane" {
+		return nil, errors.New("refusing to reset node for MOVE_MACHINE to controlplane destination: external executor-worker cannot fetch control-plane configs (S-0008 R3)")
 	}
 
 	out := &MoveResetOutput{ManagementAddress: managementAddr}

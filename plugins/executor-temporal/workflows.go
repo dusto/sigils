@@ -232,31 +232,33 @@ func SigilsOperationWorkflow(ctx workflow.Context, input OperationWorkflowInput)
 			return failWorkflow("", "resolve_upgrade_plan", fmt.Errorf("resolve upgrade plan failed: %w", err))
 		}
 
-		runUpgradeNode := func(node UpgradeNodePlan, isCP bool, remainingCP int) (MachineStepResult, string, error) {
+		runUpgradeNode := func(nodeCtx workflow.Context, node UpgradeNodePlan, isCP bool, remainingCP int) (MachineStepResult, string, error) {
+			nodeRetryCtx := workflow.WithActivityOptions(nodeCtx, retryableOpts)
+			nodeExecCtx := workflow.WithActivityOptions(nodeCtx, nonRetryableOpts)
 			if isCP && !input.DryRun {
 				// Step 1 (retryable read-only): verify etcd quorum disruption margin BEFORE disrupting node.
-				if err := workflow.ExecuteActivity(retryCtx, acts.PrecheckEtcdQuorum, PrecheckQuorumInput{
+				if err := workflow.ExecuteActivity(nodeRetryCtx, acts.PrecheckEtcdQuorum, PrecheckQuorumInput{
 					ClusterID:         input.ClusterID,
 					MachineID:         node.MachineID,
 					ManagementAddress: node.ManagementAddress,
 					ControlPlaneAddrs: plan.ControlPlaneAddrs,
-				}).Get(ctx, nil); err != nil {
+				}).Get(nodeCtx, nil); err != nil {
 					return MachineStepResult{}, "precheck_etcd_quorum", fmt.Errorf("machine %s precheck_etcd_quorum failed: %w", node.MachineID, err)
 				}
 			}
 			// Step 2 (non-retryable destructive): initiate Talos upgrade once.
-			if err := workflow.ExecuteActivity(execCtx, acts.InitiateNodeUpgrade, InitiateUpgradeInput{
+			if err := workflow.ExecuteActivity(nodeExecCtx, acts.InitiateNodeUpgrade, InitiateUpgradeInput{
 				ClusterID:         input.ClusterID,
 				MachineID:         node.MachineID,
 				ManagementAddress: node.ManagementAddress,
 				InstallerImage:    node.InstallerImage,
 				DryRun:            input.DryRun,
-			}).Get(ctx, nil); err != nil {
+			}).Get(nodeCtx, nil); err != nil {
 				return MachineStepResult{}, "initiate_upgrade", fmt.Errorf("machine %s upgrade failed: %w", node.MachineID, err)
 			}
 			// Step 3 (retryable read-only): verify target version, service health, and etcd quorum.
 			var stepRes MachineStepResult
-			if err := workflow.ExecuteActivity(retryCtx, acts.VerifyNodeUpgrade, VerifyUpgradeInput{
+			if err := workflow.ExecuteActivity(nodeRetryCtx, acts.VerifyNodeUpgrade, VerifyUpgradeInput{
 				ClusterID:           input.ClusterID,
 				MachineID:           node.MachineID,
 				ManagementAddress:   node.ManagementAddress,
@@ -266,11 +268,11 @@ func SigilsOperationWorkflow(ctx workflow.Context, input OperationWorkflowInput)
 				ControlPlaneAddrs:   plan.ControlPlaneAddrs,
 				RemainingCPUpgrades: remainingCP,
 				DryRun:              input.DryRun,
-			}).Get(ctx, &stepRes); err != nil {
+			}).Get(nodeCtx, &stepRes); err != nil {
 				return MachineStepResult{}, "verify_upgrade", fmt.Errorf("machine %s verify_upgrade failed: %w", node.MachineID, err)
 			}
 			// Step 4 (idempotent retryable): report verified completion to Sigils core.
-			if err := workflow.ExecuteActivity(retryCtx, acts.ReportOperationProgress, ReportProgressInput{
+			if err := workflow.ExecuteActivity(nodeRetryCtx, acts.ReportOperationProgress, ReportProgressInput{
 				OperationID:          input.OperationID,
 				MachineID:            node.MachineID,
 				Status:               "SUCCEEDED",
@@ -278,7 +280,7 @@ func SigilsOperationWorkflow(ctx workflow.Context, input OperationWorkflowInput)
 				Message:              fmt.Sprintf("upgraded and verified %s (domain=%s)", stepRes.ObservedVersion, node.FailureDomain),
 				ObservedTalosVersion: stepRes.ObservedVersion,
 				ObservedSchematicID:  stepRes.ObservedSchematic,
-			}).Get(ctx, nil); err != nil {
+			}).Get(nodeCtx, nil); err != nil {
 				return MachineStepResult{}, "report_progress", fmt.Errorf("machine %s report upgrade progress failed: %w", node.MachineID, err)
 			}
 			return stepRes, "", nil
@@ -287,7 +289,7 @@ func SigilsOperationWorkflow(ctx workflow.Context, input OperationWorkflowInput)
 		// 1. Control-plane nodes strictly one-by-one.
 		for i, cp := range plan.ControlPlanes {
 			remainingCP := len(plan.ControlPlanes) - 1 - i
-			stepRes, failStep, err := runUpgradeNode(cp, true, remainingCP)
+			stepRes, failStep, err := runUpgradeNode(ctx, cp, true, remainingCP)
 			if err != nil {
 				return failWorkflow(cp.MachineID, failStep, err)
 			}
@@ -302,7 +304,7 @@ func SigilsOperationWorkflow(ctx workflow.Context, input OperationWorkflowInput)
 		for _, wave := range plan.WorkerWaves {
 			if maxConc == 1 || len(wave.Nodes) <= 1 {
 				for _, w := range wave.Nodes {
-					stepRes, failStep, err := runUpgradeNode(w, false, 0)
+					stepRes, failStep, err := runUpgradeNode(ctx, w, false, 0)
 					if err != nil {
 						return failWorkflow(w.MachineID, failStep, err)
 					}
@@ -331,7 +333,7 @@ func SigilsOperationWorkflow(ctx workflow.Context, input OperationWorkflowInput)
 					var token struct{}
 					sem.Receive(gCtx, &token)
 					defer sem.Send(gCtx, struct{}{})
-					stepRes, failStep, err := runUpgradeNode(node, false, 0)
+					stepRes, failStep, err := runUpgradeNode(gCtx, node, false, 0)
 					resCh.Send(gCtx, waveResult{idx: idx, res: stepRes, machine: node.MachineID, failStep: failStep, err: err})
 				})
 			}
