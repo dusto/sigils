@@ -348,19 +348,7 @@ func (h *OperationsHandler) dispatchPersisted(ctx context.Context, op *store.Ope
 				if !isTerminalStatus(cur.Status) {
 					cur.Status = "FAILED"
 					cur.ErrorMessage = err.Error()
-					dryRun, _ := cur.Progress["dry_run"].(bool)
-					if !dryRun {
-						// Only release machines durably owned by this operation so a failed
-						// unrelated dispatch (e.g. UpgradeTalos) never clears another live apply.
-						opOwner := store.ApplyOwnerOperation(cur.ID)
-						for _, mID := range cur.MachineIDs {
-							if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" && m.ApplyingOwner == opOwner {
-								m.SyncStatus = "apply_failed"
-								m.ApplyingOwner = ""
-								_ = tx.UpdateMachine(ctx, m)
-							}
-						}
-					}
+					releaseOwnedMachinesOnTerminalOp(ctx, tx, cur, "FAILED")
 					return tx.UpdateOperation(ctx, cur)
 				}
 				return nil
@@ -949,6 +937,11 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 						case "FAILED":
 							m.SyncStatus = "apply_failed"
 							m.ApplyingOwner = ""
+						case "CANCELLED":
+							if m.SyncStatus == "applying" {
+								m.SyncStatus = cancelReleaseSyncStatus(m)
+							}
+							m.ApplyingOwner = ""
 						case "RUNNING":
 							m.SyncStatus = "applying"
 							m.ApplyingOwner = opOwner
@@ -969,6 +962,9 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 				op.Status = computeAggregateOpStatus(op.MachineIDs, states, op.Status)
 			} else {
 				op.Status = reportedStatus
+			}
+			if op.Status == "FAILED" || op.Status == "CANCELLED" {
+				releaseOwnedMachinesOnTerminalOp(ctx, tx, op, op.Status)
 			}
 		}
 
@@ -1260,16 +1256,10 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 		}
 		dryRun, _ := cur.Progress["dry_run"].(bool)
 		// Dry-run operations never own machine sync_status, and only the operation durably
-		// recorded in Machine.ApplyingOwner may release a machine's "applying" claim.
-		if term == "FAILED" && !dryRun {
-			opOwner := store.ApplyOwnerOperation(cur.ID)
-			for _, mID := range cur.MachineIDs {
-				if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" && m.ApplyingOwner == opOwner {
-					m.SyncStatus = "apply_failed"
-					m.ApplyingOwner = ""
-					_ = tx.UpdateMachine(ctx, m)
-				}
-			}
+		// recorded in Machine.ApplyingOwner may release a machine's "applying" claim on
+		// FAILED or CANCELLED completion.
+		if term == "FAILED" || term == "CANCELLED" {
+			releaseOwnedMachinesOnTerminalOp(ctx, tx, cur, term)
 		}
 		// Run the same transactional cluster-version finalization as ReportOperationProgress
 		// so polling-driven completion never leaves clusters.talos_version / kubernetes_version stale.
@@ -1409,6 +1399,37 @@ func (h *OperationsHandler) WatchOperation(ctx context.Context, req *connect.Req
 				}
 			}
 		}
+	}
+}
+
+func cancelReleaseSyncStatus(m *store.Machine) string {
+	if m.AppliedConfigHash != "" && m.DesiredConfigHash != "" && m.AppliedConfigHash == m.DesiredConfigHash {
+		return "in_sync"
+	}
+	return "out_of_sync"
+}
+
+func releaseOwnedMachinesOnTerminalOp(ctx context.Context, tx store.Store, op *store.Operation, terminalStatus string) {
+	if op == nil || (terminalStatus != "FAILED" && terminalStatus != "CANCELLED") {
+		return
+	}
+	dryRun, _ := op.Progress["dry_run"].(bool)
+	if dryRun {
+		return
+	}
+	opOwner := store.ApplyOwnerOperation(op.ID)
+	for _, mID := range op.MachineIDs {
+		m, mErr := tx.GetMachine(ctx, mID)
+		if mErr != nil || m.SyncStatus != "applying" || m.ApplyingOwner != opOwner {
+			continue
+		}
+		if terminalStatus == "FAILED" {
+			m.SyncStatus = "apply_failed"
+		} else {
+			m.SyncStatus = cancelReleaseSyncStatus(m)
+		}
+		m.ApplyingOwner = ""
+		_ = tx.UpdateMachine(ctx, m)
 	}
 }
 

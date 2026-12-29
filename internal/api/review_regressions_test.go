@@ -1044,6 +1044,111 @@ func TestTransientRemotePollingErrorDoesNotFailUnattachedLiveUpgrade(t *testing.
 	}
 }
 
+func TestCancelledRemoteOperationReleasesApplyingOwnerForRetry(t *testing.T) {
+	ctx := context.Background()
+	exec := &spyExecutor{status: "RUNNING"}
+	st, _, srv, svcs := newTestControlPlane(t, exec)
+	svcs.Operations.SetRemoteExecutor(true)
+
+	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+	ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+	cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "cancel-retry",
+		Endpoint:          "https://cancel-retry.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"env": "cancel"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:              "cancel-w1",
+		ManagementAddress: "10.9.1.1",
+		ManualLabels:      map[string]string{"env": "cancel"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	mID := mResp.Msg.GetMachine().GetId()
+	_ = cResp
+
+	// 1. Operation-level CANCELLED callback releases applying_owner so retry succeeds.
+	apply1, err := ops.ApplyMachineConfig(ctx, connect.NewRequest(&sigilsv1.ApplyMachineConfigRequest{
+		MachineId: mID,
+		ApplyMode: "AUTO",
+	}))
+	if err != nil {
+		t.Fatalf("ApplyMachineConfig #1: %v", err)
+	}
+	if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+		OperationId: apply1.Msg.GetOperation().GetId(),
+		Status:      "CANCELLED",
+		Step:        "workflow_cancelled",
+	})); err != nil {
+		t.Fatalf("ReportOperationProgress op-level CANCELLED: %v", err)
+	}
+	after1, _ := st.GetMachine(ctx, mID)
+	if after1.SyncStatus == "applying" || after1.ApplyingOwner != "" {
+		t.Fatalf("op-level CANCELLED callback left machine claimed: status=%q owner=%q", after1.SyncStatus, after1.ApplyingOwner)
+	}
+
+	// 2. Per-machine CANCELLED callback releases applying_owner so retry succeeds.
+	apply2, err := ops.ApplyMachineConfig(ctx, connect.NewRequest(&sigilsv1.ApplyMachineConfigRequest{
+		MachineId: mID,
+		ApplyMode: "AUTO",
+	}))
+	if err != nil {
+		t.Fatalf("ApplyMachineConfig #2 (retry after op-level cancel): %v", err)
+	}
+	if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+		OperationId: apply2.Msg.GetOperation().GetId(),
+		MachineId:   mID,
+		Status:      "CANCELLED",
+		Step:        "apply_config",
+	})); err != nil {
+		t.Fatalf("ReportOperationProgress per-machine CANCELLED: %v", err)
+	}
+	after2, _ := st.GetMachine(ctx, mID)
+	if after2.SyncStatus == "applying" || after2.ApplyingOwner != "" {
+		t.Fatalf("per-machine CANCELLED callback left machine claimed: status=%q owner=%q", after2.SyncStatus, after2.ApplyingOwner)
+	}
+
+	// 3. Executor polling observing WORKFLOW_EXECUTION_STATUS_CANCELED releases applying_owner so retry succeeds.
+	apply3, err := ops.ApplyMachineConfig(ctx, connect.NewRequest(&sigilsv1.ApplyMachineConfigRequest{
+		MachineId: mID,
+		ApplyMode: "AUTO",
+	}))
+	if err != nil {
+		t.Fatalf("ApplyMachineConfig #3 (retry after per-machine cancel): %v", err)
+	}
+	exec.status = "WORKFLOW_EXECUTION_STATUS_CANCELED"
+	polled, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{
+		Id: apply3.Msg.GetOperation().GetId(),
+	}))
+	if err != nil {
+		t.Fatalf("GetOperation polled CANCELLED: %v", err)
+	}
+	if polled.Msg.GetOperation().GetStatus() != "CANCELLED" {
+		t.Fatalf("expected CANCELLED from polling, got %q", polled.Msg.GetOperation().GetStatus())
+	}
+	after3, _ := st.GetMachine(ctx, mID)
+	if after3.SyncStatus == "applying" || after3.ApplyingOwner != "" {
+		t.Fatalf("polled CANCELLED left machine claimed: status=%q owner=%q", after3.SyncStatus, after3.ApplyingOwner)
+	}
+
+	// 4. Subsequent retry MUST succeed (not FailedPrecondition!).
+	exec.status = "RUNNING"
+	if _, err := ops.ApplyMachineConfig(ctx, connect.NewRequest(&sigilsv1.ApplyMachineConfigRequest{
+		MachineId: mID,
+		ApplyMode: "AUTO",
+	})); err != nil {
+		t.Fatalf("ApplyMachineConfig #4 (retry after polled cancel) blocked: %v", err)
+	}
+}
+
 func TestUpgradeTalosGroupsIdenticallyNamedFailureDomainsAcrossSitesSeparately(t *testing.T) {
 	ctx := context.Background()
 	_, _, srv, _ := newTestControlPlane(t, nil)
