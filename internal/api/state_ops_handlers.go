@@ -418,7 +418,10 @@ func (h *OperationsHandler) ApplyMachineConfig(ctx context.Context, req *connect
 			if fresh.SyncStatus == "applying" {
 				return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %q is already applying", fresh.Name))
 			}
-			recordPreviousSyncStatus(op, fresh.ID, fresh.SyncStatus)
+			// Unconditionally record fresh.SyncStatus on every attempt so a retried
+			// serializable transaction (e.g. PostgreSQL 40001) never retains a stale
+			// status captured during an aborted earlier attempt.
+			setPreviousSyncStatus(op, fresh.ID, fresh.SyncStatus)
 			fresh.DesiredConfigHash = res.DesiredConfigHash
 			fresh.SyncStatus = "applying"
 			fresh.ApplyingOwner = store.ApplyOwnerOperation(op.ID)
@@ -973,10 +976,15 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 			} else {
 				op.Status = reportedStatus
 			}
-			if op.Status == "FAILED" || op.Status == "CANCELLED" {
-				if relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, op, op.Status); relErr != nil {
-					return relErr
-				}
+		}
+
+		// Whenever the parent operation transitions to terminal FAILED or CANCELLED (whether
+		// via a single machine's report in a parallel multi-machine op or via an op-level
+		// report), release every remaining machine still durably owned by this operation so
+		// sibling machines are never stranded with a stale applying_owner.
+		if op.Status == "FAILED" || op.Status == "CANCELLED" {
+			if relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, op, op.Status); relErr != nil {
+				return relErr
 			}
 		}
 
@@ -1416,7 +1424,7 @@ func (h *OperationsHandler) WatchOperation(ctx context.Context, req *connect.Req
 	}
 }
 
-func recordPreviousSyncStatus(op *store.Operation, machineID, prevStatus string) {
+func setPreviousSyncStatus(op *store.Operation, machineID, prevStatus string) {
 	if op == nil || machineID == "" || prevStatus == "applying" {
 		return
 	}
@@ -1431,9 +1439,21 @@ func recordPreviousSyncStatus(op *store.Operation, machineID, prevStatus string)
 		prevMap = map[string]any{}
 		op.Progress["previous_sync_status"] = prevMap
 	}
-	if _, exists := prevMap[machineID]; !exists {
-		prevMap[machineID] = prevStatus
+	prevMap[machineID] = prevStatus
+}
+
+func recordPreviousSyncStatus(op *store.Operation, machineID, prevStatus string) {
+	if op == nil || machineID == "" || prevStatus == "applying" {
+		return
 	}
+	if op.Progress != nil {
+		if prevMap, ok := op.Progress["previous_sync_status"].(map[string]any); ok {
+			if _, exists := prevMap[machineID]; exists {
+				return
+			}
+		}
+	}
+	setPreviousSyncStatus(op, machineID, prevStatus)
 }
 
 func previousSyncStatus(op *store.Operation, machineID string) string {

@@ -1305,6 +1305,227 @@ func (s *failMachineUpdateStore) WithTx(ctx context.Context, fn func(tx store.St
 	})
 }
 
+func TestParallelOperationFailureOrCancellationReleasesSiblingMachines(t *testing.T) {
+	ctx := context.Background()
+	exec := &spyExecutor{status: "RUNNING"}
+	st, _, srv, svcs := newTestControlPlane(t, exec)
+	svcs.Operations.SetRemoteExecutor(true)
+
+	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+	ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+	cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "par-cancel",
+		Endpoint:          "https://par-cancel.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"env": "par"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	cID := cResp.Msg.GetCluster().GetId()
+
+	m1Resp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:              "par-w1",
+		ManagementAddress: "10.9.3.1",
+		ManualLabels:      map[string]string{"env": "par"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine w1: %v", err)
+	}
+	m2Resp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:              "par-w2",
+		ManagementAddress: "10.9.3.2",
+		ManualLabels:      map[string]string{"env": "par"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine w2: %v", err)
+	}
+	m1ID := m1Resp.Msg.GetMachine().GetId()
+	m2ID := m2Resp.Msg.GetMachine().GetId()
+
+	// Pre-set w2 to bootstrap_applied so we verify sibling restoration preserves pre-apply state too!
+	m2, _ := st.GetMachine(ctx, m2ID)
+	m2.SyncStatus = "bootstrap_applied"
+	_ = st.UpdateMachine(ctx, m2)
+
+	for _, termStatus := range []string{"CANCELLED", "FAILED"} {
+		upg, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
+			ClusterId:          cID,
+			TargetTalosVersion: "v1.15.0",
+		}))
+		if err != nil {
+			t.Fatalf("UpgradeTalos (%s): %v", termStatus, err)
+		}
+		opID := upg.Msg.GetOperation().GetId()
+
+		// Both machines enter RUNNING in parallel (both acquire applying_owner = op:<opID>).
+		for _, id := range []string{m1ID, m2ID} {
+			if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+				OperationId: opID,
+				MachineId:   id,
+				Status:      "RUNNING",
+				Step:        "upgrade_talos",
+			})); err != nil {
+				t.Fatalf("ReportOperationProgress RUNNING %s: %v", id, err)
+			}
+		}
+
+		// Only w1 reports terminal CANCELLED / FAILED -> parent op becomes terminal, and sibling
+		// w2 MUST ALSO have its applying_owner released immediately so retries are never blocked!
+		if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+			OperationId: opID,
+			MachineId:   m1ID,
+			Status:      termStatus,
+			Step:        "upgrade_talos",
+		})); err != nil {
+			t.Fatalf("ReportOperationProgress %s w1: %v", termStatus, err)
+		}
+
+		got2, _ := st.GetMachine(ctx, m2ID)
+		if got2.SyncStatus == "applying" || got2.ApplyingOwner != "" {
+			t.Fatalf("%s on w1 stranded sibling w2 claimed: status=%q owner=%q", termStatus, got2.SyncStatus, got2.ApplyingOwner)
+		}
+		if termStatus == "CANCELLED" && got2.SyncStatus != "bootstrap_applied" {
+			t.Fatalf("expected sibling w2 restored to bootstrap_applied on CANCELLED, got %q", got2.SyncStatus)
+		}
+
+		// Retry on sibling w2 MUST be accepted (not FailedPrecondition!).
+		retryOp, err := ops.ApplyMachineConfig(ctx, connect.NewRequest(&sigilsv1.ApplyMachineConfigRequest{
+			MachineId: m2ID,
+			ApplyMode: "AUTO",
+		}))
+		if err != nil {
+			t.Fatalf("retry ApplyMachineConfig on sibling w2 after %s failed: %v", termStatus, err)
+		}
+		// Clean up retryOp so next iteration starts unowned.
+		if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+			OperationId: retryOp.Msg.GetOperation().GetId(),
+			Status:      "CANCELLED",
+			Step:        "cleanup",
+		})); err != nil {
+			t.Fatalf("cleanup retryOp: %v", err)
+		}
+	}
+}
+
+type retryWithInterleavedUpdateStore struct {
+	store.Store
+	targetMachineID string
+	newSyncStatus   string
+	injected        atomic.Bool
+}
+
+func (s *retryWithInterleavedUpdateStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
+	if !s.injected.CompareAndSwap(false, true) {
+		return s.Store.WithTx(ctx, fn)
+	}
+	// Attempt 1: run fn inside a rolled-back transaction simulating PostgreSQL 40001 conflict.
+	_ = s.Store.WithTx(ctx, func(tx store.Store) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return context.DeadlineExceeded
+	})
+	// Interleaved concurrent bootstrap confirmation commits between attempt 1 and attempt 2.
+	m, err := s.GetMachine(ctx, s.targetMachineID)
+	if err != nil {
+		return err
+	}
+	m.SyncStatus = s.newSyncStatus
+	if err := s.UpdateMachine(ctx, m); err != nil {
+		return err
+	}
+	// Attempt 2: retry fn against the updated persisted state.
+	return s.Store.WithTx(ctx, fn)
+}
+
+func TestApplyMachineConfigSerializationRetryRecordsUpdatedBootstrapStatus(t *testing.T) {
+	ctx := context.Background()
+	rawStore, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "retry-prev-status.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = rawStore.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	celEng, _ := inventory.NewCELEngine()
+	exec := &spyExecutor{status: "RUNNING"}
+
+	baseSvcs := api.NewServices(api.Dependencies{
+		Store:      rawStore,
+		KeyManager: km,
+		CELEngine:  celEng,
+		Executor:   exec,
+	})
+	baseSrv := httptest.NewServer(api.NewMux(baseSvcs))
+	defer baseSrv.Close()
+
+	clusters := sigilsv1connect.NewClusterServiceClient(baseSrv.Client(), baseSrv.URL)
+	machines := sigilsv1connect.NewMachineServiceClient(baseSrv.Client(), baseSrv.URL)
+
+	cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "retry-boot",
+		Endpoint:          "https://retry-boot.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"env": "retry"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	_ = cResp
+	mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:              "retry-node",
+		ManagementAddress: "10.9.4.1",
+		ManualLabels:      map[string]string{"env": "retry"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	mID := mResp.Msg.GetMachine().GetId()
+
+	// Wrap store to simulate 40001 retry where bootstrap confirmation commits bootstrap_applied
+	// between ApplyMachineConfig attempt 1 (saw pending_bootstrap) and attempt 2 (sees bootstrap_applied).
+	retryStore := &retryWithInterleavedUpdateStore{
+		Store:           rawStore,
+		targetMachineID: mID,
+		newSyncStatus:   "bootstrap_applied",
+	}
+	retrySvcs := api.NewServices(api.Dependencies{
+		Store:      retryStore,
+		KeyManager: km,
+		CELEngine:  celEng,
+		Executor:   exec,
+	})
+	retrySrv := httptest.NewServer(api.NewMux(retrySvcs))
+	defer retrySrv.Close()
+	retryOps := sigilsv1connect.NewOperationsServiceClient(retrySrv.Client(), retrySrv.URL)
+
+	applyResp, err := retryOps.ApplyMachineConfig(ctx, connect.NewRequest(&sigilsv1.ApplyMachineConfigRequest{
+		MachineId: mID,
+		ApplyMode: "AUTO",
+	}))
+	if err != nil {
+		t.Fatalf("ApplyMachineConfig with retry: %v", err)
+	}
+
+	// Cancel the operation: MUST restore bootstrap_applied (NOT stale pending_bootstrap from attempt 1!).
+	if _, err := retryOps.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+		OperationId: applyResp.Msg.GetOperation().GetId(),
+		Status:      "CANCELLED",
+		Step:        "cancelled",
+	})); err != nil {
+		t.Fatalf("ReportOperationProgress CANCELLED: %v", err)
+	}
+	after, _ := rawStore.GetMachine(ctx, mID)
+	if after.SyncStatus != "bootstrap_applied" || after.ApplyingOwner != "" {
+		t.Fatalf("serialization retry leaked stale previous_sync_status: got status=%q owner=%q want bootstrap_applied",
+			after.SyncStatus, after.ApplyingOwner)
+	}
+}
+
 func TestUpgradeTalosGroupsIdenticallyNamedFailureDomainsAcrossSitesSeparately(t *testing.T) {
 	ctx := context.Background()
 	_, _, srv, _ := newTestControlPlane(t, nil)
