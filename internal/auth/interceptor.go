@@ -85,7 +85,7 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 		}
 
 		ctx = WithPrincipal(ctx, principal)
-		if err := i.authz.AuthorizeRPC(ctx, principal, proc); err != nil {
+		if err := i.authz.AuthorizeRPCRequest(ctx, principal, proc, req.Any()); err != nil {
 			detail := cloneAuditDetail(reqDetail)
 			detail["error"] = err.Error()
 			_ = i.audit.Record(ctx, &store.AuditEvent{
@@ -102,7 +102,7 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 		}
 
 		resp, callErr := next(ctx, req)
-		if shouldAuditProcedure(proc) || callErr != nil {
+		if shouldAuditRequest(proc, req.Any()) || callErr != nil {
 			var respMsg any
 			if resp != nil {
 				respMsg = resp.Any()
@@ -169,8 +169,8 @@ func isPublicProcedure(proc string) bool {
 		strings.HasPrefix(proc, "/grpc.reflection.")
 }
 
-func shouldAuditProcedure(proc string) bool {
-	return !isReadOnlyProcedure(proc) || strings.HasSuffix(proc, "/GetKubeconfig")
+func shouldAuditRequest(proc string, reqMsg any) bool {
+	return !isReadOnlyRequest(proc, reqMsg) || strings.HasSuffix(proc, "/GetKubeconfig")
 }
 
 func isSecurityCriticalProcedure(proc string) bool {
@@ -256,6 +256,22 @@ func extractAuditMetadata(proc string, reqMsg, respMsg any) (resourceType, resou
 		if m.GetChecksum() != "" {
 			detail["checksum"] = m.GetChecksum()
 		}
+	case *sigilsv1.RenderBootstrapConfigRequest:
+		if m.GetClusterId() != "" {
+			detail["cluster_id"] = m.GetClusterId()
+		}
+		if m.GetRole() != "" {
+			detail["role"] = m.GetRole()
+		}
+		if m.GetMachineId() != "" {
+			resourceType = "machine"
+			resourceID = m.GetMachineId()
+			detail["machine_id"] = m.GetMachineId()
+		} else {
+			resourceType = "cluster"
+			resourceID = m.GetClusterId()
+		}
+		detail["mark_bootstrap_applied"] = m.GetMarkBootstrapApplied()
 	default:
 		resourceID = extractIDFromMessage(reqMsg)
 	}

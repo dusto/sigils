@@ -195,3 +195,161 @@ func TestAuditRecordsCaptureResourceIDsAndCredentialMintDetails(t *testing.T) {
 	}
 	_ = http.StatusOK
 }
+
+func TestRenderBootstrapConfigMarkAppliedAuditedAndDeniedForViewer(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "audit-bootstrap.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	km, err := sigilscrypto.NewEphemeralKeyManager()
+	if err != nil {
+		t.Fatalf("NewEphemeralKeyManager: %v", err)
+	}
+	celEng, _ := inventory.NewCELEngine()
+
+	adminTok, _, adminHash, err := auth.GenerateServiceToken()
+	if err != nil {
+		t.Fatalf("GenerateServiceToken admin: %v", err)
+	}
+	opTok, _, opHash, err := auth.GenerateServiceToken()
+	if err != nil {
+		t.Fatalf("GenerateServiceToken operator: %v", err)
+	}
+	viewerTok, _, viewerHash, err := auth.GenerateServiceToken()
+	if err != nil {
+		t.Fatalf("GenerateServiceToken viewer: %v", err)
+	}
+
+	authCfg := auth.Config{
+		StaticTokens: []auth.StaticBootstrapToken{
+			{TokenHash: adminHash, Subject: "admin-user", Roles: []string{"admin"}},
+			{TokenHash: opHash, Subject: "operator-user", Roles: []string{"operator"}},
+			{TokenHash: viewerHash, Subject: "viewer-user", Roles: []string{"viewer"}},
+		},
+	}
+	chain, err := auth.NewChain(ctx, st, authCfg)
+	if err != nil {
+		t.Fatalf("auth.NewChain: %v", err)
+	}
+	authz := auth.NewAuthorizer(st, nil)
+	auditLogger := auth.NewAuditLogger(st, nil)
+
+	svcs := api.NewServices(api.Dependencies{
+		Store:        st,
+		KeyManager:   km,
+		CELEngine:    celEng,
+		RenderAccess: api.RenderAccessFromAuthorizer(authz),
+		OpAccess:     api.OpAccessFromAuthorizer(authz),
+		AuthHandler:  api.NewAuthHandler(st),
+		CredHandler:  api.NewCredentialHandler(st, km, nil, authz, nil),
+	})
+	mux := api.NewMux(svcs, connect.WithInterceptors(auth.NewConnectInterceptor(chain, authz, auditLogger)))
+	srv := httptest.NewServer(auth.HTTPContextMiddleware(mux))
+	defer srv.Close()
+
+	withBearer := func(tok string) connect.ClientOption {
+		return connect.WithInterceptors(connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
+			return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+				req.Header().Set("Authorization", "Bearer "+tok)
+				return next(ctx, req)
+			}
+		}))
+	}
+
+	adminClusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL, withBearer(adminTok))
+	adminMachines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL, withBearer(adminTok))
+	adminAuth := sigilsv1connect.NewAuthServiceClient(srv.Client(), srv.URL, withBearer(adminTok))
+	opConfig := sigilsv1connect.NewConfigServiceClient(srv.Client(), srv.URL, withBearer(opTok))
+	viewerConfig := sigilsv1connect.NewConfigServiceClient(srv.Client(), srv.URL, withBearer(viewerTok))
+
+	cResp, err := adminClusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "prod",
+		Endpoint:          "https://prod.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"role": "worker"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	clusterID := cResp.Msg.GetCluster().GetId()
+
+	mResp, err := adminMachines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:              "w-01",
+		ManagementAddress: "10.0.1.10",
+		ManualLabels:      map[string]string{"role": "worker"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	machineID := mResp.Msg.GetMachine().GetId()
+
+	// 1. Viewer preview (mark_bootstrap_applied=false) is allowed (read-only).
+	if _, err := viewerConfig.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{
+		ClusterId:            clusterID,
+		Role:                 "worker",
+		MachineId:            machineID,
+		MarkBootstrapApplied: false,
+	})); err != nil {
+		t.Fatalf("viewer preview RenderBootstrapConfig should succeed: %v", err)
+	}
+
+	// 2. Viewer with mark_bootstrap_applied=true MUST be denied as a mutation.
+	if _, err := viewerConfig.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{
+		ClusterId:            clusterID,
+		Role:                 "worker",
+		MachineId:            machineID,
+		MarkBootstrapApplied: true,
+	})); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("viewer mark_bootstrap_applied=true expected PermissionDenied, got %v", err)
+	}
+
+	// 3. Operator with mark_bootstrap_applied=true succeeds AND MUST emit a mutation audit event (S-0009 R3).
+	if _, err := opConfig.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{
+		ClusterId:            clusterID,
+		Role:                 "worker",
+		MachineId:            machineID,
+		MarkBootstrapApplied: true,
+	})); err != nil {
+		t.Fatalf("operator RenderBootstrapConfig(mark_bootstrap_applied=true): %v", err)
+	}
+
+	auditResp, err := adminAuth.ListAuditEvents(ctx, connect.NewRequest(&sigilsv1.ListAuditEventsRequest{Limit: 50}))
+	if err != nil {
+		t.Fatalf("ListAuditEvents: %v", err)
+	}
+
+	var sawBootstrapSuccess, sawViewerDenied bool
+	for _, ev := range auditResp.Msg.GetEvents() {
+		if !strings.HasSuffix(ev.GetAction(), "/RenderBootstrapConfig") {
+			continue
+		}
+		var detail map[string]any
+		_ = json.Unmarshal([]byte(ev.GetDetailJson()), &detail)
+		switch ev.GetOutcome() {
+		case "success":
+			if ev.GetSubject() == "operator-user" &&
+				ev.GetResourceType() == "machine" &&
+				ev.GetResourceId() == machineID &&
+				detail["mark_bootstrap_applied"] == true &&
+				detail["cluster_id"] == clusterID &&
+				detail["role"] == "worker" {
+				sawBootstrapSuccess = true
+			}
+		case "denied":
+			if ev.GetSubject() == "viewer-user" &&
+				ev.GetResourceType() == "machine" &&
+				ev.GetResourceId() == machineID &&
+				detail["mark_bootstrap_applied"] == true {
+				sawViewerDenied = true
+			}
+		}
+	}
+	if !sawBootstrapSuccess || !sawViewerDenied {
+		t.Fatalf("missing expected RenderBootstrapConfig audit events: success=%v viewerDenied=%v (events=%+v)",
+			sawBootstrapSuccess, sawViewerDenied, auditResp.Msg.GetEvents())
+	}
+}

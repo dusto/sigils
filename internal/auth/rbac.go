@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
 	"github.com/dusto/sigils/internal/store"
 )
 
@@ -112,6 +113,13 @@ func (a *Authorizer) effectiveRoles(ctx context.Context, p *Principal) ([]string
 
 // AuthorizeRPC checks whether principal is permitted to call the given ConnectRPC procedure.
 func (a *Authorizer) AuthorizeRPC(ctx context.Context, p *Principal, procedure string) error {
+	return a.AuthorizeRPCRequest(ctx, p, procedure, nil)
+}
+
+// AuthorizeRPCRequest checks whether principal is permitted to call the given ConnectRPC
+// procedure with the supplied request message (so mutating flags on Render* RPCs such as
+// RenderBootstrapConfig(mark_bootstrap_applied=true) require write privileges).
+func (a *Authorizer) AuthorizeRPCRequest(ctx context.Context, p *Principal, procedure string, reqMsg any) error {
 	if p == nil {
 		return ErrUnauthenticated
 	}
@@ -152,7 +160,7 @@ func (a *Authorizer) AuthorizeRPC(ctx context.Context, p *Principal, procedure s
 	}
 
 	if slices.Contains(roles, "viewer") {
-		if isReadOnlyProcedure(procedure) {
+		if isReadOnlyRequest(procedure, reqMsg) {
 			return nil
 		}
 		return fmt.Errorf("%w: viewer role cannot invoke %s", ErrPermissionDenied, procedure)
@@ -407,4 +415,14 @@ func isReadOnlyProcedure(proc string) bool {
 		}
 	}
 	return false
+}
+
+func isReadOnlyRequest(proc string, reqMsg any) bool {
+	if !isReadOnlyProcedure(proc) {
+		return false
+	}
+	if m, ok := reqMsg.(*sigilsv1.RenderBootstrapConfigRequest); ok && m.GetMarkBootstrapApplied() {
+		return false
+	}
+	return true
 }
