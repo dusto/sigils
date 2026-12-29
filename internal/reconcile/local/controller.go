@@ -3,7 +3,10 @@ package local
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
+	"strings"
+	"time"
 
 	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/store"
@@ -54,15 +57,77 @@ type ReconcileController struct {
 	engine     *talos.Engine
 	nodeClient NodeClient
 	executor   *Executor
+	logger     *slog.Logger
 }
 
 // NewReconcileController constructs NewReconcileController.
 func NewReconcileController(s store.Store, engine *talos.Engine, nodeClient NodeClient, exec *Executor) *ReconcileController {
+	if nodeClient == nil {
+		if exec != nil && exec.nodeClient != nil {
+			nodeClient = exec.nodeClient
+		} else {
+			nodeClient = NewTalosNodeClient()
+		}
+	}
 	return &ReconcileController{
 		store:      s,
 		engine:     engine,
 		nodeClient: nodeClient,
 		executor:   exec,
+		logger:     slog.Default(),
+	}
+}
+
+// SetLogger configures the controller's structured logger.
+func (c *ReconcileController) SetLogger(l *slog.Logger) {
+	if l != nil {
+		c.logger = l
+	}
+}
+
+// ReconcileAllOnce evaluates every cluster-assigned machine once according to its cluster's reconcile_policy.
+func (c *ReconcileController) ReconcileAllOnce(ctx context.Context) error {
+	machines, err := c.store.ListMachines(ctx, store.MachineFilter{})
+	if err != nil {
+		return err
+	}
+	for _, m := range machines {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if m.ClusterID == nil || *m.ClusterID == "" {
+			continue
+		}
+		if m.SyncStatus == "applying" {
+			continue
+		}
+		if _, err := c.ReconcileMachineOnce(ctx, m.ID); err != nil {
+			c.logger.Warn("automatic reconciliation failed for machine", "machine_id", m.ID, "machine_name", m.Name, "error", err)
+		}
+	}
+	return nil
+}
+
+// Run executes the automatic reconciliation loop on interval until ctx is cancelled.
+func (c *ReconcileController) Run(ctx context.Context, interval time.Duration) error {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	c.logger.Info("starting automatic reconciliation controller", "interval", interval.String())
+	if err := c.ReconcileAllOnce(ctx); err != nil && ctx.Err() == nil {
+		c.logger.Warn("initial reconciliation sweep failed", "error", err)
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if err := c.ReconcileAllOnce(ctx); err != nil && ctx.Err() == nil {
+				c.logger.Warn("periodic reconciliation sweep failed", "error", err)
+			}
+		}
 	}
 }
 
@@ -100,6 +165,7 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		policy = "auto_post_bootstrap"
 	}
 
+	hasAddr := strings.TrimSpace(m.ManagementAddress) != ""
 	shouldApply := false
 	switch policy {
 	case "manual":
@@ -108,8 +174,14 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		return m.SyncStatus, nil
 
 	case "auto_post_bootstrap":
-		if m.SyncStatus == "bootstrap_applied" && m.ProvisioningState == "enriched" {
-			shouldApply = true
+		if m.SyncStatus == "bootstrap_applied" {
+			if m.ProvisioningState == "enriched" && hasAddr {
+				shouldApply = true
+			} else {
+				// Preserve bootstrap_applied while waiting for enrichment or management_address.
+				_ = c.store.UpdateMachine(ctx, m)
+				return m.SyncStatus, nil
+			}
 		} else {
 			m.SyncStatus = "out_of_sync"
 			_ = c.store.UpdateMachine(ctx, m)
@@ -117,6 +189,11 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		}
 
 	case "auto_no_reboot":
+		if !hasAddr {
+			m.SyncStatus = "out_of_sync"
+			_ = c.store.UpdateMachine(ctx, m)
+			return m.SyncStatus, nil
+		}
 		tcYAML, err := c.executor.mintEphemeralTalosConfig(ctx, cluster.ID, m.ManagementAddress)
 		if err != nil {
 			return "", err
@@ -139,6 +216,11 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		shouldApply = true
 
 	case "auto":
+		if !hasAddr {
+			m.SyncStatus = "out_of_sync"
+			_ = c.store.UpdateMachine(ctx, m)
+			return m.SyncStatus, nil
+		}
 		shouldApply = true
 	}
 

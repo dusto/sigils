@@ -367,6 +367,19 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 			}
 		}
 
+		// Defense in depth: never execute destructive EtcdLeave/Reset without a destination.
+		if targetClusterID == "" && len(updatedLabels) == 0 {
+			err := fmt.Errorf("move operation for %s has no destination cluster or updated_manual_labels", m.Name)
+			e.report(ctx, &ProgressUpdate{
+				OperationID:  req.GetOperationId(),
+				MachineID:    m.ID,
+				Status:       "FAILED",
+				Step:         "validate_destination",
+				ErrorMessage: err.Error(),
+			})
+			return err
+		}
+
 		// 1. Reset source node into Maintenance Mode using SOURCE cluster credentials (S-0007 R2).
 		if sourceClusterID != "" {
 			e.report(ctx, &ProgressUpdate{

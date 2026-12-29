@@ -18,13 +18,16 @@ import (
 
 // ClientContext describes a single named Sigils server connection in ~/.config/sigils/config.yaml.
 type ClientContext struct {
-	Endpoint   string `yaml:"endpoint"`
-	Token      string `yaml:"token,omitempty"`
-	TLSCAFile  string `yaml:"tls_ca_file,omitempty"`
-	CertFile   string `yaml:"cert_file,omitempty"`
-	KeyFile    string `yaml:"key_file,omitempty"`
-	TLSPQCOnly bool   `yaml:"tls_pqc_only,omitempty"`
-	H2C        bool   `yaml:"h2c,omitempty"`
+	Endpoint     string `yaml:"endpoint"`
+	Token        string `yaml:"token,omitempty"`
+	RefreshToken string `yaml:"refresh_token,omitempty"`
+	OIDCIssuer   string `yaml:"oidc_issuer,omitempty"`
+	OIDCClientID string `yaml:"oidc_client_id,omitempty"`
+	TLSCAFile    string `yaml:"tls_ca_file,omitempty"`
+	CertFile     string `yaml:"cert_file,omitempty"`
+	KeyFile      string `yaml:"key_file,omitempty"`
+	TLSPQCOnly   bool   `yaml:"tls_pqc_only,omitempty"`
+	H2C          bool   `yaml:"h2c,omitempty"`
 }
 
 // ClientConfig is persisted at ~/.config/sigils/config.yaml (0600 permissions).

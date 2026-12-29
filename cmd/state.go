@@ -99,6 +99,12 @@ func MigrateState(ctx context.Context, sourceCtx, targetCtx ClientContext) (*sig
 	if err != nil {
 		return nil, fmt.Errorf("target import state: %w", err)
 	}
+	if len(impResp.Msg.GetConflicts()) > 0 {
+		return impResp.Msg, fmt.Errorf("target import state reported conflicts and was not applied: %v", impResp.Msg.GetConflicts())
+	}
+	if !impResp.Msg.GetApplied() {
+		return impResp.Msg, fmt.Errorf("target import state did not apply snapshot (applied=false)")
+	}
 
 	// 6. Verify ZERO desired_config_hash drift on target before reporting success (S-0007 R3).
 	actualHashes := make(map[string]string, len(expectedHashes))
@@ -196,6 +202,9 @@ func newStateCmd(gf *globalFlags) *cobra.Command {
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "applied=%v clusters=%d machines=%d conflicts=%d\n",
 				resp.Msg.GetApplied(), resp.Msg.GetClustersImported(), resp.Msg.GetMachinesImported(), len(resp.Msg.GetConflicts()))
+			if !dryRun && (!resp.Msg.GetApplied() || len(resp.Msg.GetConflicts()) > 0) {
+				return fmt.Errorf("import did not apply (applied=%v, conflicts=%v)", resp.Msg.GetApplied(), resp.Msg.GetConflicts())
+			}
 			return nil
 		},
 	}

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/prometheus/client_golang/prometheus"
@@ -30,9 +32,31 @@ import (
 	"github.com/dusto/sigils/internal/talos"
 )
 
+// EnricherConfig configures a single enricher in the server's ordered enrichment chain (S-0008 R1, R2).
+type EnricherConfig struct {
+	Name     string   `yaml:"name"`
+	Type     string   `yaml:"type"` // "static_file" | "http_webhook" | "dns" | "grpc" | "subprocess"
+	Path     string   `yaml:"path,omitempty"`
+	URL      string   `yaml:"url,omitempty"`
+	Endpoint string   `yaml:"endpoint,omitempty"`
+	Token    string   `yaml:"token,omitempty"`
+	Binary   string   `yaml:"binary,omitempty"`
+	Args     []string `yaml:"args,omitempty"`
+	Env      []string `yaml:"env,omitempty"`
+	CAFile   string   `yaml:"ca_file,omitempty"`
+	CertFile string   `yaml:"cert_file,omitempty"`
+	KeyFile  string   `yaml:"key_file,omitempty"`
+	PQCOnly  bool     `yaml:"pqc_only,omitempty"`
+}
+
 // ServerConfigFile is the declarative YAML server configuration file.
 type ServerConfigFile struct {
-	Auth     auth.Config `yaml:"auth"`
+	Auth      auth.Config      `yaml:"auth"`
+	Enrichers []EnricherConfig `yaml:"enrichers,omitempty"`
+	Reconcile struct {
+		Interval string `yaml:"interval,omitempty"`
+		Disabled bool   `yaml:"disabled,omitempty"`
+	} `yaml:"reconcile,omitempty"`
 	Executor struct {
 		Mode     string `yaml:"mode"` // "local" | "grpc"
 		Endpoint string `yaml:"endpoint"`
@@ -47,6 +71,102 @@ type ServerConfigFile struct {
 		ProvisioningToken string   `yaml:"provisioning_token"`
 		AutoDiscover      bool     `yaml:"auto_discover"`
 	} `yaml:"boot_http"`
+}
+
+// BuildEnricherRouter constructs an EnricherRouter from declarative server enricher configs
+// (built-in static_file/http_webhook/dns, remote grpc, and Unix-socket subprocess plugins — S-0008 R1, R2).
+func BuildEnricherRouter(ctx context.Context, st store.Store, cel *inventory.CELEngine, cfgs []EnricherConfig) (*inventory.EnricherRouter, func() error, error) {
+	var (
+		enrichers []inventory.Enricher
+		subprocs  []*plugin.SubprocessPlugin
+	)
+	cleanup := func() error {
+		var err error
+		for _, sp := range subprocs {
+			err = errors.Join(err, sp.Close())
+		}
+		return err
+	}
+
+	for i, cfg := range cfgs {
+		name := strings.TrimSpace(cfg.Name)
+		kind := strings.ToLower(strings.TrimSpace(cfg.Type))
+		if name == "" {
+			name = fmt.Sprintf("%s-%d", kind, i)
+		}
+		switch kind {
+		case "static_file", "static":
+			if strings.TrimSpace(cfg.Path) == "" {
+				_ = cleanup()
+				return nil, nil, fmt.Errorf("enricher %q (static_file): path is required", name)
+			}
+			enrichers = append(enrichers, plugin.NewStaticFileEnricher(name, cfg.Path))
+		case "http_webhook", "webhook", "http":
+			if strings.TrimSpace(cfg.URL) == "" {
+				_ = cleanup()
+				return nil, nil, fmt.Errorf("enricher %q (http_webhook): url is required", name)
+			}
+			enrichers = append(enrichers, plugin.NewHTTPWebhookEnricher(name, cfg.URL, cfg.Token, nil))
+		case "dns":
+			enrichers = append(enrichers, plugin.NewDNSEnricher(name))
+		case "grpc", "remote":
+			if strings.TrimSpace(cfg.Endpoint) == "" {
+				_ = cleanup()
+				return nil, nil, fmt.Errorf("enricher %q (grpc): endpoint is required", name)
+			}
+			var tlsOpts *sigilscrypto.TLSOptions
+			if cfg.CAFile != "" || cfg.CertFile != "" || cfg.KeyFile != "" || cfg.PQCOnly {
+				tlsOpts = &sigilscrypto.TLSOptions{
+					RootCAFile: cfg.CAFile,
+					CertFile:   cfg.CertFile,
+					KeyFile:    cfg.KeyFile,
+					PQCOnly:    cfg.PQCOnly,
+				}
+			}
+			re, err := plugin.NewRemoteEnricher(plugin.ClientConfig{
+				Name:        name,
+				Endpoint:    cfg.Endpoint,
+				BearerToken: cfg.Token,
+				TLS:         tlsOpts,
+			}, nil)
+			if err != nil {
+				_ = cleanup()
+				return nil, nil, fmt.Errorf("enricher %q (grpc): %w", name, err)
+			}
+			enrichers = append(enrichers, re)
+		case "subprocess", "binary":
+			if strings.TrimSpace(cfg.Binary) == "" {
+				_ = cleanup()
+				return nil, nil, fmt.Errorf("enricher %q (subprocess): binary is required", name)
+			}
+			sp := &plugin.SubprocessPlugin{
+				Name:       name,
+				BinaryPath: cfg.Binary,
+				Args:       cfg.Args,
+				Env:        cfg.Env,
+			}
+			if err := sp.Start(ctx, 10*time.Second); err != nil {
+				_ = cleanup()
+				return nil, nil, fmt.Errorf("enricher %q (subprocess): %w", name, err)
+			}
+			subprocs = append(subprocs, sp)
+			re, err := plugin.NewRemoteEnricher(plugin.ClientConfig{
+				Name:        name,
+				Endpoint:    sp.Endpoint(),
+				BearerToken: cfg.Token,
+			}, nil)
+			if err != nil {
+				_ = cleanup()
+				return nil, nil, fmt.Errorf("enricher %q (subprocess client): %w", name, err)
+			}
+			enrichers = append(enrichers, re)
+		default:
+			_ = cleanup()
+			return nil, nil, fmt.Errorf("enricher %q: unsupported type %q (expected static_file, http_webhook, dns, grpc, or subprocess)", name, cfg.Type)
+		}
+	}
+
+	return inventory.NewEnricherRouter(st, cel, enrichers...), cleanup, nil
 }
 
 // BootstrapInit initializes Day-0 local SQLite, PQC keyfile, and local bootstrap bearer token in clientConfigPath (S-0007 R1).
@@ -101,6 +221,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 		executorEndpoint          string
 		executorIssuer            string
 		executorSubject           string
+		reconcileInterval         time.Duration
 	)
 
 	cmd := &cobra.Command{
@@ -173,15 +294,23 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			authz := auth.NewAuthorizer(st, fileCfg.Auth.Policies)
 			auditLogger := auth.NewAuditLogger(st, logger)
 
+			enricherRouter, cleanupEnrichers, err := BuildEnricherRouter(ctx, st, celEng, fileCfg.Enrichers)
+			if err != nil {
+				_ = st.Close()
+				return fmt.Errorf("init enrichers: %w", err)
+			}
+			defer func() { _ = cleanupEnrichers() }()
+
 			svcs := api.NewServices(api.Dependencies{
-				Store:        st,
-				KeyManager:   km,
-				CELEngine:    celEng,
-				TalosEngine:  talosEng,
-				RenderAccess: api.RenderAccessFromAuthorizer(authz),
-				OpAccess:     api.OpAccessFromAuthorizer(authz),
-				AuthHandler:  api.NewAuthHandler(st),
-				CredHandler:  api.NewCredentialHandler(st, km, nil, authz, fileCfg.Auth.DefaultKubeconfigAuth),
+				Store:          st,
+				KeyManager:     km,
+				CELEngine:      celEng,
+				EnricherRouter: enricherRouter,
+				TalosEngine:    talosEng,
+				RenderAccess:   api.RenderAccessFromAuthorizer(authz),
+				OpAccess:       api.OpAccessFromAuthorizer(authz),
+				AuthHandler:    api.NewAuthHandler(st),
+				CredHandler:    api.NewCredentialHandler(st, km, nil, authz, fileCfg.Auth.DefaultKubeconfigAuth),
 			})
 
 			// Wire executor: built-in local (default) or remote gRPC/Unix-socket plugin (S-0008 R1, R2).
@@ -199,6 +328,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				_ = st.Close()
 				return err
 			}
+			var bgTasks []func(ctx context.Context) error
 			if mode == "grpc" {
 				remoteExec, err := plugin.NewRemoteExecutor(plugin.ClientConfig{
 					Endpoint:    ep,
@@ -234,6 +364,24 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				})
 				svcs.Operations.SetExecutor(localExec)
 				svcs.Operations.SetExecutorIdentity(execIssuer, execSubject)
+
+				// Start the automatic reconciliation controller loop unless explicitly disabled (S-0008 R2).
+				if !fileCfg.Reconcile.Disabled {
+					interval := reconcileInterval
+					if !cmd.Flags().Changed("reconcile-interval") && strings.TrimSpace(fileCfg.Reconcile.Interval) != "" {
+						parsed, pErr := time.ParseDuration(strings.TrimSpace(fileCfg.Reconcile.Interval))
+						if pErr != nil {
+							_ = st.Close()
+							return fmt.Errorf("invalid reconcile.interval %q: %w", fileCfg.Reconcile.Interval, pErr)
+						}
+						interval = parsed
+					}
+					reconcileCtrl := local.NewReconcileController(st, talosEng, nil, localExec)
+					reconcileCtrl.SetLogger(logger)
+					bgTasks = append(bgTasks, func(bgCtx context.Context) error {
+						return reconcileCtrl.Run(bgCtx, interval)
+					})
+				}
 			}
 
 			// Always install authentication, RBAC, and fail-closed audit interceptors (S-0009 R1..R3).
@@ -277,6 +425,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				H2C:              h2cEnabled,
 				HTTPMiddleware:   auth.HTTPContextMiddleware,
 				HandlerOpts:      handlerOpts,
+				BackgroundTasks:  bgTasks,
 				BootHTTP: boothttp.Options{
 					Enabled:           bootEnabled,
 					ListenAddr:        bootAddr,
@@ -315,6 +464,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 	cmd.Flags().StringVar(&executorEndpoint, "executor-endpoint", "", "Remote or unix:// ExecutorPluginService endpoint (when --executor=grpc)")
 	cmd.Flags().StringVar(&executorSubject, "executor-subject", "", "Principal subject bound to operations dispatched to the remote executor (required when --executor=grpc)")
 	cmd.Flags().StringVar(&executorIssuer, "executor-issuer", "", "Principal issuer bound to operations dispatched to the remote executor (required when --executor=grpc)")
+	cmd.Flags().DurationVar(&reconcileInterval, "reconcile-interval", 30*time.Second, "Automatic reconciliation controller poll interval")
 	return cmd
 }
 
