@@ -88,11 +88,13 @@ type UpgradeNodePlan struct {
 	ManagementAddress string `json:"management_address"`
 	InstallerImage    string `json:"installer_image"`
 	SchematicID       string `json:"schematic_id"`
+	FailureDomainID   string `json:"failure_domain_id,omitempty"`
 	FailureDomain     string `json:"failure_domain"`
 }
 
 // UpgradeWorkerWave groups workers belonging to one failure domain.
 type UpgradeWorkerWave struct {
+	DomainID   string            `json:"domain_id,omitempty"`
 	DomainName string            `json:"domain_name"`
 	Nodes      []UpgradeNodePlan `json:"nodes"`
 }
@@ -530,7 +532,7 @@ func (a *Activities) ResolveUpgradePlan(ctx context.Context, in ResolveUpgradePl
 		if err != nil {
 			return nil, err
 		}
-		installerImage, schematicID, targetDomain, err := extractUpgradeTarget(progressJSON, mID)
+		installerImage, schematicID, targetDomainID, targetDomain, err := extractUpgradeTarget(progressJSON, mID)
 		if err != nil {
 			return nil, fmt.Errorf("resolve upgrade target for machine %s: %w", mID, err)
 		}
@@ -543,6 +545,10 @@ func (a *Activities) ResolveUpgradePlan(ctx context.Context, in ResolveUpgradePl
 		if domain == "" {
 			domain = "default"
 		}
+		domainID := targetDomainID
+		if domainID == "" {
+			domainID = domain
+		}
 		node := UpgradeNodePlan{
 			MachineID:         mID,
 			Name:              m.GetName(),
@@ -550,6 +556,7 @@ func (a *Activities) ResolveUpgradePlan(ctx context.Context, in ResolveUpgradePl
 			ManagementAddress: addr,
 			InstallerImage:    installerImage,
 			SchematicID:       schematicID,
+			FailureDomainID:   domainID,
 			FailureDomain:     domain,
 		}
 		if node.Name == "" {
@@ -568,7 +575,7 @@ func (a *Activities) ResolveUpgradePlan(ctx context.Context, in ResolveUpgradePl
 		cpAddrs = append(cpAddrs, cp.ManagementAddress)
 	}
 
-	// Group workers by failure domain (preferring core-computed upgrade_waves when present).
+	// Group workers by failure domain identity (preferring core-computed upgrade_waves when present).
 	workerByID := make(map[string]UpgradeNodePlan, len(workers))
 	for _, w := range workers {
 		workerByID[w.MachineID] = w
@@ -586,7 +593,7 @@ func (a *Activities) ResolveUpgradePlan(ctx context.Context, in ResolveUpgradePl
 				}
 			}
 			if len(waveNodes) > 0 {
-				waves = append(waves, UpgradeWorkerWave{DomainName: rw.domain, Nodes: waveNodes})
+				waves = append(waves, UpgradeWorkerWave{DomainID: rw.domainID, DomainName: rw.domain, Nodes: waveNodes})
 			}
 		}
 		// Include any workers not listed in upgrade_waves in a trailing default wave.
@@ -598,22 +605,36 @@ func (a *Activities) ResolveUpgradePlan(ctx context.Context, in ResolveUpgradePl
 		}
 		if len(remaining) > 0 {
 			sort.Slice(remaining, func(i, j int) bool { return remaining[i].Name < remaining[j].Name })
-			waves = append(waves, UpgradeWorkerWave{DomainName: "default", Nodes: remaining})
+			waves = append(waves, UpgradeWorkerWave{DomainID: "default", DomainName: "default", Nodes: remaining})
 		}
 	} else {
 		grouped := make(map[string][]UpgradeNodePlan)
+		labels := make(map[string]string)
 		for _, w := range workers {
-			grouped[w.FailureDomain] = append(grouped[w.FailureDomain], w)
+			key := w.FailureDomainID
+			if key == "" {
+				key = w.FailureDomain
+			}
+			grouped[key] = append(grouped[key], w)
+			if _, ok := labels[key]; !ok {
+				labels[key] = w.FailureDomain
+			}
 		}
-		domains := make([]string, 0, len(grouped))
-		for d := range grouped {
-			domains = append(domains, d)
+		domainIDs := make([]string, 0, len(grouped))
+		for id := range grouped {
+			domainIDs = append(domainIDs, id)
 		}
-		sort.Strings(domains)
-		for _, d := range domains {
-			nodes := grouped[d]
+		sort.Slice(domainIDs, func(i, j int) bool {
+			li, lj := labels[domainIDs[i]], labels[domainIDs[j]]
+			if li != lj {
+				return li < lj
+			}
+			return domainIDs[i] < domainIDs[j]
+		})
+		for _, id := range domainIDs {
+			nodes := grouped[id]
 			sort.Slice(nodes, func(i, j int) bool { return nodes[i].Name < nodes[j].Name })
-			waves = append(waves, UpgradeWorkerWave{DomainName: d, Nodes: nodes})
+			waves = append(waves, UpgradeWorkerWave{DomainID: id, DomainName: labels[id], Nodes: nodes})
 		}
 	}
 
@@ -751,6 +772,7 @@ func (a *Activities) ExecuteK8sUpgradeStep(ctx context.Context, in K8sUpgradeInp
 }
 
 type rawWave struct {
+	domainID   string
 	domain     string
 	machineIDs []string
 }
@@ -777,6 +799,10 @@ func extractUpgradeWaves(progressJSON string) []rawWave {
 		if dom == "" {
 			dom = "default"
 		}
+		domID, _ := m["domain_id"].(string)
+		if domID == "" {
+			domID = dom
+		}
 		var ids []string
 		if rawIDs, ok := m["machine_ids"].([]any); ok {
 			for _, id := range rawIDs {
@@ -786,30 +812,31 @@ func extractUpgradeWaves(progressJSON string) []rawWave {
 			}
 		}
 		if len(ids) > 0 {
-			out = append(out, rawWave{domain: dom, machineIDs: ids})
+			out = append(out, rawWave{domainID: domID, domain: dom, machineIDs: ids})
 		}
 	}
 	return out
 }
 
-func extractUpgradeTarget(progressJSON, machineID string) (installerImage, schematicID, failureDomain string, err error) {
+func extractUpgradeTarget(progressJSON, machineID string) (installerImage, schematicID, failureDomainID, failureDomain string, err error) {
 	if strings.TrimSpace(progressJSON) == "" {
-		return "", "", "", errors.New("operation progress missing upgrade_targets metadata")
+		return "", "", "", "", errors.New("operation progress missing upgrade_targets metadata")
 	}
 	var prog map[string]any
 	if err := json.Unmarshal([]byte(progressJSON), &prog); err != nil {
-		return "", "", "", fmt.Errorf("parse operation progress_json: %w", err)
+		return "", "", "", "", fmt.Errorf("parse operation progress_json: %w", err)
 	}
 	targets, _ := prog["upgrade_targets"].(map[string]any)
 	entry, _ := targets[machineID].(map[string]any)
 	if entry == nil {
-		return "", "", "", fmt.Errorf("no upgrade_targets entry for machine %s", machineID)
+		return "", "", "", "", fmt.Errorf("no upgrade_targets entry for machine %s", machineID)
 	}
 	installerImage, _ = entry["installer_image"].(string)
 	schematicID, _ = entry["schematic_id"].(string)
+	failureDomainID, _ = entry["failure_domain_id"].(string)
 	failureDomain, _ = entry["failure_domain"].(string)
 	if strings.TrimSpace(installerImage) == "" {
-		return "", "", "", fmt.Errorf("empty installer_image for machine %s", machineID)
+		return "", "", "", "", fmt.Errorf("empty installer_image for machine %s", machineID)
 	}
-	return strings.TrimSpace(installerImage), strings.TrimSpace(schematicID), strings.TrimSpace(failureDomain), nil
+	return strings.TrimSpace(installerImage), strings.TrimSpace(schematicID), strings.TrimSpace(failureDomainID), strings.TrimSpace(failureDomain), nil
 }

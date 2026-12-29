@@ -1156,3 +1156,77 @@ func TestTemporalParallelUpgradeWithinFailureDomainAndRefuseControlPlaneMove(t *
 		t.Fatalf("MoveResetSource reset the node before rejecting unsupported controlplane destination! resetCalls=%d", moveRunner.resetCalls.Load())
 	}
 }
+
+func TestResolveUpgradePlanSeparatesIdenticallyNamedFailureDomainsByNodeID(t *testing.T) {
+	ctx := context.Background()
+	machineSvc := &mockMachineSvc{
+		machines: map[string]*sigilsv1.Machine{
+			"w-dc1": {Id: "w-dc1", Name: "w-dc1", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.60.1.1"},
+			"w-dc2": {Id: "w-dc2", Name: "w-dc2", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.60.2.1"},
+		},
+	}
+	// Test BOTH paths:
+	// 1. upgrade_waves with distinct domain_ids and identical bare domain names
+	// 2. fallback grouping from upgrade_targets (without upgrade_waves) with distinct failure_domain_ids and identical failure_domain names
+	opsSvc := &mockOpsSvc{
+		ops: map[string]*sigilsv1.Operation{
+			"op-waves": {
+				Id:            "op-waves",
+				Kind:          "UPGRADE_TALOS",
+				TargetVersion: "v1.15.0",
+				ProgressJson: `{
+					"upgrade_targets": {
+						"w-dc1": {"installer_image":"factory.talos.dev/installer/base:v1.15.0","schematic_id":"base","failure_domain_id":"node-dc1-pair01","failure_domain":"site:dc1/cab-pair:pair-01"},
+						"w-dc2": {"installer_image":"factory.talos.dev/installer/base:v1.15.0","schematic_id":"base","failure_domain_id":"node-dc2-pair01","failure_domain":"site:dc2/cab-pair:pair-01"}
+					},
+					"upgrade_waves": [
+						{"domain_id": "node-dc1-pair01", "domain": "site:dc1/cab-pair:pair-01", "machine_ids": ["w-dc1"]},
+						{"domain_id": "node-dc2-pair01", "domain": "site:dc2/cab-pair:pair-01", "machine_ids": ["w-dc2"]}
+					]
+				}`,
+			},
+			"op-fallback": {
+				Id:            "op-fallback",
+				Kind:          "UPGRADE_TALOS",
+				TargetVersion: "v1.15.0",
+				ProgressJson: `{
+					"upgrade_targets": {
+						"w-dc1": {"installer_image":"factory.talos.dev/installer/base:v1.15.0","schematic_id":"base","failure_domain_id":"node-dc1-pair01","failure_domain":"pair-01"},
+						"w-dc2": {"installer_image":"factory.talos.dev/installer/base:v1.15.0","schematic_id":"base","failure_domain_id":"node-dc2-pair01","failure_domain":"pair-01"}
+					}
+				}`,
+			},
+		},
+	}
+	mux := http.NewServeMux()
+	mux.Handle(sigilsv1connect.NewMachineServiceHandler(machineSvc))
+	mux.Handle(sigilsv1connect.NewOperationsServiceHandler(opsSvc))
+	sigilsSrv := httptest.NewServer(mux)
+	defer sigilsSrv.Close()
+
+	acts := &Activities{
+		SigilsEndpoint: sigilsSrv.URL,
+		ServiceToken:   "tok",
+		HTTPClient:     sigilsSrv.Client(),
+		Runner:         &recordingRunner{},
+	}
+
+	for _, opID := range []string{"op-waves", "op-fallback"} {
+		plan, err := acts.ResolveUpgradePlan(ctx, ResolveUpgradePlanInput{
+			OperationID:       opID,
+			ClusterID:         "c-1",
+			MachineIDs:        []string{"w-dc1", "w-dc2"},
+			FailureDomainKind: "cab-pair",
+			TargetVersion:     "v1.15.0",
+		})
+		if err != nil {
+			t.Fatalf("%s ResolveUpgradePlan: %v", opID, err)
+		}
+		if len(plan.WorkerWaves) != 2 {
+			t.Fatalf("%s expected 2 distinct waves for identically named domains across sites, got %d (%+v)", opID, len(plan.WorkerWaves), plan.WorkerWaves)
+		}
+		if plan.WorkerWaves[0].DomainID == plan.WorkerWaves[1].DomainID {
+			t.Fatalf("%s expected distinct wave DomainIDs, got %q == %q", opID, plan.WorkerWaves[0].DomainID, plan.WorkerWaves[1].DomainID)
+		}
+	}
+}
