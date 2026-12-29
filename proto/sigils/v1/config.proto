@@ -17,6 +17,7 @@ message RenderBootstrapConfigRequest {
   string role = 2;
   map<string, string> coarse_labels = 3;
   string topology_node_id = 4;
+  string machine_id = 5;
 }
 
 message RenderBootstrapConfigResponse {

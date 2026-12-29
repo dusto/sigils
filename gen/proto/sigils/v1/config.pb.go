@@ -119,6 +119,7 @@ type RenderBootstrapConfigRequest struct {
 	Role           string                 `protobuf:"bytes,2,opt,name=role,proto3" json:"role,omitempty"`
 	CoarseLabels   map[string]string      `protobuf:"bytes,3,rep,name=coarse_labels,json=coarseLabels,proto3" json:"coarse_labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	TopologyNodeId string                 `protobuf:"bytes,4,opt,name=topology_node_id,json=topologyNodeId,proto3" json:"topology_node_id,omitempty"`
+	MachineId      string                 `protobuf:"bytes,5,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -177,6 +178,13 @@ func (x *RenderBootstrapConfigRequest) GetCoarseLabels() map[string]string {
 func (x *RenderBootstrapConfigRequest) GetTopologyNodeId() string {
 	if x != nil {
 		return x.TopologyNodeId
+	}
+	return ""
+}
+
+func (x *RenderBootstrapConfigRequest) GetMachineId() string {
+	if x != nil {
+		return x.MachineId
 	}
 	return ""
 }
@@ -537,13 +545,15 @@ const file_sigils_v1_config_proto_rawDesc = "" +
 	"patch_name\x18\x05 \x01(\tR\tpatchName\x12\x1d\n" +
 	"\n" +
 	"scope_kind\x18\x06 \x01(\tR\tscopeKind\x12\x1a\n" +
-	"\bpriority\x18\a \x01(\x05R\bpriority\"\x9c\x02\n" +
+	"\bpriority\x18\a \x01(\x05R\bpriority\"\xbb\x02\n" +
 	"\x1cRenderBootstrapConfigRequest\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\tR\tclusterId\x12\x12\n" +
 	"\x04role\x18\x02 \x01(\tR\x04role\x12^\n" +
 	"\rcoarse_labels\x18\x03 \x03(\v29.sigils.v1.RenderBootstrapConfigRequest.CoarseLabelsEntryR\fcoarseLabels\x12(\n" +
-	"\x10topology_node_id\x18\x04 \x01(\tR\x0etopologyNodeId\x1a?\n" +
+	"\x10topology_node_id\x18\x04 \x01(\tR\x0etopologyNodeId\x12\x1d\n" +
+	"\n" +
+	"machine_id\x18\x05 \x01(\tR\tmachineId\x1a?\n" +
 	"\x11CoarseLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x87\x02\n" +

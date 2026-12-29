@@ -34,6 +34,7 @@ type Config struct {
 	Registry         *prometheus.Registry
 	HTTPMiddleware   func(http.Handler) http.Handler
 	HandlerOpts      []connect.HandlerOption
+	BackgroundTasks  []func(ctx context.Context) error
 }
 
 // Server coordinates ConnectRPC, optional Boot HTTP (disabled by default), and Metrics listeners with graceful shutdown.
@@ -94,6 +95,14 @@ func New(cfg Config, s store.Store, svcs *api.Services, talosEng *talos.Engine) 
 		protocols = new(http.Protocols)
 		protocols.SetHTTP1(true)
 		protocols.SetUnencryptedHTTP2(true)
+	} else {
+		// Explicitly advertise HTTP/2 (h2) ALPN over TLS 1.3 for native gRPC + ConnectRPC (S-0003 R1).
+		if len(tlsCfg.NextProtos) == 0 {
+			tlsCfg.NextProtos = []string{"h2", "http/1.1"}
+		}
+		protocols = new(http.Protocols)
+		protocols.SetHTTP1(true)
+		protocols.SetHTTP2(true)
 	}
 
 	srv := &Server{
@@ -128,6 +137,7 @@ func New(cfg Config, s store.Store, svcs *api.Services, talosEng *talos.Engine) 
 			Addr:              listenAddr,
 			Handler:           bootHandler,
 			TLSConfig:         tlsCfg,
+			Protocols:         protocols,
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 	}
@@ -140,9 +150,6 @@ func (s *Server) Run(ctx context.Context) error {
 	rpcLn, err := net.Listen("tcp", s.rpcServer.Addr)
 	if err != nil {
 		return fmt.Errorf("listen control plane %s: %w", s.rpcServer.Addr, err)
-	}
-	if s.rpcServer.TLSConfig != nil {
-		rpcLn = tls.NewListener(rpcLn, s.rpcServer.TLSConfig)
 	}
 
 	metLn, err := net.Listen("tcp", s.metServer.Addr)
@@ -159,17 +166,21 @@ func (s *Server) Run(ctx context.Context) error {
 			_ = metLn.Close()
 			return fmt.Errorf("listen boot HTTP %s: %w", s.bootServer.Addr, err)
 		}
-		if s.bootServer.TLSConfig != nil {
-			bootLn = tls.NewListener(bootLn, s.bootServer.TLSConfig)
-		}
 	}
 
 	g, gCtx := errgroup.WithContext(ctx)
 
 	g.Go(func() error {
-		s.cfg.Logger.Info("ConnectRPC control plane listening", "addr", rpcLn.Addr().String())
-		if err := s.rpcServer.Serve(rpcLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("control plane server: %w", err)
+		s.cfg.Logger.Info("ConnectRPC control plane listening", "addr", rpcLn.Addr().String(), "tls", s.rpcServer.TLSConfig != nil)
+		var serveErr error
+		if s.rpcServer.TLSConfig != nil {
+			// Use ServeTLS so net/http configures HTTP/2 framing and h2 ALPN negotiation (S-0003 R1).
+			serveErr = s.rpcServer.ServeTLS(rpcLn, "", "")
+		} else {
+			serveErr = s.rpcServer.Serve(rpcLn)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			return fmt.Errorf("control plane server: %w", serveErr)
 		}
 		return nil
 	})
@@ -184,11 +195,27 @@ func (s *Server) Run(ctx context.Context) error {
 
 	if s.bootServer != nil {
 		g.Go(func() error {
-			s.cfg.Logger.Info("Optional Boot HTTP server listening", "addr", bootLn.Addr().String())
-			if err := s.bootServer.Serve(bootLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				return fmt.Errorf("boot HTTP server: %w", err)
+			s.cfg.Logger.Info("Optional Boot HTTP server listening", "addr", bootLn.Addr().String(), "tls", s.bootServer.TLSConfig != nil)
+			var serveErr error
+			if s.bootServer.TLSConfig != nil {
+				serveErr = s.bootServer.ServeTLS(bootLn, "", "")
+			} else {
+				serveErr = s.bootServer.Serve(bootLn)
+			}
+			if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				return fmt.Errorf("boot HTTP server: %w", serveErr)
 			}
 			return nil
+		})
+	}
+
+	for _, task := range s.cfg.BackgroundTasks {
+		if task == nil {
+			continue
+		}
+		bgTask := task
+		g.Go(func() error {
+			return bgTask(gCtx)
 		})
 	}
 
@@ -203,9 +230,9 @@ func (s *Server) Run(ctx context.Context) error {
 		if s.bootServer != nil {
 			shutErr = errors.Join(shutErr, s.bootServer.Shutdown(shutCtx))
 		}
-		shutErr = errors.Join(shutErr, s.store.Close())
 		return shutErr
 	})
 
-	return g.Wait()
+	runErr := g.Wait()
+	return errors.Join(runErr, s.store.Close())
 }

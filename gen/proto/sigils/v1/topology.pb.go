@@ -657,6 +657,7 @@ func (x *UpdateTopologyNodeResponse) GetNode() *TopologyNode {
 type DeleteTopologyNodeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Force         bool                   `protobuf:"varint,2,opt,name=force,proto3" json:"force,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -696,6 +697,13 @@ func (x *DeleteTopologyNodeRequest) GetId() string {
 		return x.Id
 	}
 	return ""
+}
+
+func (x *DeleteTopologyNodeRequest) GetForce() bool {
+	if x != nil {
+		return x.Force
+	}
+	return false
 }
 
 type DeleteTopologyNodeResponse struct {
@@ -1141,9 +1149,10 @@ const file_sigils_v1_topology_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"I\n" +
 	"\x1aUpdateTopologyNodeResponse\x12+\n" +
-	"\x04node\x18\x01 \x01(\v2\x17.sigils.v1.TopologyNodeR\x04node\"+\n" +
+	"\x04node\x18\x01 \x01(\v2\x17.sigils.v1.TopologyNodeR\x04node\"A\n" +
 	"\x19DeleteTopologyNodeRequest\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\"\x1c\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
+	"\x05force\x18\x02 \x01(\bR\x05force\"\x1c\n" +
 	"\x1aDeleteTopologyNodeResponse\"g\n" +
 	"\x19EnsureTopologyPathRequest\x126\n" +
 	"\bsegments\x18\x01 \x03(\v2\x1a.sigils.v1.TopologySegmentR\bsegments\x12\x12\n" +

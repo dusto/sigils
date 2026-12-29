@@ -8,8 +8,11 @@ import (
 	"time"
 
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
+	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/store"
 )
+
+var errDryRunRollback = errors.New("state import dry-run rollback")
 
 // SnapshotVersion defines the SnapshotVersion constant.
 const SnapshotVersion = 1
@@ -245,45 +248,45 @@ func (m *Manager) Import(ctx context.Context, snapshotBytes []byte, checksum str
 		return nil, fmt.Errorf("%w: unsupported snapshot version %d", store.ErrInvalidArgument, snap.Version)
 	}
 
-	// Detect conflicts before writing.
-	var conflicts []string
-	for _, c := range snap.Clusters {
-		if _, err := m.store.GetClusterByName(ctx, c.Cluster.Name); err == nil {
-			conflicts = append(conflicts, fmt.Sprintf("cluster %q already exists", c.Cluster.Name))
-		}
-	}
-	for _, mc := range snap.Machines {
-		if _, err := m.store.GetMachineByName(ctx, mc.Name); err == nil {
-			conflicts = append(conflicts, fmt.Sprintf("machine %q already exists", mc.Name))
-		}
-		for _, id := range mc.Identifiers {
-			if _, err := m.store.FindMachineByIdentifier(ctx, id.Kind, id.Value); err == nil {
-				conflicts = append(conflicts, fmt.Sprintf("identifier %s=%s already exists", id.Kind, id.Value))
-			}
-		}
-	}
-	for _, p := range snap.Patches {
-		if _, err := m.store.GetPatchByName(ctx, p.Name); err == nil {
-			conflicts = append(conflicts, fmt.Sprintf("patch %q already exists", p.Name))
-		}
-	}
-
 	res := &ImportResult{
 		Applied:               false,
 		ClustersImported:      len(snap.Clusters),
 		MachinesImported:      len(snap.Machines),
 		TopologyNodesImported: len(snap.TopologyNodes),
 		PatchesImported:       len(snap.Patches),
-		Conflicts:             conflicts,
-	}
-	if dryRun || len(conflicts) > 0 {
-		return res, nil
 	}
 
 	// Topological sort of topology nodes so parents are inserted before children.
 	orderedNodes := topoSortNodes(snap.TopologyNodes)
 
 	err = m.store.WithTx(ctx, func(tx store.Store) error {
+		// Detect name/identifier conflicts inside the transaction to prevent TOCTOU races.
+		var conflicts []string
+		for _, c := range snap.Clusters {
+			if _, err := tx.GetClusterByName(ctx, c.Cluster.Name); err == nil {
+				conflicts = append(conflicts, fmt.Sprintf("cluster %q already exists", c.Cluster.Name))
+			}
+		}
+		for _, mc := range snap.Machines {
+			if _, err := tx.GetMachineByName(ctx, mc.Name); err == nil {
+				conflicts = append(conflicts, fmt.Sprintf("machine %q already exists", mc.Name))
+			}
+			for _, id := range mc.Identifiers {
+				if _, err := tx.FindMachineByIdentifier(ctx, id.Kind, id.Value); err == nil {
+					conflicts = append(conflicts, fmt.Sprintf("identifier %s=%s already exists", id.Kind, id.Value))
+				}
+			}
+		}
+		for _, p := range snap.Patches {
+			if _, err := tx.GetPatchByName(ctx, p.Name); err == nil {
+				conflicts = append(conflicts, fmt.Sprintf("patch %q already exists", p.Name))
+			}
+		}
+		if len(conflicts) > 0 {
+			res.Conflicts = conflicts
+			return errDryRunRollback
+		}
+
 		for i := range orderedNodes {
 			n := orderedNodes[i]
 			if err := tx.CreateTopologyNode(ctx, &n); err != nil {
@@ -313,11 +316,13 @@ func (m *Manager) Import(ctx context.Context, snapshotBytes []byte, checksum str
 				return fmt.Errorf("import machine pool %q: %w", p.Name, err)
 			}
 		}
+		importedMachineIDs := make(map[string]struct{}, len(snap.Machines))
 		for i := range snap.Machines {
 			mc := snap.Machines[i]
 			if err := tx.CreateMachine(ctx, &mc); err != nil {
 				return fmt.Errorf("import machine %q: %w", mc.Name, err)
 			}
+			importedMachineIDs[mc.ID] = struct{}{}
 		}
 		for i := range snap.LabelRules {
 			r := snap.LabelRules[i]
@@ -349,9 +354,24 @@ func (m *Manager) Import(ctx context.Context, snapshotBytes []byte, checksum str
 				return fmt.Errorf("import policy %q: %w", pol.Name, err)
 			}
 		}
+
+		// Validate combined source + target cluster membership invariants before committing (S-0005 R1, R2, R3).
+		if err := inventory.ValidateImportMembership(ctx, tx, importedMachineIDs); err != nil {
+			if dryRun {
+				res.Conflicts = append(res.Conflicts, err.Error())
+				return errDryRunRollback
+			}
+			return err
+		}
+		if dryRun {
+			return errDryRunRollback
+		}
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, errDryRunRollback) {
+			return res, nil
+		}
 		return nil, err
 	}
 	res.Applied = true

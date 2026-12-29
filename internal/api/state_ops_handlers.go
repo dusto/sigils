@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -100,53 +102,107 @@ func (h *StateHandler) RotateMasterKey(ctx context.Context, _ *connect.Request[s
 	}), nil
 }
 
+const maxOperationSubscriberQueue = 128
+
 type brokerEvent struct {
 	ev         *sigilsv1.OperationEvent
 	opTerminal bool
 }
 
-// OperationBroker fans out OperationEvent updates to active WatchOperation streams.
+type operationSubscriber struct {
+	mu       sync.Mutex
+	queue    []brokerEvent
+	overflow bool
+	terminal *brokerEvent
+	notifyCh chan struct{}
+	closed   bool
+}
+
+func (s *operationSubscriber) enqueue(msg brokerEvent) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if msg.opTerminal {
+		// Terminal events are NEVER dropped, even under heavy burst overflow.
+		cp := msg
+		s.terminal = &cp
+	}
+	if len(s.queue) < maxOperationSubscriberQueue {
+		s.queue = append(s.queue, msg)
+	} else {
+		// Record overflow so WatchOperation re-syncs authoritative state from Store.
+		s.overflow = true
+	}
+	s.mu.Unlock()
+	select {
+	case s.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *operationSubscriber) drain() (events []brokerEvent, overflow bool, terminal *brokerEvent) {
+	s.mu.Lock()
+	events = s.queue
+	s.queue = nil
+	overflow = s.overflow
+	s.overflow = false
+	terminal = s.terminal
+	s.mu.Unlock()
+	return events, overflow, terminal
+}
+
+// OperationBroker fans out OperationEvent updates to active WatchOperation streams
+// with lossless terminal delivery and overflow recovery signaling.
 type OperationBroker struct {
 	mu   sync.RWMutex
-	subs map[string]map[chan brokerEvent]struct{}
+	subs map[string]map[*operationSubscriber]struct{}
 }
 
 // NewOperationBroker constructs or executes NewOperationBroker.
 func NewOperationBroker() *OperationBroker {
-	return &OperationBroker{subs: make(map[string]map[chan brokerEvent]struct{})}
+	return &OperationBroker{subs: make(map[string]map[*operationSubscriber]struct{})}
 }
 
-// Subscribe handles the Subscribe ConnectRPC method.
-func (b *OperationBroker) Subscribe(opID string) (<-chan brokerEvent, func()) {
-	ch := make(chan brokerEvent, 32)
+// Subscribe registers a lossless-terminal subscriber for opID.
+func (b *OperationBroker) Subscribe(opID string) (*operationSubscriber, func()) {
+	sub := &operationSubscriber{
+		notifyCh: make(chan struct{}, 1),
+	}
 	b.mu.Lock()
 	if b.subs[opID] == nil {
-		b.subs[opID] = make(map[chan brokerEvent]struct{})
+		b.subs[opID] = make(map[*operationSubscriber]struct{})
 	}
-	b.subs[opID][ch] = struct{}{}
+	b.subs[opID][sub] = struct{}{}
 	b.mu.Unlock()
-	return ch, func() {
+	return sub, func() {
 		b.mu.Lock()
 		if m, ok := b.subs[opID]; ok {
-			delete(m, ch)
+			delete(m, sub)
 			if len(m) == 0 {
 				delete(b.subs, opID)
 			}
 		}
 		b.mu.Unlock()
+		sub.mu.Lock()
+		sub.closed = true
+		sub.mu.Unlock()
 	}
 }
 
 // Publish fans out an operation event; opTerminal indicates whether the parent operation itself has reached a terminal state.
 func (b *OperationBroker) Publish(ev *sigilsv1.OperationEvent, opTerminal bool) {
 	b.mu.RLock()
-	defer b.mu.RUnlock()
+	subs := make([]*operationSubscriber, 0, len(b.subs[ev.GetOperationId()]))
+	for sub := range b.subs[ev.GetOperationId()] {
+		subs = append(subs, sub)
+	}
+	b.mu.RUnlock()
+
 	msg := brokerEvent{ev: ev, opTerminal: opTerminal}
-	for ch := range b.subs[ev.GetOperationId()] {
-		select {
-		case ch <- msg:
-		default:
-		}
+	for _, sub := range subs {
+		sub.enqueue(msg)
 	}
 }
 
@@ -419,12 +475,45 @@ func (h *OperationsHandler) MoveMachine(ctx context.Context, req *connect.Reques
 	}
 	sourceClusterID := derefStr(m.ClusterID)
 	sourceRole := m.Role
-	targetClusterID := req.Msg.GetTargetClusterId()
-	targetRole := req.Msg.GetTargetRole()
+	targetClusterID := strings.TrimSpace(req.Msg.GetTargetClusterId())
+	targetRole := strings.TrimSpace(req.Msg.GetTargetRole())
+	updatedManualLabels := req.Msg.GetUpdatedManualLabels()
+
+	// Validate destination BEFORE dispatching any destructive EtcdLeave/Reset operation.
+	if targetClusterID == "" && len(updatedManualLabels) == 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("move requires target_cluster_id or updated_manual_labels"))
+	}
+	if targetRole != "" && targetRole != "controlplane" && targetRole != "worker" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid target_role %q (expected controlplane or worker)", targetRole))
+	}
 	if targetClusterID != "" {
 		if _, err := h.store.GetCluster(ctx, targetClusterID); err != nil {
 			return nil, toConnectErr(err)
 		}
+	}
+	if len(updatedManualLabels) > 0 {
+		candidate := *m
+		candidate.ManualLabels = make(map[string]string, len(m.ManualLabels)+len(updatedManualLabels))
+		maps.Copy(candidate.ManualLabels, m.ManualLabels)
+		maps.Copy(candidate.ManualLabels, updatedManualLabels)
+		matchedClusterID, matchedRole, err := inventory.EvaluateMachineMembership(ctx, h.store, &candidate)
+		if err != nil {
+			return nil, toConnectErr(err)
+		}
+		if matchedClusterID == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("updated_manual_labels do not match any destination cluster"))
+		}
+		if targetClusterID != "" && matchedClusterID != targetClusterID {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("updated_manual_labels resolve to cluster %q, which conflicts with target_cluster_id %q", matchedClusterID, targetClusterID))
+		}
+		if targetRole != "" && matchedRole != targetRole {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("updated_manual_labels resolve to role %q, which conflicts with target_role %q", matchedRole, targetRole))
+		}
+		targetClusterID = matchedClusterID
+		targetRole = matchedRole
+	}
+	if targetClusterID == sourceClusterID && (targetRole == "" || targetRole == sourceRole) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("machine is already assigned to the destination cluster and role"))
 	}
 
 	// Preserve source identity and role in the operation so executors reset the source node
@@ -515,9 +604,9 @@ func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Reque
 	if err != nil {
 		return nil, toConnectErr(err)
 	}
-	// Order control-plane nodes first, then workers, and pre-resolve each machine's
-	// hardware-matched installer image for the requested target_talos_version WITHOUT
-	// opening secrets.Bundle or returning machine YAML (S-0006 R1, S-0008 R3).
+	// Order control-plane nodes first, then workers grouped deterministically by failure_domain_kind,
+	// and pre-resolve each machine's hardware-matched installer image for the requested target_talos_version
+	// WITHOUT opening secrets.Bundle or returning machine YAML (S-0006 R1, S-0008 R3).
 	var cpMachines, workerMachines []*store.Machine
 	for _, m := range ms {
 		if m.Role == "controlplane" {
@@ -526,9 +615,54 @@ func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Reque
 			workerMachines = append(workerMachines, m)
 		}
 	}
+	sort.Slice(cpMachines, func(i, j int) bool { return cpMachines[i].Name < cpMachines[j].Name })
+
+	domainKind := strings.TrimSpace(req.Msg.GetFailureDomainKind())
+	resolveDomain := func(m *store.Machine) string {
+		if domainKind != "" && m.TopologyNodeID != nil && *m.TopologyNodeID != "" {
+			if anc, aErr := inventory.Ancestors(ctx, h.store, *m.TopologyNodeID); aErr == nil {
+				for _, n := range anc {
+					if n.Kind == domainKind {
+						return n.Name
+					}
+				}
+			}
+		}
+		return "default"
+	}
+
+	workerDomains := make(map[string]string, len(workerMachines))
+	waveGroups := make(map[string][]*store.Machine)
+	for _, w := range workerMachines {
+		dom := resolveDomain(w)
+		workerDomains[w.ID] = dom
+		waveGroups[dom] = append(waveGroups[dom], w)
+	}
+	domainNames := make([]string, 0, len(waveGroups))
+	for d := range waveGroups {
+		domainNames = append(domainNames, d)
+	}
+	sort.Strings(domainNames)
+
+	orderedWorkers := make([]*store.Machine, 0, len(workerMachines))
+	upgradeWaves := make([]map[string]any, 0, len(domainNames))
+	for _, dom := range domainNames {
+		group := waveGroups[dom]
+		sort.Slice(group, func(i, j int) bool { return group[i].Name < group[j].Name })
+		waveIDs := make([]string, 0, len(group))
+		for _, w := range group {
+			orderedWorkers = append(orderedWorkers, w)
+			waveIDs = append(waveIDs, w.ID)
+		}
+		upgradeWaves = append(upgradeWaves, map[string]any{
+			"domain":      dom,
+			"machine_ids": waveIDs,
+		})
+	}
+
 	ordered := make([]*store.Machine, 0, len(ms))
 	ordered = append(ordered, cpMachines...)
-	ordered = append(ordered, workerMachines...)
+	ordered = append(ordered, orderedWorkers...)
 	ids := make([]string, 0, len(ordered))
 	upgradeTargets := make(map[string]any, len(ordered))
 	for _, m := range ordered {
@@ -537,14 +671,22 @@ func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Reque
 		if rErr != nil {
 			return nil, toConnectErr(rErr)
 		}
+		dom := workerDomains[m.ID]
+		if dom == "" {
+			dom = resolveDomain(m)
+		}
 		upgradeTargets[m.ID] = map[string]any{
 			"installer_image": resolved.InstallerImage,
 			"schematic_id":    resolved.SchematicID,
 			"target_version":  req.Msg.GetTargetTalosVersion(),
+			"role":            m.Role,
+			"name":            m.Name,
+			"failure_domain":  dom,
 		}
 	}
 	progress := initOpProgress(ids, req.Msg.GetDryRun())
 	progress["upgrade_targets"] = upgradeTargets
+	progress["upgrade_waves"] = upgradeWaves
 	progress["previous_version"] = c.TalosVersion
 	op := &store.Operation{
 		Kind:              "UPGRADE_TALOS",
@@ -832,6 +974,7 @@ func (h *OperationsHandler) GetOperation(ctx context.Context, req *connect.Reque
 			return nil, toConnectErr(err)
 		}
 	}
+	op = h.reconcileExecutorStatus(ctx, op)
 	return connect.NewResponse(&sigilsv1.GetOperationResponse{Operation: protoOperation(op)}), nil
 }
 
@@ -843,19 +986,128 @@ func (h *OperationsHandler) ListOperations(ctx context.Context, req *connect.Req
 	}
 	resp := &sigilsv1.ListOperationsResponse{}
 	for _, op := range ops {
+		op = h.reconcileExecutorStatus(ctx, op)
 		resp.Operations = append(resp.Operations, protoOperation(op))
 	}
 	return connect.NewResponse(resp), nil
 }
 
+// normalizeExecutorStatus maps executor-reported status strings (including Temporal
+// WorkflowExecutionStatus enum names) onto Sigils operation statuses.
+func normalizeExecutorStatus(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "SUCCEEDED", "COMPLETED", "WORKFLOW_EXECUTION_STATUS_COMPLETED":
+		return "SUCCEEDED"
+	case "FAILED", "TIMED_OUT", "TERMINATED",
+		"WORKFLOW_EXECUTION_STATUS_FAILED",
+		"WORKFLOW_EXECUTION_STATUS_TIMED_OUT",
+		"WORKFLOW_EXECUTION_STATUS_TERMINATED":
+		return "FAILED"
+	case "CANCELLED", "CANCELED", "WORKFLOW_EXECUTION_STATUS_CANCELED":
+		return "CANCELLED"
+	case "RUNNING", "WORKFLOW_EXECUTION_STATUS_RUNNING":
+		return "RUNNING"
+	default:
+		return ""
+	}
+}
+
+// reconcileExecutorStatus polls the configured executor for non-terminal operations so
+// failed, timed-out, or terminated remote workflows (e.g. Temporal) are never left
+// stuck in RUNNING indefinitely when callbacks fail or workers crash.
+func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *store.Operation) *store.Operation {
+	if op == nil || isTerminalStatus(op.Status) || h.executor == nil || op.ExternalExecutionID == "" {
+		return op
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	st, err := h.executor.GetOperationStatus(pollCtx, &pluginv1.GetOperationStatusRequest{
+		OperationId:         op.ID,
+		ExternalExecutionId: op.ExternalExecutionID,
+	})
+	if err != nil || st == nil {
+		return op
+	}
+	term := normalizeExecutorStatus(st.GetStatus())
+	if !isTerminalStatus(term) {
+		return op
+	}
+
+	var updated *store.Operation
+	var transitioned bool
+	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+		cur, gErr := tx.GetOperationForUpdate(ctx, op.ID)
+		if gErr != nil {
+			return gErr
+		}
+		if isTerminalStatus(cur.Status) {
+			updated = cur
+			return nil
+		}
+		// Never blindly promote SUCCEEDED if tracked machines never reported completion.
+		if term == "SUCCEEDED" && hasIncompleteTrackedMachines(cur, machineStatesMap(cur)) {
+			updated = cur
+			return nil
+		}
+		cur.Status = term
+		if detail := strings.TrimSpace(st.GetErrorDetail()); detail != "" {
+			cur.ErrorMessage = detail
+		} else if term == "FAILED" && cur.ErrorMessage == "" {
+			cur.ErrorMessage = "executor reported terminal failure (" + st.GetStatus() + ")"
+		} else if term == "CANCELLED" && cur.ErrorMessage == "" {
+			cur.ErrorMessage = "executor reported cancellation (" + st.GetStatus() + ")"
+		}
+		if term == "FAILED" {
+			dryRun, _ := cur.Progress["dry_run"].(bool)
+			if !dryRun {
+				for _, mID := range cur.MachineIDs {
+					if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" {
+						m.SyncStatus = "apply_failed"
+						_ = tx.UpdateMachine(ctx, m)
+					}
+				}
+			}
+		}
+		if err := tx.UpdateOperation(ctx, cur); err != nil {
+			return err
+		}
+		updated = cur
+		transitioned = true
+		return nil
+	}); err != nil || updated == nil {
+		return op
+	}
+
+	if transitioned {
+		h.broker.Publish(&sigilsv1.OperationEvent{
+			OperationId: updated.ID,
+			Status:      updated.Status,
+			Step:        "executor_reconcile",
+			Message:     updated.ErrorMessage,
+			Timestamp:   timestamppb.New(time.Now().UTC()),
+		}, true)
+	}
+	return updated
+}
+
 // WatchOperation handles the WatchOperation ConnectRPC method.
 func (h *OperationsHandler) WatchOperation(ctx context.Context, req *connect.Request[sigilsv1.WatchOperationRequest], stream *connect.ServerStream[sigilsv1.WatchOperationResponse]) error {
-	op, err := h.store.GetOperation(ctx, req.Msg.GetId())
+	opID := req.Msg.GetId()
+	// Subscribe BEFORE reading operation state from Store so a terminal transition
+	// completing between GetOperation and Subscribe can never be missed.
+	sub, unsub := h.broker.Subscribe(opID)
+	defer unsub()
+
+	op, err := h.store.GetOperation(ctx, opID)
 	if err != nil {
 		return toConnectErr(err)
 	}
-	ch, unsub := h.broker.Subscribe(op.ID)
-	defer unsub()
+	if h.opAccess != nil {
+		if err := h.opAccess(ctx, h.store, op, "get"); err != nil {
+			return toConnectErr(err)
+		}
+	}
+	op = h.reconcileExecutorStatus(ctx, op)
 
 	// Send initial snapshot event.
 	if err := stream.Send(&sigilsv1.WatchOperationResponse{
@@ -872,16 +1124,81 @@ func (h *OperationsHandler) WatchOperation(ctx context.Context, req *connect.Req
 	if isTerminalStatus(op.Status) {
 		return nil
 	}
+
+	var pollCh <-chan time.Time
+	if h.executor != nil && op.ExternalExecutionID != "" {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		pollCh = ticker.C
+	}
+
 	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case msg := <-ch:
+		events, overflow, terminal := sub.drain()
+		sentTerminal := false
+		for _, msg := range events {
 			if err := stream.Send(&sigilsv1.WatchOperationResponse{Event: msg.ev}); err != nil {
 				return err
 			}
 			if msg.opTerminal {
-				return nil
+				sentTerminal = true
+			}
+		}
+		if overflow {
+			// Subscriber buffer overflowed: re-read authoritative state from Store so
+			// missed intermediate updates never leave the watcher stalled.
+			cur, gErr := h.store.GetOperation(ctx, opID)
+			if gErr != nil {
+				return toConnectErr(gErr)
+			}
+			cur = h.reconcileExecutorStatus(ctx, cur)
+			if !sentTerminal {
+				if err := stream.Send(&sigilsv1.WatchOperationResponse{
+					Event: &sigilsv1.OperationEvent{
+						OperationId: cur.ID,
+						Status:      cur.Status,
+						Step:        "resync",
+						Message:     fmt.Sprintf("operation %s status=%s", cur.Kind, cur.Status),
+						Timestamp:   timestamppb.New(cur.UpdatedAt),
+					},
+				}); err != nil {
+					return err
+				}
+				if isTerminalStatus(cur.Status) {
+					return nil
+				}
+			}
+		}
+		if sentTerminal {
+			return nil
+		}
+		if terminal != nil {
+			if err := stream.Send(&sigilsv1.WatchOperationResponse{Event: terminal.ev}); err != nil {
+				return err
+			}
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-sub.notifyCh:
+		case <-pollCh:
+			if cur, gErr := h.store.GetOperation(ctx, opID); gErr == nil {
+				cur = h.reconcileExecutorStatus(ctx, cur)
+				if isTerminalStatus(cur.Status) {
+					if err := stream.Send(&sigilsv1.WatchOperationResponse{
+						Event: &sigilsv1.OperationEvent{
+							OperationId: cur.ID,
+							Status:      cur.Status,
+							Step:        "executor_reconcile",
+							Message:     cur.ErrorMessage,
+							Timestamp:   timestamppb.New(cur.UpdatedAt),
+						},
+					}); err != nil {
+						return err
+					}
+					return nil
+				}
 			}
 		}
 	}

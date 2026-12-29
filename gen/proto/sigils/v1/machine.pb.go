@@ -404,6 +404,7 @@ type CreateMachineRequest struct {
 	SecondaryLinks    []*MachineTopologyLink `protobuf:"bytes,14,rep,name=secondary_links,json=secondaryLinks,proto3" json:"secondary_links,omitempty"`
 	Enrich            bool                   `protobuf:"varint,15,opt,name=enrich,proto3" json:"enrich,omitempty"`
 	Force             bool                   `protobuf:"varint,16,opt,name=force,proto3" json:"force,omitempty"`
+	SyncStatus        string                 `protobuf:"bytes,17,opt,name=sync_status,json=syncStatus,proto3" json:"sync_status,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -550,6 +551,13 @@ func (x *CreateMachineRequest) GetForce() bool {
 	return false
 }
 
+func (x *CreateMachineRequest) GetSyncStatus() string {
+	if x != nil {
+		return x.SyncStatus
+	}
+	return ""
+}
+
 type CreateMachineResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Machine       *Machine               `protobuf:"bytes,1,opt,name=machine,proto3" json:"machine,omitempty"`
@@ -609,11 +617,12 @@ type UpsertMachineRequest struct {
 	ManualLabels      map[string]string      `protobuf:"bytes,11,rep,name=manual_labels,json=manualLabels,proto3" json:"manual_labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	ManagedBy         string                 `protobuf:"bytes,12,opt,name=managed_by,json=managedBy,proto3" json:"managed_by,omitempty"`
 	OwnerRef          string                 `protobuf:"bytes,13,opt,name=owner_ref,json=ownerRef,proto3" json:"owner_ref,omitempty"`
-	ClusterLocked     bool                   `protobuf:"varint,14,opt,name=cluster_locked,json=clusterLocked,proto3" json:"cluster_locked,omitempty"`
+	ClusterLocked     *bool                  `protobuf:"varint,14,opt,name=cluster_locked,json=clusterLocked,proto3,oneof" json:"cluster_locked,omitempty"`
 	Identifiers       []*MachineIdentifier   `protobuf:"bytes,15,rep,name=identifiers,proto3" json:"identifiers,omitempty"`
 	SecondaryLinks    []*MachineTopologyLink `protobuf:"bytes,16,rep,name=secondary_links,json=secondaryLinks,proto3" json:"secondary_links,omitempty"`
 	Enrich            bool                   `protobuf:"varint,17,opt,name=enrich,proto3" json:"enrich,omitempty"`
 	Force             bool                   `protobuf:"varint,18,opt,name=force,proto3" json:"force,omitempty"`
+	SyncStatus        string                 `protobuf:"bytes,19,opt,name=sync_status,json=syncStatus,proto3" json:"sync_status,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -740,8 +749,8 @@ func (x *UpsertMachineRequest) GetOwnerRef() string {
 }
 
 func (x *UpsertMachineRequest) GetClusterLocked() bool {
-	if x != nil {
-		return x.ClusterLocked
+	if x != nil && x.ClusterLocked != nil {
+		return *x.ClusterLocked
 	}
 	return false
 }
@@ -772,6 +781,13 @@ func (x *UpsertMachineRequest) GetForce() bool {
 		return x.Force
 	}
 	return false
+}
+
+func (x *UpsertMachineRequest) GetSyncStatus() string {
+	if x != nil {
+		return x.SyncStatus
+	}
+	return ""
 }
 
 type UpsertMachineResponse struct {
@@ -1092,7 +1108,7 @@ type UpdateMachineRequest struct {
 	ManagementAddress string                 `protobuf:"bytes,6,opt,name=management_address,json=managementAddress,proto3" json:"management_address,omitempty"`
 	ManagedBy         string                 `protobuf:"bytes,7,opt,name=managed_by,json=managedBy,proto3" json:"managed_by,omitempty"`
 	OwnerRef          string                 `protobuf:"bytes,8,opt,name=owner_ref,json=ownerRef,proto3" json:"owner_ref,omitempty"`
-	ClusterLocked     bool                   `protobuf:"varint,9,opt,name=cluster_locked,json=clusterLocked,proto3" json:"cluster_locked,omitempty"`
+	ClusterLocked     *bool                  `protobuf:"varint,9,opt,name=cluster_locked,json=clusterLocked,proto3,oneof" json:"cluster_locked,omitempty"`
 	Identifiers       []*MachineIdentifier   `protobuf:"bytes,10,rep,name=identifiers,proto3" json:"identifiers,omitempty"`
 	Force             bool                   `protobuf:"varint,11,opt,name=force,proto3" json:"force,omitempty"`
 	unknownFields     protoimpl.UnknownFields
@@ -1186,8 +1202,8 @@ func (x *UpdateMachineRequest) GetOwnerRef() string {
 }
 
 func (x *UpdateMachineRequest) GetClusterLocked() bool {
-	if x != nil {
-		return x.ClusterLocked
+	if x != nil && x.ClusterLocked != nil {
+		return *x.ClusterLocked
 	}
 	return false
 }
@@ -1722,7 +1738,7 @@ const file_sigils_v1_machine_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aB\n" +
 	"\x14EffectiveLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xcc\x05\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xed\x05\n" +
 	"\x14CreateMachineRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04fqdn\x18\x02 \x01(\tR\x04fqdn\x12#\n" +
@@ -1742,12 +1758,14 @@ const file_sigils_v1_machine_proto_rawDesc = "" +
 	"\videntifiers\x18\r \x03(\v2\x1c.sigils.v1.MachineIdentifierR\videntifiers\x12G\n" +
 	"\x0fsecondary_links\x18\x0e \x03(\v2\x1e.sigils.v1.MachineTopologyLinkR\x0esecondaryLinks\x12\x16\n" +
 	"\x06enrich\x18\x0f \x01(\bR\x06enrich\x12\x14\n" +
-	"\x05force\x18\x10 \x01(\bR\x05force\x1a?\n" +
+	"\x05force\x18\x10 \x01(\bR\x05force\x12\x1f\n" +
+	"\vsync_status\x18\x11 \x01(\tR\n" +
+	"syncStatus\x1a?\n" +
 	"\x11ManualLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"E\n" +
 	"\x15CreateMachineResponse\x12,\n" +
-	"\amachine\x18\x01 \x01(\v2\x12.sigils.v1.MachineR\amachine\"\xa5\x06\n" +
+	"\amachine\x18\x01 \x01(\v2\x12.sigils.v1.MachineR\amachine\"\xde\x06\n" +
 	"\x14UpsertMachineRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -1764,15 +1782,18 @@ const file_sigils_v1_machine_proto_rawDesc = "" +
 	"\rmanual_labels\x18\v \x03(\v21.sigils.v1.UpsertMachineRequest.ManualLabelsEntryR\fmanualLabels\x12\x1d\n" +
 	"\n" +
 	"managed_by\x18\f \x01(\tR\tmanagedBy\x12\x1b\n" +
-	"\towner_ref\x18\r \x01(\tR\bownerRef\x12%\n" +
-	"\x0ecluster_locked\x18\x0e \x01(\bR\rclusterLocked\x12>\n" +
+	"\towner_ref\x18\r \x01(\tR\bownerRef\x12*\n" +
+	"\x0ecluster_locked\x18\x0e \x01(\bH\x00R\rclusterLocked\x88\x01\x01\x12>\n" +
 	"\videntifiers\x18\x0f \x03(\v2\x1c.sigils.v1.MachineIdentifierR\videntifiers\x12G\n" +
 	"\x0fsecondary_links\x18\x10 \x03(\v2\x1e.sigils.v1.MachineTopologyLinkR\x0esecondaryLinks\x12\x16\n" +
 	"\x06enrich\x18\x11 \x01(\bR\x06enrich\x12\x14\n" +
-	"\x05force\x18\x12 \x01(\bR\x05force\x1a?\n" +
+	"\x05force\x18\x12 \x01(\bR\x05force\x12\x1f\n" +
+	"\vsync_status\x18\x13 \x01(\tR\n" +
+	"syncStatus\x1a?\n" +
 	"\x11ManualLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"s\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x11\n" +
+	"\x0f_cluster_locked\"s\n" +
 	"\x15UpsertMachineResponse\x12,\n" +
 	"\amachine\x18\x01 \x01(\v2\x12.sigils.v1.MachineR\amachine\x12,\n" +
 	"\x12async_operation_id\x18\x02 \x01(\tR\x10asyncOperationId\"\x8b\x01\n" +
@@ -1798,7 +1819,7 @@ const file_sigils_v1_machine_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"F\n" +
 	"\x14ListMachinesResponse\x12.\n" +
-	"\bmachines\x18\x01 \x03(\v2\x12.sigils.v1.MachineR\bmachines\"\xf4\x02\n" +
+	"\bmachines\x18\x01 \x03(\v2\x12.sigils.v1.MachineR\bmachines\"\x8c\x03\n" +
 	"\x14UpdateMachineRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -1808,11 +1829,12 @@ const file_sigils_v1_machine_proto_rawDesc = "" +
 	"\x12management_address\x18\x06 \x01(\tR\x11managementAddress\x12\x1d\n" +
 	"\n" +
 	"managed_by\x18\a \x01(\tR\tmanagedBy\x12\x1b\n" +
-	"\towner_ref\x18\b \x01(\tR\bownerRef\x12%\n" +
-	"\x0ecluster_locked\x18\t \x01(\bR\rclusterLocked\x12>\n" +
+	"\towner_ref\x18\b \x01(\tR\bownerRef\x12*\n" +
+	"\x0ecluster_locked\x18\t \x01(\bH\x00R\rclusterLocked\x88\x01\x01\x12>\n" +
 	"\videntifiers\x18\n" +
 	" \x03(\v2\x1c.sigils.v1.MachineIdentifierR\videntifiers\x12\x14\n" +
-	"\x05force\x18\v \x01(\bR\x05force\"E\n" +
+	"\x05force\x18\v \x01(\bR\x05forceB\x11\n" +
+	"\x0f_cluster_locked\"E\n" +
 	"\x15UpdateMachineResponse\x12,\n" +
 	"\amachine\x18\x01 \x01(\v2\x12.sigils.v1.MachineR\amachine\"&\n" +
 	"\x14DeleteMachineRequest\x12\x0e\n" +
@@ -1963,6 +1985,8 @@ func file_sigils_v1_machine_proto_init() {
 		return
 	}
 	file_sigils_v1_topology_proto_init()
+	file_sigils_v1_machine_proto_msgTypes[5].OneofWrappers = []any{}
+	file_sigils_v1_machine_proto_msgTypes[11].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

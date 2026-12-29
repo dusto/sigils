@@ -67,46 +67,88 @@ func (h *TopologyHandler) ListTopologyNodes(ctx context.Context, _ *connect.Requ
 
 // UpdateTopologyNode handles the UpdateTopologyNode ConnectRPC method.
 func (h *TopologyHandler) UpdateTopologyNode(ctx context.Context, req *connect.Request[sigilsv1.UpdateTopologyNodeRequest]) (*connect.Response[sigilsv1.UpdateTopologyNodeResponse], error) {
-	node, err := h.store.GetTopologyNode(ctx, req.Msg.GetId())
-	if err != nil {
-		return nil, toConnectErr(err)
-	}
-	if req.Msg.GetKind() != "" {
-		node.Kind = req.Msg.GetKind()
-	}
-	if req.Msg.GetName() != "" {
-		node.Name = req.Msg.GetName()
-	}
-	if req.Msg.GetParentId() != "" {
-		node.ParentID = ptrStr(req.Msg.GetParentId())
-	}
-	if req.Msg.GetLabels() != nil {
-		node.Labels = req.Msg.GetLabels()
-	}
-	if req.Msg.GetMetadataJson() != "" {
-		meta, err := unmarshalJSONMap(req.Msg.GetMetadataJson())
-		if err != nil {
-			return nil, err
-		}
-		node.Metadata = meta
-	}
-	if req.Msg.GetExternalId() != "" {
-		node.ExternalID = req.Msg.GetExternalId()
-	}
+	var updated *store.TopologyNode
 	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+		node, err := tx.GetTopologyNode(ctx, req.Msg.GetId())
+		if err != nil {
+			return err
+		}
+		if req.Msg.GetKind() != "" {
+			node.Kind = req.Msg.GetKind()
+		}
+		if req.Msg.GetName() != "" {
+			node.Name = req.Msg.GetName()
+		}
+		if req.Msg.GetParentId() != "" {
+			node.ParentID = ptrStr(req.Msg.GetParentId())
+		}
+		if req.Msg.GetLabels() != nil {
+			node.Labels = req.Msg.GetLabels()
+		}
+		if req.Msg.GetMetadataJson() != "" {
+			meta, err := unmarshalJSONMap(req.Msg.GetMetadataJson())
+			if err != nil {
+				return err
+			}
+			node.Metadata = meta
+		}
+		if req.Msg.GetExternalId() != "" {
+			node.ExternalID = req.Msg.GetExternalId()
+		}
 		if err := tx.UpdateTopologyNode(ctx, node); err != nil {
 			return err
 		}
-		return inventory.ReconcileClusterSelectors(ctx, tx, false)
+		if err := inventory.ReconcileClusterSelectors(ctx, tx, false); err != nil {
+			return err
+		}
+		updated = node
+		return nil
 	}); err != nil {
 		return nil, toConnectErr(err)
 	}
-	return connect.NewResponse(&sigilsv1.UpdateTopologyNodeResponse{Node: protoTopologyNode(node)}), nil
+	return connect.NewResponse(&sigilsv1.UpdateTopologyNodeResponse{Node: protoTopologyNode(updated)}), nil
 }
 
 // DeleteTopologyNode handles the DeleteTopologyNode ConnectRPC method.
 func (h *TopologyHandler) DeleteTopologyNode(ctx context.Context, req *connect.Request[sigilsv1.DeleteTopologyNodeRequest]) (*connect.Response[sigilsv1.DeleteTopologyNodeResponse], error) {
-	if err := h.store.DeleteTopologyNode(ctx, req.Msg.GetId()); err != nil {
+	nodeID := req.Msg.GetId()
+	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+		if _, err := tx.GetTopologyNode(ctx, nodeID); err != nil {
+			return err
+		}
+		allMachines, err := tx.ListMachines(ctx, store.MachineFilter{})
+		if err != nil {
+			return err
+		}
+		var affectedIDs []string
+		for _, m := range allMachines {
+			affected := m.TopologyNodeID != nil && *m.TopologyNodeID == nodeID
+			if !affected {
+				for _, l := range m.SecondaryLinks {
+					if l.TopologyNodeID == nodeID {
+						affected = true
+						break
+					}
+				}
+			}
+			if affected {
+				affectedIDs = append(affectedIDs, m.ID)
+			}
+		}
+		if err := tx.DeleteTopologyNode(ctx, nodeID); err != nil {
+			return err
+		}
+		for _, mID := range affectedIDs {
+			cur, err := tx.GetMachine(ctx, mID)
+			if err != nil {
+				return err
+			}
+			if err := inventory.ReconcileMachineMembership(ctx, tx, cur, req.Msg.GetForce()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		return nil, toConnectErr(err)
 	}
 	return connect.NewResponse(&sigilsv1.DeleteTopologyNodeResponse{}), nil
@@ -230,8 +272,20 @@ func NewMachineHandler(s store.Store, router *inventory.EnricherRouter) *Machine
 	return &MachineHandler{store: s, router: router}
 }
 
+func validateRequestedSyncStatus(status string) error {
+	switch status {
+	case "", "pending_bootstrap", "bootstrap_applied":
+		return nil
+	default:
+		return errors.New("sync_status must be empty, pending_bootstrap, or bootstrap_applied")
+	}
+}
+
 // CreateMachine handles the CreateMachine ConnectRPC method.
 func (h *MachineHandler) CreateMachine(ctx context.Context, req *connect.Request[sigilsv1.CreateMachineRequest]) (*connect.Response[sigilsv1.CreateMachineResponse], error) {
+	if err := validateRequestedSyncStatus(req.Msg.GetSyncStatus()); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
 	facts, err := unmarshalJSONMap(req.Msg.GetFactsJson())
 	if err != nil {
 		return nil, err
@@ -248,6 +302,7 @@ func (h *MachineHandler) CreateMachine(ctx context.Context, req *connect.Request
 		ManagedBy:         req.Msg.GetManagedBy(),
 		OwnerRef:          req.Msg.GetOwnerRef(),
 		ClusterLocked:     req.Msg.GetClusterLocked(),
+		SyncStatus:        req.Msg.GetSyncStatus(),
 	}
 	for _, id := range req.Msg.GetIdentifiers() {
 		m.Identifiers = append(m.Identifiers, store.MachineIdentifier{Kind: id.GetKind(), Value: id.GetValue()})
@@ -304,6 +359,9 @@ func (h *MachineHandler) UpsertMachine(ctx context.Context, req *connect.Request
 		}
 	}
 
+	if err := validateRequestedSyncStatus(req.Msg.GetSyncStatus()); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
 	facts, err := unmarshalJSONMap(req.Msg.GetFactsJson())
 	if err != nil {
 		return nil, err
@@ -358,6 +416,7 @@ func (h *MachineHandler) UpsertMachine(ctx context.Context, req *connect.Request
 				ManagedBy:         req.Msg.GetManagedBy(),
 				OwnerRef:          req.Msg.GetOwnerRef(),
 				ClusterLocked:     req.Msg.GetClusterLocked(),
+				SyncStatus:        req.Msg.GetSyncStatus(),
 			}
 			for _, id := range req.Msg.GetIdentifiers() {
 				m.Identifiers = append(m.Identifiers, store.MachineIdentifier{Kind: id.GetKind(), Value: id.GetValue()})
@@ -379,6 +438,9 @@ func (h *MachineHandler) UpsertMachine(ctx context.Context, req *connect.Request
 		if err != nil {
 			return err
 		}
+		persistedClusterID := derefStr(cur.ClusterID)
+		persistedProtected := cur.ClusterLocked || (persistedClusterID != "" && cur.ManagedBy != "" && cur.ManagedBy != "sigils")
+
 		if req.Msg.GetName() != "" {
 			cur.Name = req.Msg.GetName()
 		}
@@ -415,8 +477,11 @@ func (h *MachineHandler) UpsertMachine(ctx context.Context, req *connect.Request
 		if req.Msg.GetOwnerRef() != "" {
 			cur.OwnerRef = req.Msg.GetOwnerRef()
 		}
-		if req.Msg.GetClusterLocked() {
-			cur.ClusterLocked = true
+		if req.Msg.ClusterLocked != nil {
+			cur.ClusterLocked = req.Msg.GetClusterLocked()
+		}
+		if req.Msg.GetSyncStatus() != "" && (cur.SyncStatus == "" || cur.SyncStatus == "pending_bootstrap") {
+			cur.SyncStatus = req.Msg.GetSyncStatus()
 		}
 		if len(req.Msg.GetIdentifiers()) > 0 {
 			var ids []store.MachineIdentifier
@@ -442,6 +507,11 @@ func (h *MachineHandler) UpsertMachine(ctx context.Context, req *connect.Request
 		}
 		if err := inventory.ReconcileMachineMembership(ctx, tx, cur, req.Msg.GetForce()); err != nil {
 			return err
+		}
+		// Enforce S-0005 R3 against the persisted ownership state so a request cannot
+		// simultaneously clear cluster_locked/managed_by and reassign the machine without force=true.
+		if !req.Msg.GetForce() && persistedProtected && derefStr(cur.ClusterID) != persistedClusterID {
+			return store.ErrOwnershipLocked
 		}
 		machineID = cur.ID
 		return nil
@@ -523,6 +593,9 @@ func (h *MachineHandler) UpdateMachine(ctx context.Context, req *connect.Request
 		if err != nil {
 			return err
 		}
+		persistedClusterID := derefStr(m.ClusterID)
+		persistedProtected := m.ClusterLocked || (persistedClusterID != "" && m.ManagedBy != "" && m.ManagedBy != "sigils")
+
 		if req.Msg.GetName() != "" {
 			m.Name = req.Msg.GetName()
 		}
@@ -544,7 +617,10 @@ func (h *MachineHandler) UpdateMachine(ctx context.Context, req *connect.Request
 		if req.Msg.GetOwnerRef() != "" {
 			m.OwnerRef = req.Msg.GetOwnerRef()
 		}
-		m.ClusterLocked = req.Msg.GetClusterLocked()
+		// Only mutate ClusterLocked when explicitly present on the wire (S-0005 R3).
+		if req.Msg.ClusterLocked != nil {
+			m.ClusterLocked = req.Msg.GetClusterLocked()
+		}
 		if len(req.Msg.GetIdentifiers()) > 0 {
 			var ids []store.MachineIdentifier
 			for _, id := range req.Msg.GetIdentifiers() {
@@ -560,6 +636,11 @@ func (h *MachineHandler) UpdateMachine(ctx context.Context, req *connect.Request
 		}
 		if err := inventory.ReconcileMachineMembership(ctx, tx, m, req.Msg.GetForce()); err != nil {
 			return err
+		}
+		// Enforce ownership against persisted state so a single update cannot clear
+		// cluster_locked/managed_by and reassign cluster membership without force=true (S-0005 R3).
+		if !req.Msg.GetForce() && persistedProtected && derefStr(m.ClusterID) != persistedClusterID {
+			return store.ErrOwnershipLocked
 		}
 		updated = m
 		return nil
@@ -737,48 +818,76 @@ func (h *MachinePoolHandler) ListPools(ctx context.Context, _ *connect.Request[s
 
 // UpdatePool handles the UpdatePool ConnectRPC method.
 func (h *MachinePoolHandler) UpdatePool(ctx context.Context, req *connect.Request[sigilsv1.UpdatePoolRequest]) (*connect.Response[sigilsv1.UpdatePoolResponse], error) {
-	p, err := h.store.GetMachinePool(ctx, req.Msg.GetId())
-	if err != nil {
-		return nil, toConnectErr(err)
-	}
-	if req.Msg.GetName() != "" {
-		p.Name = req.Msg.GetName()
-	}
-	if req.Msg.GetClusterId() != "" {
-		p.ClusterID = ptrStr(req.Msg.GetClusterId())
-	}
-	if req.Msg.GetRole() != "" {
-		p.Role = req.Msg.GetRole()
-	}
-	if req.Msg.GetProviderType() != "" {
-		p.ProviderType = req.Msg.GetProviderType()
-	}
-	if req.Msg.GetTopologyNodeId() != "" {
-		p.TopologyNodeID = ptrStr(req.Msg.GetTopologyNodeId())
-	}
-	if req.Msg.GetLabels() != nil {
-		p.Labels = req.Msg.GetLabels()
-	}
-	if req.Msg.GetSchematicId() != "" {
-		p.SchematicID = req.Msg.GetSchematicId()
-	}
-	if req.Msg.GetBootstrapToken() != "" {
-		p.BootstrapTokenHash = sigilscrypto.SHA384Hex([]byte(req.Msg.GetBootstrapToken()))
-	}
+	var updated *store.MachinePool
 	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+		p, err := tx.GetMachinePool(ctx, req.Msg.GetId())
+		if err != nil {
+			return err
+		}
+		if req.Msg.GetName() != "" {
+			p.Name = req.Msg.GetName()
+		}
+		if req.Msg.GetClusterId() != "" {
+			p.ClusterID = ptrStr(req.Msg.GetClusterId())
+		}
+		if req.Msg.GetRole() != "" {
+			p.Role = req.Msg.GetRole()
+		}
+		if req.Msg.GetProviderType() != "" {
+			p.ProviderType = req.Msg.GetProviderType()
+		}
+		if req.Msg.GetTopologyNodeId() != "" {
+			p.TopologyNodeID = ptrStr(req.Msg.GetTopologyNodeId())
+		}
+		if req.Msg.GetLabels() != nil {
+			p.Labels = req.Msg.GetLabels()
+		}
+		if req.Msg.GetSchematicId() != "" {
+			p.SchematicID = req.Msg.GetSchematicId()
+		}
+		if req.Msg.GetBootstrapToken() != "" {
+			p.BootstrapTokenHash = sigilscrypto.SHA384Hex([]byte(req.Msg.GetBootstrapToken()))
+		}
 		if err := tx.UpdateMachinePool(ctx, p); err != nil {
 			return err
 		}
-		return inventory.ReconcileClusterSelectors(ctx, tx, false)
+		if err := inventory.ReconcileClusterSelectors(ctx, tx, false); err != nil {
+			return err
+		}
+		updated = p
+		return nil
 	}); err != nil {
 		return nil, toConnectErr(err)
 	}
-	return connect.NewResponse(&sigilsv1.UpdatePoolResponse{Pool: protoPool(p)}), nil
+	return connect.NewResponse(&sigilsv1.UpdatePoolResponse{Pool: protoPool(updated)}), nil
 }
 
 // DeletePool handles the DeletePool ConnectRPC method.
 func (h *MachinePoolHandler) DeletePool(ctx context.Context, req *connect.Request[sigilsv1.DeletePoolRequest]) (*connect.Response[sigilsv1.DeletePoolResponse], error) {
-	if err := h.store.DeleteMachinePool(ctx, req.Msg.GetId()); err != nil {
+	poolID := req.Msg.GetId()
+	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+		if _, err := tx.GetMachinePool(ctx, poolID); err != nil {
+			return err
+		}
+		affected, err := tx.ListMachines(ctx, store.MachineFilter{PoolID: poolID})
+		if err != nil {
+			return err
+		}
+		if err := tx.DeleteMachinePool(ctx, poolID); err != nil {
+			return err
+		}
+		// Re-evaluate membership for all machines whose effective labels depended on the deleted pool (S-0005 R2, R3).
+		for _, m := range affected {
+			cur, err := tx.GetMachine(ctx, m.ID)
+			if err != nil {
+				return err
+			}
+			if err := inventory.ReconcileMachineMembership(ctx, tx, cur, req.Msg.GetForce()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		return nil, toConnectErr(err)
 	}
 	return connect.NewResponse(&sigilsv1.DeletePoolResponse{}), nil

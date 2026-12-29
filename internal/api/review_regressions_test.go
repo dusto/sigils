@@ -1,0 +1,521 @@
+package api_test
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+
+	pluginv1 "github.com/dusto/sigils/gen/proto/sigils/plugin/v1"
+	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
+	"github.com/dusto/sigils/gen/proto/sigils/v1/sigilsv1connect"
+	"github.com/dusto/sigils/internal/api"
+	sigilscrypto "github.com/dusto/sigils/internal/crypto"
+	"github.com/dusto/sigils/internal/inventory"
+	"github.com/dusto/sigils/internal/repository/sqlite"
+	"github.com/dusto/sigils/internal/state"
+	"github.com/dusto/sigils/internal/store"
+	"github.com/dusto/sigils/internal/talos"
+)
+
+type spyExecutor struct {
+	startCalls atomic.Int32
+	status     string
+	errDetail  string
+}
+
+func (e *spyExecutor) StartOperation(_ context.Context, req *pluginv1.StartOperationRequest) (*pluginv1.StartOperationResponse, error) {
+	e.startCalls.Add(1)
+	return &pluginv1.StartOperationResponse{
+		ExternalExecutionId: "exec-" + req.GetOperationId(),
+		ExternalRunId:       "run-1",
+	}, nil
+}
+
+func (e *spyExecutor) GetOperationStatus(_ context.Context, req *pluginv1.GetOperationStatusRequest) (*pluginv1.OperationStatus, error) {
+	st := e.status
+	if st == "" {
+		st = "RUNNING"
+	}
+	return &pluginv1.OperationStatus{
+		OperationId: req.GetOperationId(),
+		Status:      st,
+		ErrorDetail: e.errDetail,
+	}, nil
+}
+
+func (e *spyExecutor) CancelOperation(_ context.Context, req *pluginv1.CancelOperationRequest) (*pluginv1.OperationStatus, error) {
+	return &pluginv1.OperationStatus{OperationId: req.GetOperationId(), Status: "CANCELLED"}, nil
+}
+
+func newTestControlPlane(t *testing.T, exec *spyExecutor) (store.Store, sigilscrypto.KeyManager, *httptest.Server, *api.Services) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	km, err := sigilscrypto.NewEphemeralKeyManager()
+	if err != nil {
+		t.Fatalf("NewEphemeralKeyManager: %v", err)
+	}
+	celEng, err := inventory.NewCELEngine()
+	if err != nil {
+		t.Fatalf("NewCELEngine: %v", err)
+	}
+	deps := api.Dependencies{
+		Store:      st,
+		KeyManager: km,
+		CELEngine:  celEng,
+	}
+	if exec != nil {
+		deps.Executor = exec
+	}
+	svcs := api.NewServices(deps)
+	srv := httptest.NewServer(api.NewMux(svcs))
+	t.Cleanup(srv.Close)
+	return st, km, srv, svcs
+}
+
+func TestMoveMachineWithoutDestinationRejectedBeforeDispatch(t *testing.T) {
+	ctx := context.Background()
+	exec := &spyExecutor{}
+	_, _, srv, _ := newTestControlPlane(t, exec)
+
+	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+	ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+	cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "prod",
+		Endpoint:          "https://prod.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"env": "prod"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:              "node-01",
+		ManagementAddress: "10.0.0.10",
+		ManualLabels:      map[string]string{"env": "prod"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	// Move with only machine_id (no destination) must fail with InvalidArgument and NEVER dispatch!
+	if _, err := ops.MoveMachine(ctx, connect.NewRequest(&sigilsv1.MoveMachineRequest{
+		MachineId: mResp.Msg.GetMachine().GetId(),
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument for destinationless move, got %v", err)
+	}
+	if exec.startCalls.Load() != 0 {
+		t.Fatalf("expected 0 executor dispatches for invalid move, got %d", exec.startCalls.Load())
+	}
+
+	// No-op move targeting the same cluster and role must also be rejected before dispatch.
+	if _, err := ops.MoveMachine(ctx, connect.NewRequest(&sigilsv1.MoveMachineRequest{
+		MachineId:       mResp.Msg.GetMachine().GetId(),
+		TargetClusterId: cResp.Msg.GetCluster().GetId(),
+		TargetRole:      "worker",
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument for same-cluster/same-role move, got %v", err)
+	}
+	if exec.startCalls.Load() != 0 {
+		t.Fatalf("expected 0 executor dispatches for no-op move, got %d", exec.startCalls.Load())
+	}
+}
+
+func TestPartialUpdateMachinePreservesClusterLockAndEnforcesPersistedOwnership(t *testing.T) {
+	ctx := context.Background()
+	_, _, srv, _ := newTestControlPlane(t, nil)
+
+	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	pools := sigilsv1connect.NewMachinePoolServiceClient(srv.Client(), srv.URL)
+	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+
+	c1, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "c1",
+		Endpoint:          "https://c1.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"pool": "p1"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster c1: %v", err)
+	}
+	if _, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "c2",
+		Endpoint:          "https://c2.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"pool": "p2"},
+	})); err != nil {
+		t.Fatalf("CreateCluster c2: %v", err)
+	}
+	p1, err := pools.CreatePool(ctx, connect.NewRequest(&sigilsv1.CreatePoolRequest{
+		Name:   "pool-1",
+		Labels: map[string]string{"pool": "p1"},
+	}))
+	if err != nil {
+		t.Fatalf("CreatePool p1: %v", err)
+	}
+	p2, err := pools.CreatePool(ctx, connect.NewRequest(&sigilsv1.CreatePoolRequest{
+		Name:   "pool-2",
+		Labels: map[string]string{"pool": "p2"},
+	}))
+	if err != nil {
+		t.Fatalf("CreatePool p2: %v", err)
+	}
+
+	mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:              "locked-node",
+		ManagementAddress: "10.0.0.10",
+		PoolId:            p1.Msg.GetPool().GetId(),
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	mID := mResp.Msg.GetMachine().GetId()
+	lockTrue := true
+	lockResp, err := machines.UpdateMachine(ctx, connect.NewRequest(&sigilsv1.UpdateMachineRequest{
+		Id:            mID,
+		ClusterLocked: &lockTrue,
+	}))
+	if err != nil {
+		t.Fatalf("UpdateMachine lock: %v", err)
+	}
+	if !lockResp.Msg.GetMachine().GetClusterLocked() || lockResp.Msg.GetMachine().GetClusterId() != c1.Msg.GetCluster().GetId() {
+		t.Fatalf("expected locked machine in c1, got %+v", lockResp.Msg.GetMachine())
+	}
+
+	// 1. Address-only partial update MUST NOT clear cluster_locked.
+	updResp, err := machines.UpdateMachine(ctx, connect.NewRequest(&sigilsv1.UpdateMachineRequest{
+		Id:                mID,
+		ManagementAddress: "10.0.0.99",
+	}))
+	if err != nil {
+		t.Fatalf("UpdateMachine address-only: %v", err)
+	}
+	if !updResp.Msg.GetMachine().GetClusterLocked() {
+		t.Fatalf("partial UpdateMachine silently cleared cluster_locked!")
+	}
+	if updResp.Msg.GetMachine().GetManagementAddress() != "10.0.0.99" {
+		t.Fatalf("expected management_address updated to 10.0.0.99, got %q", updResp.Msg.GetMachine().GetManagementAddress())
+	}
+
+	// 2. Attempting to clear cluster_locked AND move to pool-2 in a single unforced request
+	// MUST be rejected against persisted ownership state (S-0005 R3).
+	unlock := false
+	if _, err := machines.UpdateMachine(ctx, connect.NewRequest(&sigilsv1.UpdateMachineRequest{
+		Id:            mID,
+		PoolId:        p2.Msg.GetPool().GetId(),
+		ClusterLocked: &unlock,
+		Force:         false,
+	})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition when bypassing persisted cluster_locked in one update, got %v", err)
+	}
+	after, err := machines.GetMachine(ctx, connect.NewRequest(&sigilsv1.GetMachineRequest{Id: mID}))
+	if err != nil {
+		t.Fatalf("GetMachine: %v", err)
+	}
+	if !after.Msg.GetMachine().GetClusterLocked() || after.Msg.GetMachine().GetClusterId() != c1.Msg.GetCluster().GetId() {
+		t.Fatalf("expected failed update rolled back completely, got %+v", after.Msg.GetMachine())
+	}
+
+	// 3. Explicit unlock without changing cluster succeeds.
+	unlockResp, err := machines.UpdateMachine(ctx, connect.NewRequest(&sigilsv1.UpdateMachineRequest{
+		Id:            mID,
+		ClusterLocked: &unlock,
+	}))
+	if err != nil {
+		t.Fatalf("explicit unlock UpdateMachine failed: %v", err)
+	}
+	if unlockResp.Msg.GetMachine().GetClusterLocked() {
+		t.Fatalf("expected explicit cluster_locked=false to unlock machine")
+	}
+}
+
+func TestDeletePoolAndDeleteClusterEnforceMembershipInvariants(t *testing.T) {
+	ctx := context.Background()
+	_, _, srv, _ := newTestControlPlane(t, nil)
+
+	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	pools := sigilsv1connect.NewMachinePoolServiceClient(srv.Client(), srv.URL)
+	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+
+	cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "prod",
+		Endpoint:          "https://prod.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"pool_tag": "workers"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	pResp, err := pools.CreatePool(ctx, connect.NewRequest(&sigilsv1.CreatePoolRequest{
+		Name:   "worker-pool",
+		Labels: map[string]string{"pool_tag": "workers"},
+	}))
+	if err != nil {
+		t.Fatalf("CreatePool: %v", err)
+	}
+
+	// Machine assigned via pool labels, unlocked.
+	m1, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:   "pool-worker-1",
+		PoolId: pResp.Msg.GetPool().GetId(),
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine m1: %v", err)
+	}
+	if m1.Msg.GetMachine().GetClusterId() != cResp.Msg.GetCluster().GetId() || m1.Msg.GetMachine().GetRole() != "worker" {
+		t.Fatalf("expected m1 assigned to prod/worker via pool labels, got %+v", m1.Msg.GetMachine())
+	}
+
+	// Deleting the pool MUST reconcile affected machines and clear stale cluster assignment and role.
+	if _, err := pools.DeletePool(ctx, connect.NewRequest(&sigilsv1.DeletePoolRequest{
+		Id: pResp.Msg.GetPool().GetId(),
+	})); err != nil {
+		t.Fatalf("DeletePool: %v", err)
+	}
+	m1After, err := machines.GetMachine(ctx, connect.NewRequest(&sigilsv1.GetMachineRequest{Id: m1.Msg.GetMachine().GetId()}))
+	if err != nil {
+		t.Fatalf("GetMachine m1 after pool delete: %v", err)
+	}
+	if m1After.Msg.GetMachine().GetClusterId() != "" || m1After.Msg.GetMachine().GetRole() != "" {
+		t.Fatalf("DeletePool left stale cluster/role on machine: cluster=%q role=%q",
+			m1After.Msg.GetMachine().GetClusterId(), m1After.Msg.GetMachine().GetRole())
+	}
+
+	// Locked machine in cluster: DeleteCluster without force MUST fail with FailedPrecondition.
+	mLocked, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:         "locked-worker",
+		ManualLabels: map[string]string{"pool_tag": "workers"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine locked: %v", err)
+	}
+	lockTrue := true
+	if _, err := machines.UpdateMachine(ctx, connect.NewRequest(&sigilsv1.UpdateMachineRequest{
+		Id:            mLocked.Msg.GetMachine().GetId(),
+		ClusterLocked: &lockTrue,
+	})); err != nil {
+		t.Fatalf("UpdateMachine lock: %v", err)
+	}
+	if _, err := clusters.DeleteCluster(ctx, connect.NewRequest(&sigilsv1.DeleteClusterRequest{
+		Id:    cResp.Msg.GetCluster().GetId(),
+		Force: false,
+	})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition when deleting cluster with locked machine, got %v", err)
+	}
+
+	// DeleteCluster with force=true succeeds AND clears BOTH cluster_id and role.
+	if _, err := clusters.DeleteCluster(ctx, connect.NewRequest(&sigilsv1.DeleteClusterRequest{
+		Id:    cResp.Msg.GetCluster().GetId(),
+		Force: true,
+	})); err != nil {
+		t.Fatalf("DeleteCluster force=true failed: %v", err)
+	}
+	lockedAfter, err := machines.GetMachine(ctx, connect.NewRequest(&sigilsv1.GetMachineRequest{Id: mLocked.Msg.GetMachine().GetId()}))
+	if err != nil {
+		t.Fatalf("GetMachine lockedAfter: %v", err)
+	}
+	if lockedAfter.Msg.GetMachine().GetClusterId() != "" || lockedAfter.Msg.GetMachine().GetRole() != "" {
+		t.Fatalf("DeleteCluster left stale cluster/role: cluster=%q role=%q",
+			lockedAfter.Msg.GetMachine().GetClusterId(), lockedAfter.Msg.GetMachine().GetRole())
+	}
+}
+
+func TestImportStateRejectsOverlappingClusterSelectors(t *testing.T) {
+	ctx := context.Background()
+
+	// Source server A: cluster-src (env=prod) + machine-src (env=prod, tier=edge).
+	stA, kmA, _, _ := newTestControlPlane(t, nil)
+	bundleA, _ := talos.GenerateSecretsBundle("v1.14.9")
+	encA, nonceA, keyIDA, _ := talos.SealSecretsBundle(ctx, kmA, bundleA)
+	cSrc := &store.Cluster{
+		Name:              "cluster-src",
+		Endpoint:          "https://src.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"env": "prod"},
+		SecretsBundleEnc:  encA,
+		SecretsNonce:      nonceA,
+		SecretsKeyID:      keyIDA,
+	}
+	if err := stA.CreateCluster(ctx, cSrc); err != nil {
+		t.Fatalf("CreateCluster src: %v", err)
+	}
+	mSrc := &store.Machine{
+		Name:         "machine-src",
+		ClusterID:    &cSrc.ID,
+		Role:         "worker",
+		ManualLabels: map[string]string{"env": "prod", "tier": "edge"},
+	}
+	if err := stA.CreateMachine(ctx, mSrc); err != nil {
+		t.Fatalf("CreateMachine src: %v", err)
+	}
+
+	// Target server B already has cluster-target matching tier=edge!
+	stB, kmB, _, _ := newTestControlPlane(t, nil)
+	bundleB, _ := talos.GenerateSecretsBundle("v1.14.9")
+	encB, nonceB, keyIDB, _ := talos.SealSecretsBundle(ctx, kmB, bundleB)
+	cDst := &store.Cluster{
+		Name:              "cluster-target",
+		Endpoint:          "https://dst.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"tier": "edge"},
+		SecretsBundleEnc:  encB,
+		SecretsNonce:      nonceB,
+		SecretsKeyID:      keyIDB,
+	}
+	if err := stB.CreateCluster(ctx, cDst); err != nil {
+		t.Fatalf("CreateCluster dst: %v", err)
+	}
+
+	pubB, err := kmB.PublicKey()
+	if err != nil {
+		t.Fatalf("kmB.PublicKey: %v", err)
+	}
+	mgrA := state.NewManager(stA, kmA, nil)
+	exp, err := mgrA.Export(ctx, state.ExportOptions{TargetPublicKey: pubB, TargetKeyID: kmB.KeyID()})
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+
+	mgrB := state.NewManager(stB, kmB, nil)
+
+	// 1. Dry-run MUST report selector overlap conflict and leave target untouched.
+	dryRes, err := mgrB.Import(ctx, exp.SnapshotBytes, exp.Checksum, exp.Signature, exp.SigningPublicKey, true)
+	if err != nil {
+		t.Fatalf("dry-run Import returned unexpected error: %v", err)
+	}
+	if dryRes.Applied || len(dryRes.Conflicts) == 0 {
+		t.Fatalf("expected dry-run Import to report selector overlap conflict, got %+v", dryRes)
+	}
+
+	// 2. Commit import MUST fail with ErrSelectorConflict and roll back completely (S-0005 R2).
+	if _, err := mgrB.Import(ctx, exp.SnapshotBytes, exp.Checksum, exp.Signature, exp.SigningPublicKey, false); err == nil {
+		t.Fatalf("expected commit Import to fail on overlapping cluster selectors")
+	}
+	if _, err := stB.GetMachineByName(ctx, "machine-src"); err == nil {
+		t.Fatalf("expected failed Import transaction to roll back machine-src")
+	}
+	if _, err := stB.GetClusterByName(ctx, "cluster-src"); err == nil {
+		t.Fatalf("expected failed Import transaction to roll back cluster-src")
+	}
+}
+
+func TestWatchOperationDeliversTerminalUnderBurstOverflowAndRecoversExecutorFailure(t *testing.T) {
+	ctx := context.Background()
+	exec := &spyExecutor{status: "RUNNING"}
+	st, _, srv, svcs := newTestControlPlane(t, exec)
+
+	// 1. Burst overflow test: fill subscriber buffer (>128 events) followed by a terminal event;
+	// watcher MUST NOT hang and MUST receive the terminal state.
+	op := &store.Operation{
+		Kind:       "APPLY_CONFIG",
+		ClusterID:  "c-1",
+		MachineIDs: []string{"m-1"},
+		Status:     "RUNNING",
+	}
+	if err := st.CreateOperation(ctx, op); err != nil {
+		t.Fatalf("CreateOperation: %v", err)
+	}
+
+	sub, unsub := svcs.Operations.Broker().Subscribe(op.ID)
+	defer unsub()
+
+	for i := range 250 {
+		svcs.Operations.Broker().Publish(&sigilsv1.OperationEvent{
+			OperationId: op.ID,
+			Status:      "RUNNING",
+			Step:        "progress",
+			Message:     http.StatusText(http.StatusOK),
+		}, false)
+		_ = i
+	}
+	svcs.Operations.Broker().Publish(&sigilsv1.OperationEvent{
+		OperationId: op.ID,
+		Status:      "SUCCEEDED",
+		Step:        "complete",
+		Message:     "done",
+	}, true)
+
+	// Drain via WatchOperation over a real streaming RPC by publishing during active stream.
+	opsCli := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+	watchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	stream, err := opsCli.WatchOperation(watchCtx, connect.NewRequest(&sigilsv1.WatchOperationRequest{Id: op.ID}))
+	if err != nil {
+		t.Fatalf("WatchOperation: %v", err)
+	}
+	if !stream.Receive() {
+		t.Fatalf("expected initial snapshot event, err=%v", stream.Err())
+	}
+	// Burst 200 non-terminal events then a terminal FAILED event into the live watcher.
+	for range 200 {
+		svcs.Operations.Broker().Publish(&sigilsv1.OperationEvent{
+			OperationId: op.ID,
+			Status:      "RUNNING",
+			Step:        "burst",
+		}, false)
+	}
+	svcs.Operations.Broker().Publish(&sigilsv1.OperationEvent{
+		OperationId: op.ID,
+		Status:      "FAILED",
+		Step:        "terminal",
+		Message:     "boom",
+	}, true)
+
+	var sawTerminal bool
+	for stream.Receive() {
+		if stream.Msg().GetEvent().GetStatus() == "FAILED" {
+			sawTerminal = true
+		}
+	}
+	if err := stream.Err(); err != nil {
+		t.Fatalf("WatchOperation stream error: %v", err)
+	}
+	if !sawTerminal {
+		t.Fatalf("WatchOperation missed terminal event under burst overflow")
+	}
+	_ = sub
+
+	// 2. Executor terminal recovery: operation stuck in RUNNING in DB while executor reports
+	// WORKFLOW_EXECUTION_STATUS_FAILED -> GetOperation MUST recover FAILED and persist it.
+	op2 := &store.Operation{
+		Kind:                "UPGRADE_TALOS",
+		ClusterID:           "c-1",
+		MachineIDs:          []string{"m-1"},
+		Status:              "RUNNING",
+		ExternalExecutionID: "sigils-op-stuck",
+	}
+	if err := st.CreateOperation(ctx, op2); err != nil {
+		t.Fatalf("CreateOperation op2: %v", err)
+	}
+	exec.status = "WORKFLOW_EXECUTION_STATUS_FAILED"
+	exec.errDetail = "temporal workflow exhausted retries"
+
+	got, err := opsCli.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: op2.ID}))
+	if err != nil {
+		t.Fatalf("GetOperation: %v", err)
+	}
+	if got.Msg.GetOperation().GetStatus() != "FAILED" {
+		t.Fatalf("expected GetOperation to recover FAILED from executor, got %q", got.Msg.GetOperation().GetStatus())
+	}
+	if got.Msg.GetOperation().GetErrorMessage() != "temporal workflow exhausted retries" {
+		t.Fatalf("expected error detail preserved, got %q", got.Msg.GetOperation().GetErrorMessage())
+	}
+}

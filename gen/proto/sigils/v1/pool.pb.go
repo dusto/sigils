@@ -613,6 +613,7 @@ func (x *UpdatePoolResponse) GetPool() *MachinePool {
 type DeletePoolRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Force         bool                   `protobuf:"varint,2,opt,name=force,proto3" json:"force,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -652,6 +653,13 @@ func (x *DeletePoolRequest) GetId() string {
 		return x.Id
 	}
 	return ""
+}
+
+func (x *DeletePoolRequest) GetForce() bool {
+	if x != nil {
+		return x.Force
+	}
+	return false
 }
 
 type DeletePoolResponse struct {
@@ -871,9 +879,10 @@ const file_sigils_v1_pool_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"@\n" +
 	"\x12UpdatePoolResponse\x12*\n" +
-	"\x04pool\x18\x01 \x01(\v2\x16.sigils.v1.MachinePoolR\x04pool\"#\n" +
+	"\x04pool\x18\x01 \x01(\v2\x16.sigils.v1.MachinePoolR\x04pool\"9\n" +
 	"\x11DeletePoolRequest\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\"\x14\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
+	"\x05force\x18\x02 \x01(\bR\x05force\"\x14\n" +
 	"\x12DeletePoolResponse\"2\n" +
 	"\x17RenderPoolConfigRequest\x12\x17\n" +
 	"\apool_id\x18\x01 \x01(\tR\x06poolId\"\xc6\x01\n" +

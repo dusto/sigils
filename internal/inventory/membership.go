@@ -55,10 +55,21 @@ func ReconcileClusterSelectors(ctx context.Context, tx store.Store, force bool) 
 	return nil
 }
 
-func reconcileMachineAgainstClusters(ctx context.Context, tx store.Store, m *store.Machine, clusters []*store.Cluster, force bool) error {
-	effective, err := ComputeEffectiveLabels(ctx, tx, m)
+// EvaluateMachineMembership evaluates m against all clusters in s without mutating stored state,
+// returning the single matched cluster ID and role (or empty strings if unmatched), or
+// store.ErrSelectorConflict if m matches multiple clusters or both roles on one cluster (S-0005 R1, R2).
+func EvaluateMachineMembership(ctx context.Context, s store.Store, m *store.Machine) (clusterID, role string, err error) {
+	clusters, err := s.ListClusters(ctx)
 	if err != nil {
-		return err
+		return "", "", err
+	}
+	return evaluateMachineAgainstClusters(ctx, s, m, clusters)
+}
+
+func evaluateMachineAgainstClusters(ctx context.Context, s store.Store, m *store.Machine, clusters []*store.Cluster) (clusterID, role string, err error) {
+	effective, err := ComputeEffectiveLabels(ctx, s, m)
+	if err != nil {
+		return "", "", err
 	}
 
 	var matchedClusterID string
@@ -69,7 +80,7 @@ func reconcileMachineAgainstClusters(ctx context.Context, tx store.Store, m *sto
 		cp := MatchesSelector(effective, c.ControlPlaneSelector)
 		wk := MatchesSelector(effective, c.WorkerSelector)
 		if cp && wk {
-			return fmt.Errorf("%w: machine %q matches both controlplane and worker selectors on cluster %q", store.ErrSelectorConflict, m.Name, c.Name)
+			return "", "", fmt.Errorf("%w: machine %q matches both controlplane and worker selectors on cluster %q", store.ErrSelectorConflict, m.Name, c.Name)
 		}
 		if cp {
 			matchCount++
@@ -82,7 +93,63 @@ func reconcileMachineAgainstClusters(ctx context.Context, tx store.Store, m *sto
 		}
 	}
 	if matchCount > 1 {
-		return fmt.Errorf("%w: machine %q matches %d clusters", store.ErrSelectorConflict, m.Name, matchCount)
+		return "", "", fmt.Errorf("%w: machine %q matches %d clusters", store.ErrSelectorConflict, m.Name, matchCount)
+	}
+	return matchedClusterID, matchedRole, nil
+}
+
+// ValidateImportMembership verifies that combined source + target clusters and machines
+// obey S-0005 R1, R2, and R3 before committing a state import transaction.
+func ValidateImportMembership(ctx context.Context, tx store.Store, importedMachineIDs map[string]struct{}) error {
+	clusters, err := tx.ListClusters(ctx)
+	if err != nil {
+		return err
+	}
+	machines, err := tx.ListMachines(ctx, store.MachineFilter{})
+	if err != nil {
+		return err
+	}
+	for _, m := range machines {
+		matchedClusterID, matchedRole, err := evaluateMachineAgainstClusters(ctx, tx, m, clusters)
+		if err != nil {
+			return err
+		}
+		curClusterID := ""
+		if m.ClusterID != nil {
+			curClusterID = *m.ClusterID
+		}
+		// If a machine already has a cluster assignment and selectors match a different cluster,
+		// reject the import rather than silently reassigning or leaving conflicting state.
+		if curClusterID != "" && matchedClusterID != "" && curClusterID != matchedClusterID {
+			return fmt.Errorf("%w: machine %q is assigned to cluster %q but also matches cluster %q",
+				store.ErrSelectorConflict, m.Name, curClusterID, matchedClusterID)
+		}
+		// If an unassigned machine now matches a cluster selector, verify ownership guards before assigning.
+		if curClusterID == "" && matchedClusterID != "" {
+			if m.ClusterLocked {
+				return fmt.Errorf("%w: locked machine %q would be assigned to cluster %q by imported selectors",
+					store.ErrOwnershipLocked, m.Name, matchedClusterID)
+			}
+			// Reject if an existing target machine would be claimed unexpectedly when externally managed.
+			if _, isImported := importedMachineIDs[m.ID]; !isImported && m.ManagedBy != "" && m.ManagedBy != "sigils" {
+				return fmt.Errorf("%w: externally managed machine %q (managed_by=%q) would be assigned to cluster %q by imported selectors",
+					store.ErrOwnershipLocked, m.Name, m.ManagedBy, matchedClusterID)
+			}
+			id := matchedClusterID
+			m.ClusterID = &id
+			m.Role = matchedRole
+			if err := tx.UpdateMachine(ctx, m); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func reconcileMachineAgainstClusters(ctx context.Context, tx store.Store, m *store.Machine, clusters []*store.Cluster, force bool) error {
+	matchedClusterID, matchedRole, err := evaluateMachineAgainstClusters(ctx, tx, m, clusters)
+	if err != nil {
+		return err
 	}
 
 	curClusterID := ""

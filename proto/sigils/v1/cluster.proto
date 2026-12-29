@@ -101,7 +101,7 @@ message UpdateClusterRequest {
   map<string, string> controlplane_selector = 10;
   map<string, string> worker_selector = 11;
   K8sLabelSyncConfig k8s_label_sync = 12;
-  bool auto_hostname_config = 13;
+  optional bool auto_hostname_config = 13;
   string reconcile_policy = 14;
   bool force = 15;
 }
@@ -112,6 +112,7 @@ message UpdateClusterResponse {
 
 message DeleteClusterRequest {
   string id = 1;
+  bool force = 2;
 }
 
 message DeleteClusterResponse {}

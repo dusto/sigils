@@ -157,6 +157,13 @@ func (h *Handler) handleMachineConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Mark machine as bootstrap_applied once initial config is served to a booting node.
+	if matched.SyncStatus == "" || matched.SyncStatus == "pending_bootstrap" {
+		matched.SyncStatus = "bootstrap_applied"
+		matched.DesiredConfigHash = res.DesiredConfigHash
+		_ = h.store.UpdateMachine(r.Context(), matched)
+	}
+
 	w.Header().Set("Content-Type", "application/yaml")
 	w.Header().Set("X-Sigils-Config-Hash", res.DesiredConfigHash)
 	w.WriteHeader(http.StatusOK)

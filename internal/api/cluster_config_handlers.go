@@ -204,7 +204,9 @@ func (h *ClusterHandler) UpdateCluster(ctx context.Context, req *connect.Request
 		if req.Msg.GetK8SLabelSync() != nil {
 			c.K8sLabelSync = fromProtoLabelSync(req.Msg.GetK8SLabelSync())
 		}
-		c.AutoHostnameConfig = req.Msg.GetAutoHostnameConfig()
+		if req.Msg.AutoHostnameConfig != nil {
+			c.AutoHostnameConfig = req.Msg.GetAutoHostnameConfig()
+		}
 		if req.Msg.GetReconcilePolicy() != "" {
 			c.ReconcilePolicy = req.Msg.GetReconcilePolicy()
 		}
@@ -224,7 +226,44 @@ func (h *ClusterHandler) UpdateCluster(ctx context.Context, req *connect.Request
 
 // DeleteCluster handles the DeleteCluster ConnectRPC method.
 func (h *ClusterHandler) DeleteCluster(ctx context.Context, req *connect.Request[sigilsv1.DeleteClusterRequest]) (*connect.Response[sigilsv1.DeleteClusterResponse], error) {
-	if err := h.store.DeleteCluster(ctx, req.Msg.GetId()); err != nil {
+	clusterID := req.Msg.GetId()
+	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+		c, err := tx.GetCluster(ctx, clusterID)
+		if err != nil {
+			return err
+		}
+		affected, err := tx.ListMachines(ctx, store.MachineFilter{ClusterID: clusterID})
+		if err != nil {
+			return err
+		}
+		// Enforce S-0005 R3 ownership guards BEFORE deleting the cluster so locked or externally
+		// managed machines are never silently unassigned by ON DELETE SET NULL.
+		for _, m := range affected {
+			if !req.Msg.GetForce() && (m.ClusterLocked || (m.ManagedBy != "" && m.ManagedBy != "sigils")) {
+				return fmt.Errorf("%w: machine %q (locked=%v, managed_by=%q) belongs to cluster %q and cannot be unassigned without force=true",
+					store.ErrOwnershipLocked, m.Name, m.ClusterLocked, m.ManagedBy, c.Name)
+			}
+		}
+		if err := tx.DeleteCluster(ctx, clusterID); err != nil {
+			return err
+		}
+		// Clear stale roles on unassigned machines and reconcile against any remaining clusters.
+		for _, m := range affected {
+			cur, err := tx.GetMachine(ctx, m.ID)
+			if err != nil {
+				return err
+			}
+			cur.ClusterID = nil
+			cur.Role = ""
+			if err := tx.UpdateMachine(ctx, cur); err != nil {
+				return err
+			}
+			if err := inventory.ReconcileMachineMembership(ctx, tx, cur, req.Msg.GetForce()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		return nil, toConnectErr(err)
 	}
 	return connect.NewResponse(&sigilsv1.DeleteClusterResponse{}), nil
@@ -622,13 +661,43 @@ func (h *ConfigHandler) applyRenderPolicy(ctx context.Context, clusterID, role s
 
 // RenderBootstrapConfig handles the RenderBootstrapConfig ConnectRPC method.
 func (h *ConfigHandler) RenderBootstrapConfig(ctx context.Context, req *connect.Request[sigilsv1.RenderBootstrapConfigRequest]) (*connect.Response[sigilsv1.RenderBootstrapConfigResponse], error) {
-	res, err := h.engine.RenderBootstrapConfig(ctx, req.Msg.GetClusterId(), req.Msg.GetRole(), req.Msg.GetCoarseLabels(), req.Msg.GetTopologyNodeId())
+	clusterID := req.Msg.GetClusterId()
+	role := req.Msg.GetRole()
+	topologyNodeID := req.Msg.GetTopologyNodeId()
+
+	var targetMachine *store.Machine
+	if req.Msg.GetMachineId() != "" {
+		m, err := h.store.GetMachine(ctx, req.Msg.GetMachineId())
+		if err != nil {
+			return nil, toConnectErr(err)
+		}
+		targetMachine = m
+		if clusterID == "" && m.ClusterID != nil {
+			clusterID = *m.ClusterID
+		}
+		if role == "" {
+			role = m.Role
+		}
+		if topologyNodeID == "" && m.TopologyNodeID != nil {
+			topologyNodeID = *m.TopologyNodeID
+		}
+	}
+
+	res, err := h.engine.RenderBootstrapConfig(ctx, clusterID, role, req.Msg.GetCoarseLabels(), topologyNodeID)
 	if err != nil {
 		return nil, toConnectErr(err)
 	}
-	outYAML, err := h.applyRenderPolicy(ctx, req.Msg.GetClusterId(), req.Msg.GetRole(), res.YAML)
+	outYAML, err := h.applyRenderPolicy(ctx, clusterID, role, res.YAML)
 	if err != nil {
 		return nil, err
+	}
+	// Transition pending_bootstrap machine into bootstrap_applied when Stage-1 config is rendered for it.
+	if targetMachine != nil && (targetMachine.SyncStatus == "" || targetMachine.SyncStatus == "pending_bootstrap") {
+		targetMachine.SyncStatus = "bootstrap_applied"
+		targetMachine.DesiredConfigHash = res.DesiredConfigHash
+		if err := h.store.UpdateMachine(ctx, targetMachine); err != nil {
+			return nil, toConnectErr(err)
+		}
 	}
 	return connect.NewResponse(&sigilsv1.RenderBootstrapConfigResponse{
 		Yaml:              outYAML,

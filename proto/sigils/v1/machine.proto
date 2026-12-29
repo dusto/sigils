@@ -63,6 +63,7 @@ message CreateMachineRequest {
   repeated MachineTopologyLink secondary_links = 14;
   bool enrich = 15;
   bool force = 16;
+  string sync_status = 17;
 }
 
 message CreateMachineResponse {
@@ -83,11 +84,12 @@ message UpsertMachineRequest {
   map<string, string> manual_labels = 11;
   string managed_by = 12;
   string owner_ref = 13;
-  bool cluster_locked = 14;
+  optional bool cluster_locked = 14;
   repeated MachineIdentifier identifiers = 15;
   repeated MachineTopologyLink secondary_links = 16;
   bool enrich = 17;
   bool force = 18;
+  string sync_status = 19;
 }
 
 message UpsertMachineResponse {
@@ -130,7 +132,7 @@ message UpdateMachineRequest {
   string management_address = 6;
   string managed_by = 7;
   string owner_ref = 8;
-  bool cluster_locked = 9;
+  optional bool cluster_locked = 9;
   repeated MachineIdentifier identifiers = 10;
   bool force = 11;
 }

@@ -828,7 +828,7 @@ type UpdateClusterRequest struct {
 	ControlplaneSelector map[string]string      `protobuf:"bytes,10,rep,name=controlplane_selector,json=controlplaneSelector,proto3" json:"controlplane_selector,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	WorkerSelector       map[string]string      `protobuf:"bytes,11,rep,name=worker_selector,json=workerSelector,proto3" json:"worker_selector,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	K8SLabelSync         *K8SLabelSyncConfig    `protobuf:"bytes,12,opt,name=k8s_label_sync,json=k8sLabelSync,proto3" json:"k8s_label_sync,omitempty"`
-	AutoHostnameConfig   bool                   `protobuf:"varint,13,opt,name=auto_hostname_config,json=autoHostnameConfig,proto3" json:"auto_hostname_config,omitempty"`
+	AutoHostnameConfig   *bool                  `protobuf:"varint,13,opt,name=auto_hostname_config,json=autoHostnameConfig,proto3,oneof" json:"auto_hostname_config,omitempty"`
 	ReconcilePolicy      string                 `protobuf:"bytes,14,opt,name=reconcile_policy,json=reconcilePolicy,proto3" json:"reconcile_policy,omitempty"`
 	Force                bool                   `protobuf:"varint,15,opt,name=force,proto3" json:"force,omitempty"`
 	unknownFields        protoimpl.UnknownFields
@@ -950,8 +950,8 @@ func (x *UpdateClusterRequest) GetK8SLabelSync() *K8SLabelSyncConfig {
 }
 
 func (x *UpdateClusterRequest) GetAutoHostnameConfig() bool {
-	if x != nil {
-		return x.AutoHostnameConfig
+	if x != nil && x.AutoHostnameConfig != nil {
+		return *x.AutoHostnameConfig
 	}
 	return false
 }
@@ -1017,6 +1017,7 @@ func (x *UpdateClusterResponse) GetCluster() *Cluster {
 type DeleteClusterRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Force         bool                   `protobuf:"varint,2,opt,name=force,proto3" json:"force,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1056,6 +1057,13 @@ func (x *DeleteClusterRequest) GetId() string {
 		return x.Id
 	}
 	return ""
+}
+
+func (x *DeleteClusterRequest) GetForce() bool {
+	if x != nil {
+		return x.Force
+	}
+	return false
 }
 
 type DeleteClusterResponse struct {
@@ -1505,7 +1513,7 @@ const file_sigils_v1_cluster_proto_rawDesc = "" +
 	"\acluster\x18\x01 \x01(\v2\x12.sigils.v1.ClusterR\acluster\"\x15\n" +
 	"\x13ListClustersRequest\"F\n" +
 	"\x14ListClustersResponse\x12.\n" +
-	"\bclusters\x18\x01 \x03(\v2\x12.sigils.v1.ClusterR\bclusters\"\xf9\x06\n" +
+	"\bclusters\x18\x01 \x03(\v2\x12.sigils.v1.ClusterR\bclusters\"\x97\a\n" +
 	"\x14UpdateClusterRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
@@ -1519,8 +1527,8 @@ const file_sigils_v1_cluster_proto_rawDesc = "" +
 	"\x15controlplane_selector\x18\n" +
 	" \x03(\v29.sigils.v1.UpdateClusterRequest.ControlplaneSelectorEntryR\x14controlplaneSelector\x12\\\n" +
 	"\x0fworker_selector\x18\v \x03(\v23.sigils.v1.UpdateClusterRequest.WorkerSelectorEntryR\x0eworkerSelector\x12C\n" +
-	"\x0ek8s_label_sync\x18\f \x01(\v2\x1d.sigils.v1.K8sLabelSyncConfigR\fk8sLabelSync\x120\n" +
-	"\x14auto_hostname_config\x18\r \x01(\bR\x12autoHostnameConfig\x12)\n" +
+	"\x0ek8s_label_sync\x18\f \x01(\v2\x1d.sigils.v1.K8sLabelSyncConfigR\fk8sLabelSync\x125\n" +
+	"\x14auto_hostname_config\x18\r \x01(\bH\x00R\x12autoHostnameConfig\x88\x01\x01\x12)\n" +
 	"\x10reconcile_policy\x18\x0e \x01(\tR\x0freconcilePolicy\x12\x14\n" +
 	"\x05force\x18\x0f \x01(\bR\x05force\x1aG\n" +
 	"\x19ControlplaneSelectorEntry\x12\x10\n" +
@@ -1528,11 +1536,13 @@ const file_sigils_v1_cluster_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
 	"\x13WorkerSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"E\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x17\n" +
+	"\x15_auto_hostname_config\"E\n" +
 	"\x15UpdateClusterResponse\x12,\n" +
-	"\acluster\x18\x01 \x01(\v2\x12.sigils.v1.ClusterR\acluster\"&\n" +
+	"\acluster\x18\x01 \x01(\v2\x12.sigils.v1.ClusterR\acluster\"<\n" +
 	"\x14DeleteClusterRequest\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\"\x17\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
+	"\x05force\x18\x02 \x01(\bR\x05force\"\x17\n" +
 	"\x15DeleteClusterResponse\";\n" +
 	"\x1aListClusterMachinesRequest\x12\x1d\n" +
 	"\n" +
@@ -1676,6 +1686,7 @@ func file_sigils_v1_cluster_proto_init() {
 		return
 	}
 	file_sigils_v1_machine_proto_init()
+	file_sigils_v1_cluster_proto_msgTypes[10].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
