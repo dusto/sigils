@@ -645,36 +645,55 @@ func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Reque
 	sort.Slice(cpMachines, func(i, j int) bool { return cpMachines[i].Name < cpMachines[j].Name })
 
 	domainKind := strings.TrimSpace(req.Msg.GetFailureDomainKind())
-	resolveDomain := func(m *store.Machine) string {
+	type resolvedDomain struct {
+		id    string
+		label string
+	}
+	resolveDomain := func(m *store.Machine) resolvedDomain {
 		if domainKind != "" && m.TopologyNodeID != nil && *m.TopologyNodeID != "" {
 			if anc, aErr := inventory.Ancestors(ctx, h.store, *m.TopologyNodeID); aErr == nil {
+				parts := make([]string, 0, len(anc))
 				for _, n := range anc {
+					parts = append(parts, n.Kind+":"+n.Name)
 					if n.Kind == domainKind {
-						return n.Name
+						// Key by topology node ID so identically named nodes under different
+						// sites/ancestors NEVER merge into the same failure-domain wave.
+						return resolvedDomain{
+							id:    n.ID,
+							label: strings.Join(parts, "/"),
+						}
 					}
 				}
 			}
 		}
-		return "default"
+		return resolvedDomain{id: "default", label: "default"}
 	}
 
-	workerDomains := make(map[string]string, len(workerMachines))
+	workerDomains := make(map[string]resolvedDomain, len(workerMachines))
 	waveGroups := make(map[string][]*store.Machine)
+	waveLabels := make(map[string]string)
 	for _, w := range workerMachines {
 		dom := resolveDomain(w)
 		workerDomains[w.ID] = dom
-		waveGroups[dom] = append(waveGroups[dom], w)
+		waveGroups[dom.id] = append(waveGroups[dom.id], w)
+		waveLabels[dom.id] = dom.label
 	}
-	domainNames := make([]string, 0, len(waveGroups))
-	for d := range waveGroups {
-		domainNames = append(domainNames, d)
+	domainIDs := make([]string, 0, len(waveGroups))
+	for id := range waveGroups {
+		domainIDs = append(domainIDs, id)
 	}
-	sort.Strings(domainNames)
+	sort.Slice(domainIDs, func(i, j int) bool {
+		li, lj := waveLabels[domainIDs[i]], waveLabels[domainIDs[j]]
+		if li != lj {
+			return li < lj
+		}
+		return domainIDs[i] < domainIDs[j]
+	})
 
 	orderedWorkers := make([]*store.Machine, 0, len(workerMachines))
-	upgradeWaves := make([]map[string]any, 0, len(domainNames))
-	for _, dom := range domainNames {
-		group := waveGroups[dom]
+	upgradeWaves := make([]map[string]any, 0, len(domainIDs))
+	for _, domID := range domainIDs {
+		group := waveGroups[domID]
 		sort.Slice(group, func(i, j int) bool { return group[i].Name < group[j].Name })
 		waveIDs := make([]string, 0, len(group))
 		for _, w := range group {
@@ -682,7 +701,8 @@ func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Reque
 			waveIDs = append(waveIDs, w.ID)
 		}
 		upgradeWaves = append(upgradeWaves, map[string]any{
-			"domain":      dom,
+			"domain_id":   domID,
+			"domain":      waveLabels[domID],
 			"machine_ids": waveIDs,
 		})
 	}
@@ -698,17 +718,18 @@ func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Reque
 		if rErr != nil {
 			return nil, toConnectErr(rErr)
 		}
-		dom := workerDomains[m.ID]
-		if dom == "" {
+		dom, ok := workerDomains[m.ID]
+		if !ok {
 			dom = resolveDomain(m)
 		}
 		upgradeTargets[m.ID] = map[string]any{
-			"installer_image": resolved.InstallerImage,
-			"schematic_id":    resolved.SchematicID,
-			"target_version":  req.Msg.GetTargetTalosVersion(),
-			"role":            m.Role,
-			"name":            m.Name,
-			"failure_domain":  dom,
+			"installer_image":   resolved.InstallerImage,
+			"schematic_id":      resolved.SchematicID,
+			"target_version":    req.Msg.GetTargetTalosVersion(),
+			"role":              m.Role,
+			"name":              m.Name,
+			"failure_domain":    dom.label,
+			"failure_domain_id": dom.id,
 		}
 	}
 	progress := initOpProgress(ids, req.Msg.GetDryRun())

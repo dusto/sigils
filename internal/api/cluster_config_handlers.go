@@ -672,11 +672,27 @@ func (h *ConfigHandler) RenderBootstrapConfig(ctx context.Context, req *connect.
 			return nil, toConnectErr(err)
 		}
 		targetMachine = m
-		if clusterID == "" && m.ClusterID != nil {
-			clusterID = *m.ClusterID
+		if m.ClusterID != nil && *m.ClusterID != "" {
+			if clusterID == "" {
+				clusterID = *m.ClusterID
+			} else if clusterID != *m.ClusterID {
+				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("machine %q belongs to cluster %q, which does not match requested cluster_id %q", m.Name, *m.ClusterID, clusterID))
+			}
 		}
-		if role == "" {
-			role = m.Role
+		if m.Role != "" {
+			if role == "" {
+				role = m.Role
+			} else if role != m.Role {
+				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("machine %q has role %q, which does not match requested bootstrap role %q", m.Name, m.Role, role))
+			}
+		}
+		if req.Msg.GetMarkBootstrapApplied() {
+			if m.ClusterID == nil || *m.ClusterID == "" {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %q is not assigned to a cluster and cannot be marked bootstrap_applied", m.Name))
+			}
+			if m.Role == "" {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %q has no assigned role and cannot be marked bootstrap_applied", m.Name))
+			}
 		}
 		if topologyNodeID == "" && m.TopologyNodeID != nil {
 			topologyNodeID = *m.TopologyNodeID

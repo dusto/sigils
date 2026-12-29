@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -692,7 +693,21 @@ func TestRenderBootstrapConfigPreviewDoesNotMutateSyncStatusUnlessOptedIn(t *tes
 		t.Fatalf("preview RenderBootstrapConfig prematurely mutated sync_status to %q", afterPreview.Msg.GetMachine().GetSyncStatus())
 	}
 
-	// Explicit mark_bootstrap_applied=true transitions pending_bootstrap -> bootstrap_applied.
+	// Mismatched role (confirming controlplane bootstrap config against a worker machine) MUST fail!
+	if _, err := configs.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{
+		ClusterId:            cResp.Msg.GetCluster().GetId(),
+		Role:                 "controlplane",
+		MachineId:            mID,
+		MarkBootstrapApplied: true,
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument for mismatched bootstrap role confirmation, got %v", err)
+	}
+	afterMismatch, _ := machines.GetMachine(ctx, connect.NewRequest(&sigilsv1.GetMachineRequest{Id: mID}))
+	if afterMismatch.Msg.GetMachine().GetSyncStatus() != "pending_bootstrap" {
+		t.Fatalf("mismatched role confirmation mutated sync_status to %q", afterMismatch.Msg.GetMachine().GetSyncStatus())
+	}
+
+	// Explicit mark_bootstrap_applied=true with matching role transitions pending_bootstrap -> bootstrap_applied.
 	if _, err := configs.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{
 		ClusterId:            cResp.Msg.GetCluster().GetId(),
 		Role:                 "worker",
@@ -704,5 +719,67 @@ func TestRenderBootstrapConfigPreviewDoesNotMutateSyncStatusUnlessOptedIn(t *tes
 	afterApply, _ := machines.GetMachine(ctx, connect.NewRequest(&sigilsv1.GetMachineRequest{Id: mID}))
 	if afterApply.Msg.GetMachine().GetSyncStatus() != "bootstrap_applied" {
 		t.Fatalf("expected bootstrap_applied when mark_bootstrap_applied=true, got %q", afterApply.Msg.GetMachine().GetSyncStatus())
+	}
+}
+
+func TestUpgradeTalosGroupsIdenticallyNamedFailureDomainsAcrossSitesSeparately(t *testing.T) {
+	ctx := context.Background()
+	_, _, srv, _ := newTestControlPlane(t, nil)
+
+	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+	ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+	cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "multi-site",
+		Endpoint:          "https://multi-site.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"env": "prod"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	// Two distinct sites each containing a cab-pair named "pair-01".
+	if _, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:              "dc1-w1",
+		ManagementAddress: "10.1.0.1",
+		TopologyPath:      "site:dc1/cab-pair:pair-01/cabinet:cab-a",
+		ManualLabels:      map[string]string{"env": "prod"},
+	})); err != nil {
+		t.Fatalf("CreateMachine dc1-w1: %v", err)
+	}
+	if _, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:              "dc2-w1",
+		ManagementAddress: "10.2.0.1",
+		TopologyPath:      "site:dc2/cab-pair:pair-01/cabinet:cab-a",
+		ManualLabels:      map[string]string{"env": "prod"},
+	})); err != nil {
+		t.Fatalf("CreateMachine dc2-w1: %v", err)
+	}
+
+	upgResp, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
+		ClusterId:          cResp.Msg.GetCluster().GetId(),
+		TargetTalosVersion: "v1.15.0",
+		FailureDomainKind:  "cab-pair",
+	}))
+	if err != nil {
+		t.Fatalf("UpgradeTalos: %v", err)
+	}
+	var prog map[string]any
+	if err := json.Unmarshal([]byte(upgResp.Msg.GetOperation().GetProgressJson()), &prog); err != nil {
+		t.Fatalf("unmarshal progress: %v", err)
+	}
+	waves, _ := prog["upgrade_waves"].([]any)
+	if len(waves) != 2 {
+		t.Fatalf("expected 2 separate failure-domain waves for dc1/pair-01 and dc2/pair-01, got %d: %+v", len(waves), waves)
+	}
+	w0, _ := waves[0].(map[string]any)
+	w1, _ := waves[1].(map[string]any)
+	if w0["domain_id"] == "" || w1["domain_id"] == "" || w0["domain_id"] == w1["domain_id"] {
+		t.Fatalf("expected distinct topology node domain_ids for waves, got %+v and %+v", w0, w1)
+	}
+	if w0["domain"] != "site:dc1/cab-pair:pair-01" || w1["domain"] != "site:dc2/cab-pair:pair-01" {
+		t.Fatalf("unexpected wave labels: %+v and %+v", w0["domain"], w1["domain"])
 	}
 }
