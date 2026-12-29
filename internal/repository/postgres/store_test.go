@@ -2,8 +2,12 @@ package postgres
 
 import (
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
@@ -114,4 +118,23 @@ func TestHardenPoolConfigPreventsPlaintextFallback(t *testing.T) {
 			t.Fatalf("expected explicit AllowInsecurePlaintext without PQCOnly/TLS to succeed: %v", err)
 		}
 	})
+}
+
+func TestPostgresTxIsolationAndRetryClassification(t *testing.T) {
+	opts := postgresTxOptions()
+	if opts.IsoLevel != pgx.Serializable {
+		t.Fatalf("expected pgx.Serializable transaction isolation, got %q", opts.IsoLevel)
+	}
+	if !isRetryableTxErr(&pgconn.PgError{Code: "40001"}) {
+		t.Fatalf("expected SQLSTATE 40001 (serialization_failure) to be retryable")
+	}
+	if !isRetryableTxErr(fmt.Errorf("wrapped: %w", &pgconn.PgError{Code: "40P01"})) {
+		t.Fatalf("expected wrapped SQLSTATE 40P01 (deadlock_detected) to be retryable")
+	}
+	if isRetryableTxErr(&pgconn.PgError{Code: "23505"}) {
+		t.Fatalf("expected unique violation 23505 NOT to be retryable")
+	}
+	if isRetryableTxErr(errors.New("plain error")) {
+		t.Fatalf("expected plain error NOT to be retryable")
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/repository/postgres"
 	"github.com/dusto/sigils/internal/repository/sqlite"
 	"github.com/dusto/sigils/internal/store"
@@ -325,6 +326,114 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) store.Store
 		afterK8s, _ := s.GetCluster(ctx, c.ID)
 		if afterK8s.KubernetesVersion != "v1.33.1" || afterK8s.TalosVersion != winnerVer {
 			t.Fatalf("unexpected cluster state after k8s CAS: %+v", afterK8s)
+		}
+	})
+
+	t.Run("ConcurrentMembershipAndSelectorWriteSkewRejected", func(t *testing.T) {
+		s := newStore(t)
+		defer func() { _ = s.Close() }()
+
+		cA := &store.Cluster{
+			Name:              "cluster-a",
+			Endpoint:          "https://a.k8s.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"role": "worker", "zone": "a"},
+			SecretsBundleEnc:  []byte("enc"),
+			SecretsNonce:      []byte("nonce"),
+			SecretsKeyID:      "k1",
+		}
+		cB := &store.Cluster{
+			Name:              "cluster-b",
+			Endpoint:          "https://b.k8s.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"role": "worker", "zone": "b"},
+			SecretsBundleEnc:  []byte("enc"),
+			SecretsNonce:      []byte("nonce"),
+			SecretsKeyID:      "k1",
+		}
+		if err := s.CreateCluster(ctx, cA); err != nil {
+			t.Fatalf("CreateCluster A: %v", err)
+		}
+		if err := s.CreateCluster(ctx, cB); err != nil {
+			t.Fatalf("CreateCluster B: %v", err)
+		}
+		m := &store.Machine{
+			Name:         "skew-node",
+			ManualLabels: map[string]string{"role": "worker"},
+		}
+		if err := s.CreateMachine(ctx, m); err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+
+		// Two concurrent transactions that would both pass under READ COMMITTED:
+		// Tx1 gives skew-node zone=a + tier=edge (matches only cluster-a before Tx2 commits).
+		// Tx2 changes cluster-b's worker_selector to tier=edge (matches no machines before Tx1 commits).
+		// Under serialized/SERIALIZABLE transactions, exactly one must win and the other must fail with ErrSelectorConflict.
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- s.WithTx(ctx, func(tx store.Store) error {
+				cur, err := tx.GetMachine(ctx, m.ID)
+				if err != nil {
+					return err
+				}
+				if cur.ManualLabels == nil {
+					cur.ManualLabels = map[string]string{}
+				}
+				cur.ManualLabels["zone"] = "a"
+				cur.ManualLabels["tier"] = "edge"
+				if err := tx.UpdateMachine(ctx, cur); err != nil {
+					return err
+				}
+				return inventory.ReconcileMachineMembership(ctx, tx, cur, false)
+			})
+		}()
+
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- s.WithTx(ctx, func(tx store.Store) error {
+				cur, err := tx.GetCluster(ctx, cB.ID)
+				if err != nil {
+					return err
+				}
+				cur.WorkerSelector = map[string]string{"tier": "edge"}
+				if err := tx.UpdateCluster(ctx, cur); err != nil {
+					return err
+				}
+				return inventory.ReconcileClusterSelectors(ctx, tx, false)
+			})
+		}()
+
+		close(start)
+		wg.Wait()
+		close(errs)
+
+		var okCount, conflictCount int
+		for err := range errs {
+			switch {
+			case err == nil:
+				okCount++
+			case errors.Is(err, store.ErrSelectorConflict):
+				conflictCount++
+			default:
+				t.Fatalf("unexpected concurrent error: %v", err)
+			}
+		}
+		if okCount != 1 || conflictCount != 1 {
+			t.Fatalf("expected 1 winner and 1 ErrSelectorConflict, got winners=%d conflicts=%d", okCount, conflictCount)
+		}
+		if err := s.WithTx(ctx, func(tx store.Store) error {
+			return inventory.ReconcileClusterSelectors(ctx, tx, false)
+		}); err != nil {
+			t.Fatalf("post-race invariant broken: %v", err)
 		}
 	})
 }

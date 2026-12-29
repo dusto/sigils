@@ -245,28 +245,76 @@ func (s *Store) Close() error {
 	return nil
 }
 
-// WithTx implements store.Store.
+const postgresTxMaxRetries = 5
+
+func postgresTxOptions() pgx.TxOptions {
+	// Serializable isolation prevents write-skew across concurrent cluster selector
+	// and machine/topology/pool label updates (S-0005 R1, R2).
+	return pgx.TxOptions{IsoLevel: pgx.Serializable}
+}
+
+func isRetryableTxErr(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		// 40001: serialization_failure, 40P01: deadlock_detected.
+		return pgErr.Code == "40001" || pgErr.Code == "40P01"
+	}
+	return false
+}
+
+// WithTx implements store.Store using SERIALIZABLE isolation with bounded retry on
+// transient PostgreSQL serialization/deadlock conflicts (SQLSTATE 40001/40P01).
 func (s *Store) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
 	if s.tx != nil {
 		return fn(s)
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin postgres tx: %w", err)
+	var lastErr error
+	for attempt := range postgresTxMaxRetries {
+		tx, err := s.pool.BeginTx(ctx, postgresTxOptions())
+		if err != nil {
+			return fmt.Errorf("begin postgres tx: %w", err)
+		}
+		txStore := &Store{
+			pool: s.pool,
+			tx:   tx,
+			q:    sqlcgen.New(tx),
+		}
+		if err := fn(txStore); err != nil {
+			_ = tx.Rollback(ctx)
+			if isRetryableTxErr(err) && attempt+1 < postgresTxMaxRetries {
+				lastErr = err
+				if waitErr := waitRetryBackoff(ctx, attempt); waitErr != nil {
+					return waitErr
+				}
+				continue
+			}
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			if isRetryableTxErr(err) && attempt+1 < postgresTxMaxRetries {
+				lastErr = err
+				if waitErr := waitRetryBackoff(ctx, attempt); waitErr != nil {
+					return waitErr
+				}
+				continue
+			}
+			return fmt.Errorf("commit postgres tx: %w", err)
+		}
+		return nil
 	}
-	txStore := &Store{
-		pool: s.pool,
-		tx:   tx,
-		q:    sqlcgen.New(tx),
+	return fmt.Errorf("postgres tx serialization conflict after %d attempts: %w", postgresTxMaxRetries, lastErr)
+}
+
+func waitRetryBackoff(ctx context.Context, attempt int) error {
+	delay := time.Duration(attempt+1) * 10 * time.Millisecond
+	t := time.NewTimer(delay)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
-	if err := fn(txStore); err != nil {
-		_ = tx.Rollback(ctx)
-		return err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit postgres tx: %w", err)
-	}
-	return nil
 }
 
 // --- Topology ---
