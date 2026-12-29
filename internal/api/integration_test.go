@@ -132,9 +132,10 @@ func TestConnectRPCPluginsStateMigrationAndBootDisabledByDefault(t *testing.T) {
 
 	// Verify server.New keeps Boot HTTP disabled by default (S-0003 R2).
 	if _, err := server.New(server.Config{
-		ControlPlaneAddr: "127.0.0.1:0",
-		MetricsAddr:      "127.0.0.1:0",
-		H2C:              true,
+		ControlPlaneAddr:             "127.0.0.1:0",
+		MetricsAddr:                  "127.0.0.1:0",
+		H2C:                          true,
+		AllowUnauthenticatedForTests: true,
 	}, stA, svcsA, talos.NewEngine(stA, kmA)); err != nil {
 		t.Fatalf("server.New default config: %v", err)
 	}

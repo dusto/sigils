@@ -108,8 +108,9 @@ func TestProductionTLSNegotiatesHTTP2AndServesNativeGRPC(t *testing.T) {
 
 	var bgStarted atomic.Bool
 	srv, err := New(Config{
-		ControlPlaneAddr: rpcAddr,
-		MetricsAddr:      metAddr,
+		ControlPlaneAddr:             rpcAddr,
+		MetricsAddr:                  metAddr,
+		AllowUnauthenticatedForTests: true,
 		TLS: &sigilscrypto.TLSOptions{
 			CertFile: certFile,
 			KeyFile:  keyFile,

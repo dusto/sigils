@@ -24,17 +24,18 @@ import (
 
 // Config configures the Sigils multi-listener server (ConnectRPC :9090, optional Boot HTTP, Metrics :9001).
 type Config struct {
-	ControlPlaneAddr string
-	MetricsAddr      string
-	TLS              *sigilscrypto.TLSOptions
-	H2C              bool
-	BootHTTP         boothttp.Options
-	ShutdownTimeout  time.Duration
-	Logger           *slog.Logger
-	Registry         *prometheus.Registry
-	HTTPMiddleware   func(http.Handler) http.Handler
-	HandlerOpts      []connect.HandlerOption
-	BackgroundTasks  []func(ctx context.Context) error
+	ControlPlaneAddr             string
+	MetricsAddr                  string
+	TLS                          *sigilscrypto.TLSOptions
+	H2C                          bool
+	BootHTTP                     boothttp.Options
+	ShutdownTimeout              time.Duration
+	Logger                       *slog.Logger
+	Registry                     *prometheus.Registry
+	HTTPMiddleware               func(http.Handler) http.Handler
+	HandlerOpts                  []connect.HandlerOption
+	BackgroundTasks              []func(ctx context.Context) error
+	AllowUnauthenticatedForTests bool
 }
 
 // Server coordinates ConnectRPC, optional Boot HTTP (disabled by default), and Metrics listeners with graceful shutdown.
@@ -84,6 +85,9 @@ func New(cfg Config, s store.Store, svcs *api.Services, talosEng *talos.Engine) 
 	}
 	if tlsCfg == nil && !cfg.H2C {
 		return nil, errors.New("TLS certificate and key are required unless explicit --h2c or --bootstrap mode is enabled")
+	}
+	if len(cfg.HandlerOpts) == 0 && !cfg.AllowUnauthenticatedForTests {
+		return nil, errors.New("authentication/RBAC/audit interceptor is required on the control plane")
 	}
 
 	var rpcHandler http.Handler = api.NewMux(svcs, cfg.HandlerOpts...)

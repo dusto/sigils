@@ -46,8 +46,13 @@ func TestServerFailClosedTLSSelection(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "explicit H2C without partial TLS succeeds",
+			name:    "explicit H2C without auth interceptor fails closed",
 			cfg:     Config{H2C: true},
+			wantErr: true,
+		},
+		{
+			name:    "explicit H2C with test opt-in succeeds",
+			cfg:     Config{H2C: true, AllowUnauthenticatedForTests: true},
 			wantErr: false,
 		},
 	}

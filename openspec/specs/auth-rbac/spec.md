@@ -1,4 +1,6 @@
-## ADDED Requirements
+# Specification: auth-rbac
+
+## Requirements
 
 ### Requirement: Pluggable configurable multi-backend authentication
 The system SHALL authenticate every control-plane RPC (except health/reflection and
@@ -37,3 +39,7 @@ service identities. (Constrained by: `S-0008 R3`, `S-0009 R1`)
 #### Scenario: Scoped executor denied cluster deletion
 - **WHEN** an identity granted only `executor-worker` permissions calls `ClusterService.DeleteCluster` or `StateService.ExportState`
 - **THEN** the control plane rejects the request with `CodePermissionDenied`
+
+#### Scenario: Read-only viewer denied mutating bootstrap confirmation
+- **WHEN** an identity granted only `viewer` permissions calls `ConfigService.RenderBootstrapConfig` with `mark_bootstrap_applied = true`
+- **THEN** the control plane rejects the request with `CodePermissionDenied` and records a denied audit event, while preview calls (`mark_bootstrap_applied = false`) remain permitted with secrets redacted

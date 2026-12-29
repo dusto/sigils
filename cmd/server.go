@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/dusto/sigils/internal/api"
+	"github.com/dusto/sigils/internal/auth"
 	"github.com/dusto/sigils/internal/boothttp"
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
 	"github.com/dusto/sigils/internal/inventory"
@@ -73,11 +74,14 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry) *cobra.Com
 			}
 
 			talosEng := talos.NewEngine(st, km)
+			authz := auth.NewAuthorizer(st, nil)
 			svcs := api.NewServices(api.Dependencies{
 				Store:       st,
 				KeyManager:  km,
 				CELEngine:   celEng,
 				TalosEngine: talosEng,
+				AuthHandler: api.NewAuthHandler(st),
+				CredHandler: api.NewCredentialHandler(st, km, nil, authz, nil),
 			})
 
 			if (tlsCert != "") != (tlsKey != "") {
