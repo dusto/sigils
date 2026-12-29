@@ -1,26 +1,19 @@
 version: "2"
 sql:
   - engine: "sqlite"
-    queries: "query.sql"
-    schema: "schema.sql"
+    queries: "internal/repository/sqlite/queries.sql"
+    schema: "migrations/sqlite"
     gen:
       go:
-        package: "repository"
-        out: "internal/repository"
-        overrides:
-          - column: "*.uuid"
-            go_type:
-              import: "github.com/google/uuid"
-              type: "UUID"
-          - column: "*.cluster_uuid"
-            go_type:
-              import: "github.com/google/uuid"
-              type: "UUID"
-          - column: "*.host_uuid"
-            go_type:
-              import: "github.com/google/uuid"
-              type: "UUID"
-          - column: "cview.configs"
-            go_type:
-              type: "Config"
-              slice: true
+        package: "sqlcgen"
+        out: "internal/repository/sqlite/sqlcgen"
+        emit_empty_slices: true
+  - engine: "postgresql"
+    queries: "internal/repository/postgres/queries.sql"
+    schema: "migrations/postgres"
+    gen:
+      go:
+        package: "sqlcgen"
+        out: "internal/repository/postgres/sqlcgen"
+        sql_package: "pgx/v5"
+        emit_empty_slices: true

@@ -1,0 +1,1 @@
+ALTER TABLE machines ADD COLUMN IF NOT EXISTS applying_owner TEXT NOT NULL DEFAULT '';

@@ -1,0 +1,284 @@
+-- name: InsertTopologyNode :exec
+INSERT INTO topology_nodes (id, kind, name, parent_id, labels_json, metadata_json, source, external_id, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetTopologyNode :one
+SELECT id, kind, name, parent_id, labels_json, metadata_json, source, external_id, created_at, updated_at
+FROM topology_nodes WHERE id = ?;
+
+-- name: FindTopologyNodeByParent :one
+SELECT id, kind, name, parent_id, labels_json, metadata_json, source, external_id, created_at, updated_at
+FROM topology_nodes WHERE parent_id = ? AND kind = ? AND name = ?;
+
+-- name: FindRootTopologyNode :one
+SELECT id, kind, name, parent_id, labels_json, metadata_json, source, external_id, created_at, updated_at
+FROM topology_nodes WHERE parent_id IS NULL AND kind = ? AND name = ?;
+
+-- name: ListTopologyNodes :many
+SELECT id, kind, name, parent_id, labels_json, metadata_json, source, external_id, created_at, updated_at
+FROM topology_nodes ORDER BY kind, name;
+
+-- name: UpdateTopologyNode :execrows
+UPDATE topology_nodes
+SET kind = ?, name = ?, parent_id = ?, labels_json = ?, metadata_json = ?, source = ?, external_id = ?, updated_at = ?
+WHERE id = ?;
+
+-- name: DeleteTopologyNode :execrows
+DELETE FROM topology_nodes WHERE id = ?;
+
+-- name: InsertCluster :exec
+INSERT INTO clusters (
+    id, name, endpoint, talos_version, kubernetes_version, installer_registry, default_schematic_id,
+    gen_options_json, kubeconfig_auth_json, controlplane_selector_json, worker_selector_json,
+    k8s_label_sync_json, auto_hostname_config, reconcile_policy,
+    secrets_bundle_enc, secrets_nonce, secrets_key_id, revision, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetCluster :one
+SELECT * FROM clusters WHERE id = ?;
+
+-- name: GetClusterByName :one
+SELECT * FROM clusters WHERE name = ?;
+
+-- name: ListClusters :many
+SELECT * FROM clusters ORDER BY name;
+
+-- name: UpdateCluster :execrows
+UPDATE clusters SET
+    name = ?, endpoint = ?, talos_version = ?, kubernetes_version = ?, installer_registry = ?,
+    default_schematic_id = ?, gen_options_json = ?, kubeconfig_auth_json = ?,
+    controlplane_selector_json = ?, worker_selector_json = ?, k8s_label_sync_json = ?,
+    auto_hostname_config = ?, reconcile_policy = ?, secrets_bundle_enc = ?, secrets_nonce = ?,
+    secrets_key_id = ?, revision = ?, updated_at = ?
+WHERE id = ?;
+
+-- name: DeleteCluster :execrows
+DELETE FROM clusters WHERE id = ?;
+
+-- name: InsertMachinePool :exec
+INSERT INTO machine_pools (
+    id, name, cluster_id, role, provider_type, topology_node_id, labels_json, schematic_id,
+    bootstrap_token_hash, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetMachinePool :one
+SELECT * FROM machine_pools WHERE id = ?;
+
+-- name: GetMachinePoolByName :one
+SELECT * FROM machine_pools WHERE name = ?;
+
+-- name: ListMachinePools :many
+SELECT * FROM machine_pools ORDER BY name;
+
+-- name: UpdateMachinePool :execrows
+UPDATE machine_pools SET
+    name = ?, cluster_id = ?, role = ?, provider_type = ?, topology_node_id = ?,
+    labels_json = ?, schematic_id = ?, bootstrap_token_hash = ?, updated_at = ?
+WHERE id = ?;
+
+-- name: DeleteMachinePool :execrows
+DELETE FROM machine_pools WHERE id = ?;
+
+-- name: InsertMachine :exec
+INSERT INTO machines (
+    id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role,
+    management_address, facts_json, auto_labels_json, manual_labels_json, managed_by,
+    owner_ref, cluster_locked, provisioning_state, sync_status, applying_owner, desired_config_hash,
+    applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id,
+    last_enriched_at, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetMachine :one
+SELECT * FROM machines WHERE id = ?;
+
+-- name: GetMachineByName :one
+SELECT * FROM machines WHERE name = ?;
+
+-- name: FindMachineByIdentifier :one
+SELECT m.* FROM machines m
+JOIN machine_identifiers mi ON mi.machine_id = m.id
+WHERE mi.kind = ? AND mi.value = ?;
+
+-- name: ListMachines :many
+SELECT * FROM machines ORDER BY name;
+
+-- name: UpdateMachine :execrows
+UPDATE machines SET
+    name = ?, fqdn = ?, provider_type = ?, topology_node_id = ?, pool_id = ?, cluster_id = ?, role = ?,
+    management_address = ?, facts_json = ?, auto_labels_json = ?, manual_labels_json = ?, managed_by = ?,
+    owner_ref = ?, cluster_locked = ?, provisioning_state = ?, sync_status = ?, applying_owner = ?, desired_config_hash = ?,
+    applied_config_hash = ?, observed_talos_version = ?, observed_k8s_version = ?, observed_schematic_id = ?,
+    last_enriched_at = ?, updated_at = ?
+WHERE id = ?;
+
+-- name: DeleteMachine :execrows
+DELETE FROM machines WHERE id = ?;
+
+-- name: DeleteMachineIdentifiers :exec
+DELETE FROM machine_identifiers WHERE machine_id = ?;
+
+-- name: InsertMachineIdentifier :exec
+INSERT INTO machine_identifiers (machine_id, kind, value) VALUES (?, ?, ?);
+
+-- name: ListMachineIdentifiers :many
+SELECT machine_id, kind, value FROM machine_identifiers WHERE machine_id = ? ORDER BY kind, value;
+
+-- name: DeleteMachineTopologyLinks :exec
+DELETE FROM machine_topology_links WHERE machine_id = ?;
+
+-- name: InsertMachineTopologyLink :exec
+INSERT INTO machine_topology_links (machine_id, topology_node_id, priority) VALUES (?, ?, ?);
+
+-- name: ListMachineTopologyLinks :many
+SELECT machine_id, topology_node_id, priority FROM machine_topology_links WHERE machine_id = ? ORDER BY priority ASC, topology_node_id ASC;
+
+-- name: InsertLabelRule :exec
+INSERT INTO label_rules (id, name, description, expression, priority, enabled, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetLabelRule :one
+SELECT * FROM label_rules WHERE id = ?;
+
+-- name: ListLabelRules :many
+SELECT * FROM label_rules ORDER BY priority ASC, name ASC;
+
+-- name: UpdateLabelRule :execrows
+UPDATE label_rules SET name = ?, description = ?, expression = ?, priority = ?, enabled = ?, updated_at = ? WHERE id = ?;
+
+-- name: DeleteLabelRule :execrows
+DELETE FROM label_rules WHERE id = ?;
+
+-- name: InsertPatch :exec
+INSERT INTO patches (id, name, description, format, render_mode, stage, content, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetPatch :one
+SELECT * FROM patches WHERE id = ?;
+
+-- name: GetPatchByName :one
+SELECT * FROM patches WHERE name = ?;
+
+-- name: ListPatches :many
+SELECT * FROM patches ORDER BY name ASC;
+
+-- name: UpdatePatch :execrows
+UPDATE patches SET name = ?, description = ?, format = ?, render_mode = ?, stage = ?, content = ?, updated_at = ? WHERE id = ?;
+
+-- name: DeletePatch :execrows
+DELETE FROM patches WHERE id = ?;
+
+-- name: InsertPatchBinding :exec
+INSERT INTO patch_bindings (
+    id, patch_id, scope_kind, cluster_id, topology_node_id, include_descendants,
+    selector_json, pool_id, machine_id, target_role, priority, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetPatchBinding :one
+SELECT * FROM patch_bindings WHERE id = ?;
+
+-- name: ListPatchBindings :many
+SELECT * FROM patch_bindings ORDER BY priority ASC, id ASC;
+
+-- name: UpdatePatchBinding :execrows
+UPDATE patch_bindings SET
+    patch_id = ?, scope_kind = ?, cluster_id = ?, topology_node_id = ?, include_descendants = ?,
+    selector_json = ?, pool_id = ?, machine_id = ?, target_role = ?, priority = ?, updated_at = ?
+WHERE id = ?;
+
+-- name: DeletePatchBinding :execrows
+DELETE FROM patch_bindings WHERE id = ?;
+
+-- name: InsertSchematicRule :exec
+INSERT INTO schematic_rules (
+    id, name, description, scope_kind, cluster_id, topology_node_id,
+    selector_json, pool_id, machine_id, schematic_id, priority, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetSchematicRule :one
+SELECT * FROM schematic_rules WHERE id = ?;
+
+-- name: ListSchematicRules :many
+SELECT * FROM schematic_rules ORDER BY priority ASC, name ASC;
+
+-- name: UpdateSchematicRule :execrows
+UPDATE schematic_rules SET
+    name = ?, description = ?, scope_kind = ?, cluster_id = ?, topology_node_id = ?,
+    selector_json = ?, pool_id = ?, machine_id = ?, schematic_id = ?, priority = ?, updated_at = ?
+WHERE id = ?;
+
+-- name: DeleteSchematicRule :execrows
+DELETE FROM schematic_rules WHERE id = ?;
+
+-- name: InsertOperation :exec
+INSERT INTO operations (
+    id, kind, cluster_id, machine_ids_json, desired_config_hash, apply_mode, status,
+    external_execution_id, external_run_id, target_version, failure_domain_kind,
+    payload_json, progress_json, error_message, created_by, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetOperation :one
+SELECT * FROM operations WHERE id = ?;
+
+-- name: ListOperations :many
+SELECT * FROM operations ORDER BY created_at DESC;
+
+-- name: ListOperationsByCluster :many
+SELECT * FROM operations WHERE cluster_id = ? ORDER BY created_at DESC;
+
+-- name: UpdateOperation :execrows
+UPDATE operations SET
+    status = ?, external_execution_id = ?, external_run_id = ?, progress_json = ?,
+    error_message = ?, updated_at = ?
+WHERE id = ?;
+
+-- name: InsertServiceToken :exec
+INSERT INTO service_tokens (
+    id, name, prefix, token_hash, subject, groups_json, roles_json, expires_at, revoked_at, created_by, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetServiceToken :one
+SELECT * FROM service_tokens WHERE id = ?;
+
+-- name: ListServiceTokensByPrefix :many
+SELECT * FROM service_tokens WHERE prefix = ?;
+
+-- name: ListServiceTokens :many
+SELECT * FROM service_tokens ORDER BY name ASC;
+
+-- name: RevokeServiceToken :execrows
+UPDATE service_tokens SET revoked_at = ? WHERE id = ?;
+
+-- name: UpsertClusterAccessPolicy :exec
+INSERT INTO cluster_access_policies (
+    id, name, issuer, subject, group_name, cluster_id_pattern, management_roles_json,
+    allowed_talos_roles_json, allowed_k8s_groups_json, max_talos_ttl_seconds,
+    max_k8s_ttl_seconds, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(name) DO UPDATE SET
+    issuer = excluded.issuer,
+    subject = excluded.subject,
+    group_name = excluded.group_name,
+    cluster_id_pattern = excluded.cluster_id_pattern,
+    management_roles_json = excluded.management_roles_json,
+    allowed_talos_roles_json = excluded.allowed_talos_roles_json,
+    allowed_k8s_groups_json = excluded.allowed_k8s_groups_json,
+    max_talos_ttl_seconds = excluded.max_talos_ttl_seconds,
+    max_k8s_ttl_seconds = excluded.max_k8s_ttl_seconds,
+    updated_at = excluded.updated_at;
+
+-- name: GetClusterAccessPolicy :one
+SELECT * FROM cluster_access_policies WHERE id = ?;
+
+-- name: ListClusterAccessPolicies :many
+SELECT * FROM cluster_access_policies ORDER BY name ASC;
+
+-- name: DeleteClusterAccessPolicy :execrows
+DELETE FROM cluster_access_policies WHERE id = ?;
+
+-- name: InsertAuditEvent :exec
+INSERT INTO audit_events (
+    id, timestamp, issuer, subject, auth_method, action, resource_type, resource_id, outcome, detail_json, remote_addr
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: ListAuditEvents :many
+SELECT * FROM audit_events ORDER BY timestamp DESC LIMIT ?;
