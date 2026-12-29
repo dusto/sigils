@@ -173,95 +173,148 @@ func TestBootstrapInitStateMigrateAndKubeconfigCLI(t *testing.T) {
 	}
 
 	// 6. Verify `sigils server` fails closed when TLS is missing or incomplete outside --bootstrap / --h2c.
-	tmpSrvDir := t.TempDir()
-	root = NewRoot(slog.Default(), prometheus.NewRegistry())
-	root.SetOut(&bytes.Buffer{})
-	root.SetErr(&bytes.Buffer{})
-	root.SetArgs([]string{
-		"server",
-		"--sqlite", filepath.Join(tmpSrvDir, "s.db"),
-		"--key-file", filepath.Join(tmpSrvDir, "s.key"),
+	t.Run("server CLI fails closed on missing or partial TLS", func(t *testing.T) {
+		tmpSrvDir := t.TempDir()
+		cases := []struct {
+			name string
+			args []string
+		}{
+			{
+				name: "missing TLS and H2C",
+				args: []string{
+					"server",
+					"--sqlite", filepath.Join(tmpSrvDir, "s.db"),
+					"--key-file", filepath.Join(tmpSrvDir, "s.key"),
+				},
+			},
+			{
+				name: "partial TLS cert without key",
+				args: []string{
+					"server",
+					"--sqlite", filepath.Join(tmpSrvDir, "s2.db"),
+					"--key-file", filepath.Join(tmpSrvDir, "s2.key"),
+					"--tls-cert", "/tmp/only-cert.pem",
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := NewRoot(slog.Default(), prometheus.NewRegistry())
+				r.SetOut(&bytes.Buffer{})
+				r.SetErr(&bytes.Buffer{})
+				r.SetArgs(tc.args)
+				if err := r.Execute(); err == nil {
+					t.Fatalf("expected `sigils server` to fail closed for %s", tc.name)
+				}
+			})
+		}
 	})
-	if err := root.Execute(); err == nil {
-		t.Fatalf("expected `sigils server` without TLS or --h2c/--bootstrap to fail closed")
-	}
-
-	root = NewRoot(slog.Default(), prometheus.NewRegistry())
-	root.SetOut(&bytes.Buffer{})
-	root.SetErr(&bytes.Buffer{})
-	root.SetArgs([]string{
-		"server",
-		"--sqlite", filepath.Join(tmpSrvDir, "s2.db"),
-		"--key-file", filepath.Join(tmpSrvDir, "s2.key"),
-		"--tls-cert", "/tmp/only-cert.pem",
-	})
-	if err := root.Execute(); err == nil {
-		t.Fatalf("expected `sigils server` with partial TLS flags to fail closed")
-	}
 }
 
 func TestResolveExecutorSettingsYAMLAndCLIOverrides(t *testing.T) {
-	yamlGRPC := ServerConfigFile{}
-	yamlGRPC.Executor.Mode = "grpc"
-	yamlGRPC.Executor.Endpoint = "https://temporal-bridge.internal:9450"
-	yamlGRPC.Executor.Issuer = "sigils:mtls"
-	yamlGRPC.Executor.Subject = "temporal-worker"
-
-	// 1. YAML-only grpc config with default --executor=local (modeFlagChanged=false) MUST select grpc.
-	mode, ep, iss, sub, err := resolveExecutorSettings(yamlGRPC, false, "local", "", "", "")
-	if err != nil {
-		t.Fatalf("expected YAML-only grpc config to succeed, got: %v", err)
-	}
-	if mode != "grpc" || ep != "https://temporal-bridge.internal:9450" || iss != "sigils:mtls" || sub != "temporal-worker" {
-		t.Fatalf("unexpected resolved YAML grpc settings: mode=%q ep=%q iss=%q sub=%q", mode, ep, iss, sub)
+	baseYAML := func() ServerConfigFile {
+		cfg := ServerConfigFile{}
+		cfg.Executor.Mode = "grpc"
+		cfg.Executor.Endpoint = "https://temporal-bridge.internal:9450"
+		cfg.Executor.Issuer = "sigils:mtls"
+		cfg.Executor.Subject = "temporal-worker"
+		return cfg
 	}
 
-	// 2. Explicit --executor=local (modeFlagChanged=true) overrides YAML mode: grpc.
-	mode, _, iss, sub, err = resolveExecutorSettings(yamlGRPC, true, "local", "", "", "")
-	if err != nil || mode != "local" || iss != "sigils:internal" || sub != "sigils-local-executor" {
-		t.Fatalf("expected explicit --executor=local to override YAML grpc, got mode=%q iss=%q sub=%q err=%v", mode, iss, sub, err)
+	tests := []struct {
+		name            string
+		mutateCfg       func(*ServerConfigFile)
+		modeFlagChanged bool
+		cliMode         string
+		wantMode        string
+		wantEndpoint    string
+		wantIssuer      string
+		wantSubject     string
+		wantErrContains string
+	}{
+		{
+			name:            "YAML-only grpc config honored when --executor flag unchanged",
+			modeFlagChanged: false,
+			cliMode:         "local",
+			wantMode:        "grpc",
+			wantEndpoint:    "https://temporal-bridge.internal:9450",
+			wantIssuer:      "sigils:mtls",
+			wantSubject:     "temporal-worker",
+		},
+		{
+			name:            "explicit --executor=local overrides YAML grpc mode",
+			modeFlagChanged: true,
+			cliMode:         "local",
+			wantMode:        "local",
+			wantIssuer:      "sigils:internal",
+			wantSubject:     "sigils-local-executor",
+		},
+		{
+			name:            "rejects grpc mode without endpoint",
+			mutateCfg:       func(c *ServerConfigFile) { c.Executor.Endpoint = "" },
+			modeFlagChanged: false,
+			cliMode:         "local",
+			wantErrContains: "endpoint",
+		},
+		{
+			name:            "rejects grpc mode without issuer",
+			mutateCfg:       func(c *ServerConfigFile) { c.Executor.Issuer = "" },
+			modeFlagChanged: false,
+			cliMode:         "local",
+			wantErrContains: "issuer",
+		},
+		{
+			name:            "rejects grpc mode without subject",
+			mutateCfg:       func(c *ServerConfigFile) { c.Executor.Subject = "" },
+			modeFlagChanged: false,
+			cliMode:         "local",
+			wantErrContains: "subject",
+		},
 	}
 
-	// 3. Reject gRPC mode without endpoint.
-	noEP := yamlGRPC
-	noEP.Executor.Endpoint = ""
-	if _, _, _, _, err := resolveExecutorSettings(noEP, false, "local", "", "", ""); err == nil || !strings.Contains(err.Error(), "endpoint") {
-		t.Fatalf("expected grpc mode without endpoint to fail, got: %v", err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseYAML()
+			if tc.mutateCfg != nil {
+				tc.mutateCfg(&cfg)
+			}
+			mode, ep, iss, sub, err := resolveExecutorSettings(cfg, tc.modeFlagChanged, tc.cliMode, "", "", "")
+			if tc.wantErrContains != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Fatalf("resolveExecutorSettings err=%v, want substring %q", err, tc.wantErrContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveExecutorSettings unexpected error: %v", err)
+			}
+			if mode != tc.wantMode || ep != tc.wantEndpoint || iss != tc.wantIssuer || sub != tc.wantSubject {
+				t.Fatalf("got (mode=%q ep=%q iss=%q sub=%q), want (mode=%q ep=%q iss=%q sub=%q)",
+					mode, ep, iss, sub, tc.wantMode, tc.wantEndpoint, tc.wantIssuer, tc.wantSubject)
+			}
+		})
 	}
 
-	// 4. Reject gRPC mode without issuer (ambiguous cross-issuer ownership).
-	noIss := yamlGRPC
-	noIss.Executor.Issuer = ""
-	if _, _, _, _, err := resolveExecutorSettings(noIss, false, "local", "", "", ""); err == nil || !strings.Contains(err.Error(), "issuer") {
-		t.Fatalf("expected grpc mode without issuer to fail, got: %v", err)
-	}
-
-	// 5. Reject gRPC mode without subject.
-	noSub := yamlGRPC
-	noSub.Executor.Subject = ""
-	if _, _, _, _, err := resolveExecutorSettings(noSub, false, "local", "", "", ""); err == nil || !strings.Contains(err.Error(), "subject") {
-		t.Fatalf("expected grpc mode without subject to fail, got: %v", err)
-	}
-
-	// 6. Verify `sigils server` CLI with YAML-only grpc config missing endpoint fails closed instead of falling back to local.
-	tmpDir := t.TempDir()
-	cfgPath := filepath.Join(tmpDir, "server.yaml")
-	if err := os.WriteFile(cfgPath, []byte("executor:\n  mode: grpc\n  issuer: sigils:mtls\n  subject: worker-1\n"), 0o600); err != nil {
-		t.Fatalf("write server.yaml: %v", err)
-	}
-	root := NewRoot(slog.Default(), prometheus.NewRegistry())
-	root.SetOut(&bytes.Buffer{})
-	root.SetErr(&bytes.Buffer{})
-	root.SetArgs([]string{
-		"server",
-		"--server-config", cfgPath,
-		"--sqlite", filepath.Join(tmpDir, "s.db"),
-		"--key-file", filepath.Join(tmpDir, "s.key"),
-		"--h2c",
+	t.Run("server CLI with YAML grpc missing endpoint fails closed", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cfgPath := filepath.Join(tmpDir, "server.yaml")
+		if err := os.WriteFile(cfgPath, []byte("executor:\n  mode: grpc\n  issuer: sigils:mtls\n  subject: worker-1\n"), 0o600); err != nil {
+			t.Fatalf("write server.yaml: %v", err)
+		}
+		root := NewRoot(slog.Default(), prometheus.NewRegistry())
+		root.SetOut(&bytes.Buffer{})
+		root.SetErr(&bytes.Buffer{})
+		root.SetArgs([]string{
+			"server",
+			"--server-config", cfgPath,
+			"--sqlite", filepath.Join(tmpDir, "s.db"),
+			"--key-file", filepath.Join(tmpDir, "s.key"),
+			"--h2c",
+		})
+		if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "endpoint") {
+			t.Fatalf("expected `sigils server` with YAML grpc missing endpoint to fail, got: %v", err)
+		}
 	})
-	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "endpoint") {
-		t.Fatalf("expected `sigils server` with YAML grpc missing endpoint to fail (not silently select local), got: %v", err)
-	}
 }
 
 type conflictingCommitStateHandler struct {

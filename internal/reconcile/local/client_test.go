@@ -68,43 +68,50 @@ func generateSelfSignedCert(t *testing.T) (tls.Certificate, *x509.CertPool) {
 func TestWaitMaintenanceReadyRejectsConfiguredMTLSAndAcceptsMaintenanceAPI(t *testing.T) {
 	cert, pool := generateSelfSignedCert(t)
 
-	// 1. A configured Talos node accepts TCP connections on its API port, but requires mTLS.
-	// WaitMaintenanceReady MUST NOT treat an open TCP port serving mTLS apid as maintenance mode.
-	mtlsLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen mtls: %v", err)
+	tests := []struct {
+		name       string
+		clientAuth tls.ClientAuthType
+		clientCAs  *x509.CertPool
+		timeout    time.Duration
+		wantErr    bool
+	}{
+		{
+			name:       "rejects configured mTLS apid",
+			clientAuth: tls.RequireAndVerifyClientCert,
+			clientCAs:  pool,
+			timeout:    150 * time.Millisecond,
+			wantErr:    true,
+		},
+		{
+			name:       "accepts maintenance-mode TLS without client auth",
+			clientAuth: tls.NoClientCert,
+			timeout:    2 * time.Second,
+			wantErr:    false,
+		},
 	}
-	mtlsSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cert},
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		ClientCAs:    pool,
-	})))
-	talosmachine.RegisterMachineServiceServer(mtlsSrv, &fakeTalosMachineServer{versionTag: "v1.14.9"})
-	go func() { _ = mtlsSrv.Serve(mtlsLis) }()
-	defer mtlsSrv.Stop()
 
-	cli := &TalosNodeClient{MaintenancePollInterval: 20 * time.Millisecond}
-	if err := cli.WaitMaintenanceReady(context.Background(), mtlsLis.Addr().String(), 150*time.Millisecond); err == nil {
-		t.Fatalf("expected WaitMaintenanceReady to reject configured mTLS apid, but it succeeded")
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+				MinVersion:   tls.VersionTLS13,
+				Certificates: []tls.Certificate{cert},
+				ClientAuth:   tc.clientAuth,
+				ClientCAs:    tc.clientCAs,
+			})))
+			talosmachine.RegisterMachineServiceServer(srv, &fakeTalosMachineServer{versionTag: "v1.14.9"})
+			go func() { _ = srv.Serve(lis) }()
+			defer srv.Stop()
 
-	// 2. A Talos node in Maintenance Mode serves TLS without client cert auth and answers Version.
-	maintLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen maintenance: %v", err)
-	}
-	maintSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cert},
-		ClientAuth:   tls.NoClientCert,
-	})))
-	talosmachine.RegisterMachineServiceServer(maintSrv, &fakeTalosMachineServer{versionTag: "v1.14.9"})
-	go func() { _ = maintSrv.Serve(maintLis) }()
-	defer maintSrv.Stop()
-
-	if err := cli.WaitMaintenanceReady(context.Background(), maintLis.Addr().String(), 2*time.Second); err != nil {
-		t.Fatalf("expected WaitMaintenanceReady to succeed against maintenance-mode API, got: %v", err)
+			cli := &TalosNodeClient{MaintenancePollInterval: 20 * time.Millisecond}
+			err = cli.WaitMaintenanceReady(context.Background(), lis.Addr().String(), tc.timeout)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("WaitMaintenanceReady err=%v, wantErr=%v", err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -364,10 +371,32 @@ func TestUpgradeKubernetesUsesTalosSDKInMemoryWithoutExternalCLI(t *testing.T) {
 	t.Setenv("PATH", "")
 
 	cli := NewTalosNodeClient()
-	if err := cli.UpgradeKubernetes(context.Background(), "", []byte("invalid"), "v1.33.1", true); err == nil || !strings.Contains(err.Error(), "management address") {
-		t.Fatalf("expected management address validation error, got: %v", err)
+	tests := []struct {
+		name        string
+		addr        string
+		talosConfig []byte
+		wantErrSub  string
+	}{
+		{
+			name:        "empty management address rejected",
+			addr:        "",
+			talosConfig: []byte("invalid"),
+			wantErrSub:  "management address",
+		},
+		{
+			name:        "invalid talosconfig parsed in-memory without talosctl lookup",
+			addr:        "127.0.0.1:50000",
+			talosConfig: []byte("not-a-talosconfig"),
+			wantErrSub:  "parse ephemeral talosconfig",
+		},
 	}
-	if err := cli.UpgradeKubernetes(context.Background(), "127.0.0.1:50000", []byte("not-a-talosconfig"), "v1.33.1", true); err == nil || !strings.Contains(err.Error(), "parse ephemeral talosconfig") {
-		t.Fatalf("expected in-memory SDK talosconfig parse error (not talosctl lookup error), got: %v", err)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := cli.UpgradeKubernetes(context.Background(), tc.addr, tc.talosConfig, "v1.33.1", true)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("UpgradeKubernetes err=%v, want substring %q", err, tc.wantErrSub)
+			}
+		})
 	}
 }

@@ -681,34 +681,71 @@ func TestAutoNoRebootAbortsApplyWhenManagementAddressChangesConcurrently(t *test
 
 func TestPartitionByFailureDomainUsesTopologyNodeIdentity(t *testing.T) {
 	ctx := context.Background()
-	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "fd-identity.db"))
-	if err != nil {
-		t.Fatalf("sqlite.Open: %v", err)
+
+	tests := []struct {
+		name           string
+		buildMachines  func(t *testing.T, st store.Store) []*store.Machine
+		wantWaveLabels []string
+		wantDistinctID bool
+	}{
+		{
+			name: "separates identically named cab-pairs across distinct sites",
+			buildMachines: func(t *testing.T, st store.Store) []*store.Machine {
+				t.Helper()
+				dc1 := &store.TopologyNode{Kind: "site", Name: "dc1"}
+				dc2 := &store.TopologyNode{Kind: "site", Name: "dc2"}
+				_ = st.CreateTopologyNode(ctx, dc1)
+				_ = st.CreateTopologyNode(ctx, dc2)
+				pair1 := &store.TopologyNode{Kind: "cab-pair", Name: "pair-01", ParentID: &dc1.ID}
+				pair2 := &store.TopologyNode{Kind: "cab-pair", Name: "pair-01", ParentID: &dc2.ID}
+				_ = st.CreateTopologyNode(ctx, pair1)
+				_ = st.CreateTopologyNode(ctx, pair2)
+				return []*store.Machine{
+					{Name: "w-dc1", TopologyNodeID: &pair1.ID},
+					{Name: "w-dc2", TopologyNodeID: &pair2.ID},
+				}
+			},
+			wantWaveLabels: []string{"site:dc1/cab-pair:pair-01", "site:dc2/cab-pair:pair-01"},
+			wantDistinctID: true,
+		},
+		{
+			name: "groups machines sharing the same cab-pair into one wave",
+			buildMachines: func(t *testing.T, st store.Store) []*store.Machine {
+				t.Helper()
+				dc1 := &store.TopologyNode{Kind: "site", Name: "dc1"}
+				_ = st.CreateTopologyNode(ctx, dc1)
+				pair1 := &store.TopologyNode{Kind: "cab-pair", Name: "pair-01", ParentID: &dc1.ID}
+				_ = st.CreateTopologyNode(ctx, pair1)
+				return []*store.Machine{
+					{Name: "w-1", TopologyNodeID: &pair1.ID},
+					{Name: "w-2", TopologyNodeID: &pair1.ID},
+				}
+			},
+			wantWaveLabels: []string{"site:dc1/cab-pair:pair-01"},
+		},
 	}
-	defer func() { _ = st.Close() }()
 
-	dc1 := &store.TopologyNode{Kind: "site", Name: "dc1"}
-	dc2 := &store.TopologyNode{Kind: "site", Name: "dc2"}
-	_ = st.CreateTopologyNode(ctx, dc1)
-	_ = st.CreateTopologyNode(ctx, dc2)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "fd-identity.db"))
+			if err != nil {
+				t.Fatalf("sqlite.Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
 
-	pair1 := &store.TopologyNode{Kind: "cab-pair", Name: "pair-01", ParentID: &dc1.ID}
-	pair2 := &store.TopologyNode{Kind: "cab-pair", Name: "pair-01", ParentID: &dc2.ID}
-	_ = st.CreateTopologyNode(ctx, pair1)
-	_ = st.CreateTopologyNode(ctx, pair2)
-
-	w1 := &store.Machine{Name: "w-dc1", TopologyNodeID: &pair1.ID}
-	w2 := &store.Machine{Name: "w-dc2", TopologyNodeID: &pair2.ID}
-
-	waves := partitionByFailureDomain(ctx, st, []*store.Machine{w1, w2}, "cab-pair")
-	if len(waves) != 2 {
-		t.Fatalf("expected 2 separate waves for identically named cab-pairs in dc1 and dc2, got %d (%+v)", len(waves), waves)
-	}
-	if waves[0].DomainID == waves[1].DomainID {
-		t.Fatalf("expected distinct DomainIDs, got %q == %q", waves[0].DomainID, waves[1].DomainID)
-	}
-	if waves[0].DomainName != "site:dc1/cab-pair:pair-01" || waves[1].DomainName != "site:dc2/cab-pair:pair-01" {
-		t.Fatalf("unexpected wave labels: %q, %q", waves[0].DomainName, waves[1].DomainName)
+			waves := partitionByFailureDomain(ctx, st, tc.buildMachines(t, st), "cab-pair")
+			if len(waves) != len(tc.wantWaveLabels) {
+				t.Fatalf("len(waves) = %d, want %d (%+v)", len(waves), len(tc.wantWaveLabels), waves)
+			}
+			for i, wantLabel := range tc.wantWaveLabels {
+				if waves[i].DomainName != wantLabel {
+					t.Fatalf("wave[%d].DomainName = %q, want %q", i, waves[i].DomainName, wantLabel)
+				}
+			}
+			if tc.wantDistinctID && len(waves) == 2 && waves[0].DomainID == waves[1].DomainID {
+				t.Fatalf("expected distinct DomainIDs, got %q == %q", waves[0].DomainID, waves[1].DomainID)
+			}
+		})
 	}
 }
 
@@ -799,183 +836,176 @@ func TestSecondControllerStartupDoesNotDuplicateLiveApply(t *testing.T) {
 
 func TestCrashedLocalExecutorOperationAndApplyingMachineRecover(t *testing.T) {
 	ctx := context.Background()
-	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "local-exec-crash.db"))
-	if err != nil {
-		t.Fatalf("sqlite.Open: %v", err)
-	}
-	defer func() { _ = st.Close() }()
-	km, _ := sigilscrypto.NewEphemeralKeyManager()
-	eng := talos.NewEngine(st, km)
+	liveOwner := store.ApplyOwnerReconcile("live-claim-4")
 
-	bundle, _ := talos.GenerateSecretsBundle("v1.14.9")
-	enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, bundle)
-	c := &store.Cluster{
-		Name:              "prod",
-		Endpoint:          "https://prod.k8s.internal:6443",
-		TalosVersion:      "v1.14.9",
-		KubernetesVersion: "v1.33.0",
-		ReconcilePolicy:   "auto",
-		SecretsBundleEnc:  enc,
-		SecretsNonce:      nonce,
-		SecretsKeyID:      keyID,
-	}
-	_ = st.CreateCluster(ctx, c)
-
-	// Case 1: Controller lease-aged recovery recovers an orphaned local-* RUNNING op whose restarted executor returns UNKNOWN.
-	m1 := &store.Machine{
-		Name:              "local-crash-1",
-		ClusterID:         &c.ID,
-		Role:              "worker",
-		ManagementAddress: "10.0.81.1",
-		ProvisioningState: "enriched",
-		SyncStatus:        "applying",
-	}
-	_ = st.CreateMachine(ctx, m1)
-	op1 := &store.Operation{
-		Kind:                "APPLY_CONFIG",
-		ClusterID:           c.ID,
-		MachineIDs:          []string{m1.ID},
-		Status:              "RUNNING",
-		ExternalExecutionID: "local-op-crashed-1",
-	}
-	_ = st.CreateOperation(ctx, op1)
-	m1.ApplyingOwner = store.ApplyOwnerOperation(op1.ID)
-	_ = st.UpdateMachine(ctx, m1)
-
-	fake := &fakeNodeClient{}
-	restartedExec := NewExecutor(st, km, nil, eng, fake, nil)
-	ctrl := NewReconcileController(st, eng, fake, restartedExec)
-	ctrl.SetStaleApplyingTimeout(30 * time.Millisecond)
-
-	time.Sleep(50 * time.Millisecond)
-	if err := ctrl.RecoverStaleApplying(ctx); err != nil {
-		t.Fatalf("RecoverStaleApplying: %v", err)
-	}
-	gotOp1, _ := st.GetOperation(ctx, op1.ID)
-	if gotOp1.Status != "FAILED" {
-		t.Fatalf("expected crashed local-* operation to recover to FAILED, got %q", gotOp1.Status)
-	}
-	gotM1, _ := st.GetMachine(ctx, m1.ID)
-	if gotM1.SyncStatus != "apply_failed" || gotM1.ApplyingOwner != "" {
-		t.Fatalf("expected machine released from applying to apply_failed with empty owner, got status=%q owner=%q", gotM1.SyncStatus, gotM1.ApplyingOwner)
-	}
-
-	// Case 2: Second server startup calling RecoverOrphanedOperations MUST respect lease expiry
-	// and NEVER fail another server's live local operation while its heartbeat is fresh.
-	m2 := &store.Machine{
-		Name:              "local-crash-2",
-		ClusterID:         &c.ID,
-		Role:              "worker",
-		ManagementAddress: "10.0.81.2",
-		ProvisioningState: "enriched",
-		SyncStatus:        "applying",
-	}
-	_ = st.CreateMachine(ctx, m2)
-	op2 := &store.Operation{
-		Kind:                "UPGRADE_TALOS",
-		ClusterID:           c.ID,
-		MachineIDs:          []string{m2.ID},
-		Status:              "RUNNING",
-		ExternalExecutionID: "local-op-crashed-2",
-	}
-	_ = st.CreateOperation(ctx, op2)
-	m2.ApplyingOwner = store.ApplyOwnerOperation(op2.ID)
-	_ = st.UpdateMachine(ctx, m2)
-
-	// Fresh lease (default 10m): sibling server startup MUST NOT mark op2 FAILED!
-	if err := restartedExec.RecoverOrphanedOperations(ctx); err != nil {
-		t.Fatalf("RecoverOrphanedOperations fresh: %v", err)
-	}
-	gotOp2Fresh, _ := st.GetOperation(ctx, op2.ID)
-	if gotOp2Fresh.Status != "RUNNING" {
-		t.Fatalf("second server startup prematurely failed live local-* op with fresh heartbeat: got %q", gotOp2Fresh.Status)
-	}
-	gotM2Fresh, _ := st.GetMachine(ctx, m2.ID)
-	if gotM2Fresh.SyncStatus != "applying" {
-		t.Fatalf("second server startup disturbed live applying machine: got %q", gotM2Fresh.SyncStatus)
+	tests := []struct {
+		name              string
+		opKind            string
+		opStatus          string
+		externalExecID    string
+		progress          map[string]any
+		machineOwner      string // empty => store.ApplyOwnerOperation(op.ID)
+		viaExecutor       bool   // true => RecoverOrphanedOperations, false => RecoverStaleApplying
+		expireLease       bool
+		wantOpStatus      string
+		wantMachineStatus string
+		wantMachineOwner  string // "__OP__" => store.ApplyOwnerOperation(op.ID)
+	}{
+		{
+			name:              "controller RecoverStaleApplying recovers expired local-* RUNNING op",
+			opKind:            "APPLY_CONFIG",
+			opStatus:          "RUNNING",
+			externalExecID:    "local-op-crashed-1",
+			viaExecutor:       false,
+			expireLease:       true,
+			wantOpStatus:      "FAILED",
+			wantMachineStatus: "apply_failed",
+			wantMachineOwner:  "",
+		},
+		{
+			name:              "executor RecoverOrphanedOperations preserves fresh local-* op within lease",
+			opKind:            "UPGRADE_TALOS",
+			opStatus:          "RUNNING",
+			externalExecID:    "local-op-crashed-2",
+			viaExecutor:       true,
+			expireLease:       false,
+			wantOpStatus:      "RUNNING",
+			wantMachineStatus: "applying",
+			wantMachineOwner:  "__OP__",
+		},
+		{
+			name:              "executor RecoverOrphanedOperations fails expired local-* op and releases machine",
+			opKind:            "UPGRADE_TALOS",
+			opStatus:          "RUNNING",
+			externalExecID:    "local-op-crashed-2",
+			viaExecutor:       true,
+			expireLease:       true,
+			wantOpStatus:      "FAILED",
+			wantMachineStatus: "apply_failed",
+			wantMachineOwner:  "",
+		},
+		{
+			name:              "controller RecoverStaleApplying recovers expired unattached PENDING op",
+			opKind:            "APPLY_CONFIG",
+			opStatus:          "PENDING",
+			externalExecID:    "",
+			viaExecutor:       false,
+			expireLease:       true,
+			wantOpStatus:      "FAILED",
+			wantMachineStatus: "apply_failed",
+			wantMachineOwner:  "",
+		},
+		{
+			name:              "executor RecoverOrphanedOperations on dry-run leaves live applying machine untouched",
+			opKind:            "APPLY_CONFIG",
+			opStatus:          "RUNNING",
+			externalExecID:    "local-op-dryrun-4",
+			progress:          map[string]any{"dry_run": true},
+			machineOwner:      liveOwner,
+			viaExecutor:       true,
+			expireLease:       true,
+			wantOpStatus:      "FAILED",
+			wantMachineStatus: "applying",
+			wantMachineOwner:  liveOwner,
+		},
 	}
 
-	// Once lease expires, RecoverOrphanedOperations marks op2 FAILED and releases m2.
-	restartedExec.SetStaleOpTimeout(30 * time.Millisecond)
-	time.Sleep(50 * time.Millisecond)
-	if err := restartedExec.RecoverOrphanedOperations(ctx); err != nil {
-		t.Fatalf("RecoverOrphanedOperations expired: %v", err)
-	}
-	gotOp2, _ := st.GetOperation(ctx, op2.ID)
-	if gotOp2.Status != "FAILED" {
-		t.Fatalf("expected RecoverOrphanedOperations to mark expired local-* op FAILED, got %q", gotOp2.Status)
-	}
-	gotM2, _ := st.GetMachine(ctx, m2.ID)
-	if gotM2.SyncStatus != "apply_failed" || gotM2.ApplyingOwner != "" {
-		t.Fatalf("expected RecoverOrphanedOperations to release applying machine to apply_failed, got status=%q owner=%q", gotM2.SyncStatus, gotM2.ApplyingOwner)
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "local-exec-crash.db"))
+			if err != nil {
+				t.Fatalf("sqlite.Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			km, _ := sigilscrypto.NewEphemeralKeyManager()
+			eng := talos.NewEngine(st, km)
 
-	// Case 3: Interrupted operation with empty ExternalExecutionID (PENDING) and machine applying
-	// recovers via RecoverStaleApplying once lease expires.
-	m3 := &store.Machine{
-		Name:              "unattached-crash-3",
-		ClusterID:         &c.ID,
-		Role:              "worker",
-		ManagementAddress: "10.0.81.3",
-		ProvisioningState: "enriched",
-		SyncStatus:        "applying",
-	}
-	_ = st.CreateMachine(ctx, m3)
-	op3 := &store.Operation{
-		Kind:       "APPLY_CONFIG",
-		ClusterID:  c.ID,
-		MachineIDs: []string{m3.ID},
-		Status:     "PENDING",
-	}
-	_ = st.CreateOperation(ctx, op3)
-	m3.ApplyingOwner = store.ApplyOwnerOperation(op3.ID)
-	_ = st.UpdateMachine(ctx, m3)
+			bundle, _ := talos.GenerateSecretsBundle("v1.14.9")
+			enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, bundle)
+			c := &store.Cluster{
+				Name:              "prod",
+				Endpoint:          "https://prod.k8s.internal:6443",
+				TalosVersion:      "v1.14.9",
+				KubernetesVersion: "v1.33.0",
+				ReconcilePolicy:   "auto",
+				SecretsBundleEnc:  enc,
+				SecretsNonce:      nonce,
+				SecretsKeyID:      keyID,
+			}
+			if err := st.CreateCluster(ctx, c); err != nil {
+				t.Fatalf("CreateCluster: %v", err)
+			}
 
-	time.Sleep(50 * time.Millisecond)
-	if err := ctrl.RecoverStaleApplying(ctx); err != nil {
-		t.Fatalf("RecoverStaleApplying unattached: %v", err)
-	}
-	gotOp3, _ := st.GetOperation(ctx, op3.ID)
-	if gotOp3.Status != "FAILED" {
-		t.Fatalf("expected expired unattached PENDING op to recover to FAILED, got %q", gotOp3.Status)
-	}
-	gotM3, _ := st.GetMachine(ctx, m3.ID)
-	if gotM3.SyncStatus != "apply_failed" || gotM3.ApplyingOwner != "" {
-		t.Fatalf("expected machine released from applying after unattached op recovery, got status=%q owner=%q", gotM3.SyncStatus, gotM3.ApplyingOwner)
-	}
+			m := &store.Machine{
+				Name:              "crash-node",
+				ClusterID:         &c.ID,
+				Role:              "worker",
+				ManagementAddress: "10.0.81.1",
+				ProvisioningState: "enriched",
+				SyncStatus:        "applying",
+			}
+			if err := st.CreateMachine(ctx, m); err != nil {
+				t.Fatalf("CreateMachine: %v", err)
+			}
+			op := &store.Operation{
+				Kind:                tc.opKind,
+				ClusterID:           c.ID,
+				MachineIDs:          []string{m.ID},
+				Status:              tc.opStatus,
+				ExternalExecutionID: tc.externalExecID,
+				Progress:            tc.progress,
+			}
+			if err := st.CreateOperation(ctx, op); err != nil {
+				t.Fatalf("CreateOperation: %v", err)
+			}
+			if tc.machineOwner != "" {
+				m.ApplyingOwner = tc.machineOwner
+			} else {
+				m.ApplyingOwner = store.ApplyOwnerOperation(op.ID)
+			}
+			if err := st.UpdateMachine(ctx, m); err != nil {
+				t.Fatalf("UpdateMachine: %v", err)
+			}
 
-	// Case 4: Recovering an orphaned dry-run operation MUST leave a separate live apply's
-	// "applying" machine state completely untouched!
-	m4 := &store.Machine{
-		Name:              "dryrun-live-apply-4",
-		ClusterID:         &c.ID,
-		Role:              "worker",
-		ManagementAddress: "10.0.81.4",
-		ProvisioningState: "enriched",
-		SyncStatus:        "applying",
-		ApplyingOwner:     store.ApplyOwnerReconcile("live-claim-4"),
-	}
-	_ = st.CreateMachine(ctx, m4)
-	opDry := &store.Operation{
-		Kind:                "APPLY_CONFIG",
-		ClusterID:           c.ID,
-		MachineIDs:          []string{m4.ID},
-		Status:              "RUNNING",
-		ExternalExecutionID: "local-op-dryrun-4",
-		Progress:            map[string]any{"dry_run": true},
-	}
-	_ = st.CreateOperation(ctx, opDry)
-	time.Sleep(50 * time.Millisecond)
-	if err := restartedExec.RecoverOrphanedOperations(ctx); err != nil {
-		t.Fatalf("RecoverOrphanedOperations dryrun: %v", err)
-	}
-	gotOpDry, _ := st.GetOperation(ctx, opDry.ID)
-	if gotOpDry.Status != "FAILED" {
-		t.Fatalf("expected expired orphaned dry-run op marked FAILED, got %q", gotOpDry.Status)
-	}
-	gotM4, _ := st.GetMachine(ctx, m4.ID)
-	if gotM4.SyncStatus != "applying" {
-		t.Fatalf("dry-run recovery mutated separate live applying machine to %q", gotM4.SyncStatus)
+			fake := &fakeNodeClient{}
+			restartedExec := NewExecutor(st, km, nil, eng, fake, nil)
+			ctrl := NewReconcileController(st, eng, fake, restartedExec)
+			if tc.expireLease {
+				restartedExec.SetStaleOpTimeout(30 * time.Millisecond)
+				ctrl.SetStaleApplyingTimeout(30 * time.Millisecond)
+				time.Sleep(50 * time.Millisecond)
+			}
+
+			if tc.viaExecutor {
+				if err := restartedExec.RecoverOrphanedOperations(ctx); err != nil {
+					t.Fatalf("RecoverOrphanedOperations: %v", err)
+				}
+			} else {
+				if err := ctrl.RecoverStaleApplying(ctx); err != nil {
+					t.Fatalf("RecoverStaleApplying: %v", err)
+				}
+			}
+
+			gotOp, err := st.GetOperation(ctx, op.ID)
+			if err != nil {
+				t.Fatalf("GetOperation: %v", err)
+			}
+			if gotOp.Status != tc.wantOpStatus {
+				t.Fatalf("op status = %q, want %q", gotOp.Status, tc.wantOpStatus)
+			}
+			gotM, err := st.GetMachine(ctx, m.ID)
+			if err != nil {
+				t.Fatalf("GetMachine: %v", err)
+			}
+			wantOwner := tc.wantMachineOwner
+			if wantOwner == "__OP__" {
+				wantOwner = store.ApplyOwnerOperation(op.ID)
+			}
+			if gotM.SyncStatus != tc.wantMachineStatus || gotM.ApplyingOwner != wantOwner {
+				t.Fatalf("machine = (status=%q owner=%q), want (status=%q owner=%q)",
+					gotM.SyncStatus, gotM.ApplyingOwner, tc.wantMachineStatus, wantOwner)
+			}
+		})
 	}
 }
 

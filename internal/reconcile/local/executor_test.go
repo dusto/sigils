@@ -194,367 +194,384 @@ func TestLocalExecutorMaintenancePushMoveAndReconcilePolicies(t *testing.T) {
 
 func TestCrossClusterMoveUsesSourceCredentialsAndAbortsOnResetFailure(t *testing.T) {
 	ctx := context.Background()
-	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "move.db"))
-	if err != nil {
-		t.Fatalf("sqlite.Open: %v", err)
-	}
-	defer func() { _ = st.Close() }()
-	km, _ := sigilscrypto.NewEphemeralKeyManager()
-	eng := talos.NewEngine(st, km)
 
-	mkCluster := func(name string) *store.Cluster {
-		b, _ := talos.GenerateSecretsBundle("v1.14.9")
+	tests := []struct {
+		name               string
+		resetErr           error
+		waitMaintenanceErr error
+		wantStatus         string
+		wantCluster        string // "src" or "dst"
+		wantRole           string
+		wantWaitMaintCalls int
+		wantAppliedCalls   int
+	}{
+		{
+			name:               "reset failure aborts move and retains source cluster membership",
+			resetErr:           errors.New("reset denied"),
+			wantStatus:         "FAILED",
+			wantCluster:        "src",
+			wantRole:           "controlplane",
+			wantWaitMaintCalls: 0,
+			wantAppliedCalls:   0,
+		},
+		{
+			name:               "WaitMaintenanceReady failure aborts before changing membership",
+			waitMaintenanceErr: errors.New("still serving old mTLS apid"),
+			wantStatus:         "FAILED",
+			wantCluster:        "src",
+			wantRole:           "controlplane",
+			wantWaitMaintCalls: 1,
+			wantAppliedCalls:   0,
+		},
+		{
+			name:               "successful reset and maintenance readiness transitions to destination",
+			wantStatus:         "SUCCEEDED",
+			wantCluster:        "dst",
+			wantRole:           "worker",
+			wantWaitMaintCalls: 1,
+			wantAppliedCalls:   1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "move.db"))
+			if err != nil {
+				t.Fatalf("sqlite.Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			km, _ := sigilscrypto.NewEphemeralKeyManager()
+			eng := talos.NewEngine(st, km)
+
+			mkCluster := func(name string) *store.Cluster {
+				b, _ := talos.GenerateSecretsBundle("v1.14.9")
+				enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, b)
+				c := &store.Cluster{
+					Name:              name,
+					Endpoint:          "https://" + name + ".k8s.internal:6443",
+					TalosVersion:      "v1.14.9",
+					KubernetesVersion: "v1.33.0",
+					SecretsBundleEnc:  enc,
+					SecretsNonce:      nonce,
+					SecretsKeyID:      keyID,
+				}
+				if err := st.CreateCluster(ctx, c); err != nil {
+					t.Fatalf("CreateCluster %s: %v", name, err)
+				}
+				return c
+			}
+			srcCluster := mkCluster("source-cluster")
+			dstCluster := mkCluster("dest-cluster")
+
+			m := &store.Machine{
+				Name:              "cp-move",
+				ClusterID:         &srcCluster.ID,
+				Role:              "controlplane",
+				ManagementAddress: "10.0.1.10",
+			}
+			if err := st.CreateMachine(ctx, m); err != nil {
+				t.Fatalf("CreateMachine: %v", err)
+			}
+
+			op := &store.Operation{
+				Kind:       "MOVE_MACHINE",
+				ClusterID:  dstCluster.ID,
+				MachineIDs: []string{m.ID},
+				Status:     "PENDING",
+				Progress: map[string]any{
+					"move": map[string]any{
+						"source_cluster_id": srcCluster.ID,
+						"source_role":       "controlplane",
+						"target_cluster_id": dstCluster.ID,
+						"target_role":       "worker",
+					},
+				},
+			}
+			if err := st.CreateOperation(ctx, op); err != nil {
+				t.Fatalf("CreateOperation: %v", err)
+			}
+
+			fake := &fakeNodeClient{
+				resetErr:           tc.resetErr,
+				waitMaintenanceErr: tc.waitMaintenanceErr,
+			}
+			exec := NewExecutor(st, km, nil, eng, fake, nil)
+			exec.SetSyncMode(true)
+			_, _ = exec.StartOperation(ctx, &pluginv1.StartOperationRequest{
+				OperationId: op.ID,
+				Kind:        "MOVE_MACHINE",
+				ClusterId:   dstCluster.ID,
+				MachineIds:  []string{m.ID},
+			})
+
+			stRes, _ := exec.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: op.ID})
+			if stRes.GetStatus() != tc.wantStatus {
+				t.Fatalf("status = %q, want %q", stRes.GetStatus(), tc.wantStatus)
+			}
+			if len(fake.etcdLeaveConfigs) != 1 || !strings.Contains(string(fake.etcdLeaveConfigs[0]), "context: source-cluster") {
+				t.Fatalf("expected EtcdLeave to use source-cluster credentials, got: %q", fake.etcdLeaveConfigs)
+			}
+			if len(fake.resetTalosConfigs) != 1 || !strings.Contains(string(fake.resetTalosConfigs[0]), "context: source-cluster") {
+				t.Fatalf("expected Reset to use source-cluster credentials, got: %q", fake.resetTalosConfigs)
+			}
+			if len(fake.waitMaintenanceAddrs) != tc.wantWaitMaintCalls || len(fake.appliedAddrs) != tc.wantAppliedCalls {
+				t.Fatalf("waitMaint=%d apply=%d, want waitMaint=%d apply=%d",
+					len(fake.waitMaintenanceAddrs), len(fake.appliedAddrs), tc.wantWaitMaintCalls, tc.wantAppliedCalls)
+			}
+			if len(fake.waitReachableAddrs) != 0 {
+				t.Fatalf("expected WaitMaintenanceReady instead of plain TCP WaitReachable, got %v", fake.waitReachableAddrs)
+			}
+
+			got, err := st.GetMachine(ctx, m.ID)
+			if err != nil {
+				t.Fatalf("GetMachine: %v", err)
+			}
+			wantClusterID := srcCluster.ID
+			if tc.wantCluster == "dst" {
+				wantClusterID = dstCluster.ID
+			}
+			if got.ClusterID == nil || *got.ClusterID != wantClusterID || got.Role != tc.wantRole {
+				t.Fatalf("machine = (cluster=%v role=%q), want (cluster=%q role=%q)",
+					got.ClusterID, got.Role, wantClusterID, tc.wantRole)
+			}
+		})
+	}
+}
+
+func TestUpgradeHealthGateAndK8sBackendVerification(t *testing.T) {
+	ctx := context.Background()
+
+	seedUpgradeFixture := func(t *testing.T) (store.Store, sigilscrypto.KeyManager, *talos.Engine, *store.Cluster) {
+		t.Helper()
+		st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "upg.db"))
+		if err != nil {
+			t.Fatalf("sqlite.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		km, _ := sigilscrypto.NewEphemeralKeyManager()
+		eng := talos.NewEngine(st, km)
+		b, _ := talos.GenerateSecretsBundle("v1.14.0")
 		enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, b)
 		c := &store.Cluster{
-			Name:              name,
-			Endpoint:          "https://" + name + ".k8s.internal:6443",
-			TalosVersion:      "v1.14.9",
+			Name:              "prod",
+			Endpoint:          "https://prod.k8s.internal:6443",
+			TalosVersion:      "v1.14.0",
 			KubernetesVersion: "v1.33.0",
 			SecretsBundleEnc:  enc,
 			SecretsNonce:      nonce,
 			SecretsKeyID:      keyID,
 		}
 		if err := st.CreateCluster(ctx, c); err != nil {
-			t.Fatalf("CreateCluster %s: %v", name, err)
+			t.Fatalf("CreateCluster: %v", err)
 		}
-		return c
-	}
-	srcCluster := mkCluster("source-cluster")
-	dstCluster := mkCluster("dest-cluster")
-
-	m := &store.Machine{
-		Name:              "cp-move",
-		ClusterID:         &srcCluster.ID,
-		Role:              "controlplane",
-		ManagementAddress: "10.0.1.10",
-	}
-	if err := st.CreateMachine(ctx, m); err != nil {
-		t.Fatalf("CreateMachine: %v", err)
+		cp1 := &store.Machine{Name: "cp-1", ClusterID: &c.ID, Role: "controlplane", ManagementAddress: "10.0.2.1"}
+		cp2 := &store.Machine{Name: "cp-2", ClusterID: &c.ID, Role: "controlplane", ManagementAddress: "10.0.2.2"}
+		if err := st.CreateMachine(ctx, cp1); err != nil {
+			t.Fatalf("CreateMachine cp1: %v", err)
+		}
+		if err := st.CreateMachine(ctx, cp2); err != nil {
+			t.Fatalf("CreateMachine cp2: %v", err)
+		}
+		return st, km, eng, c
 	}
 
-	// 1. Reset failure must abort move, keep source cluster membership, and never apply destination config.
-	failFake := &fakeNodeClient{resetErr: errors.New("reset denied")}
-	failOp := &store.Operation{
-		Kind:       "MOVE_MACHINE",
-		ClusterID:  dstCluster.ID,
-		MachineIDs: []string{m.ID},
-		Status:     "PENDING",
-		Progress: map[string]any{
-			"move": map[string]any{
-				"source_cluster_id": srcCluster.ID,
-				"source_role":       "controlplane",
-				"target_cluster_id": dstCluster.ID,
-				"target_role":       "worker",
+	tests := []struct {
+		name              string
+		opID              string
+		kind              string
+		targetVersion     string
+		dryRun            bool
+		fake              func() *fakeNodeClient
+		wantStatus        string
+		wantTalosVersion  string
+		wantK8sVersion    string
+		wantUpgradedCount int
+		checkFake         func(t *testing.T, f *fakeNodeClient)
+	}{
+		{
+			name:          "pre-upgrade etcd quorum failure aborts before disrupting first controlplane",
+			opID:          "op-precheck-fail",
+			kind:          "UPGRADE_TALOS",
+			targetVersion: "v1.14.1",
+			fake: func() *fakeNodeClient {
+				return &fakeNodeClient{precheckQuorumErr: errors.New("insufficient etcd quorum margin: 2/2 voters")}
+			},
+			wantStatus:       "FAILED",
+			wantTalosVersion: "v1.14.0",
+			wantK8sVersion:   "v1.33.0",
+			checkFake: func(t *testing.T, f *fakeNodeClient) {
+				t.Helper()
+				if f.precheckQuorumCalls != 1 {
+					t.Fatalf("precheckQuorumCalls = %d, want 1", f.precheckQuorumCalls)
+				}
 			},
 		},
-	}
-	_ = st.CreateOperation(ctx, failOp)
-
-	execFail := NewExecutor(st, km, nil, eng, failFake, nil)
-	execFail.SetSyncMode(true)
-	_, _ = execFail.StartOperation(ctx, &pluginv1.StartOperationRequest{
-		OperationId: failOp.ID,
-		Kind:        "MOVE_MACHINE",
-		ClusterId:   dstCluster.ID,
-		MachineIds:  []string{m.ID},
-	})
-	stRes, _ := execFail.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: failOp.ID})
-	if stRes.GetStatus() != "FAILED" {
-		t.Fatalf("expected FAILED when reset fails, got %q", stRes.GetStatus())
-	}
-	if len(failFake.appliedAddrs) != 0 {
-		t.Fatalf("destination config must NOT be applied after reset failure")
-	}
-	if len(failFake.etcdLeaveConfigs) != 1 || !strings.Contains(string(failFake.etcdLeaveConfigs[0]), "context: source-cluster") {
-		t.Fatalf("expected EtcdLeave to use source-cluster credentials, got: %q", failFake.etcdLeaveConfigs)
-	}
-	if len(failFake.resetTalosConfigs) != 1 || !strings.Contains(string(failFake.resetTalosConfigs[0]), "context: source-cluster") {
-		t.Fatalf("expected Reset to use source-cluster credentials, got: %q", failFake.resetTalosConfigs)
-	}
-	stillSrc, _ := st.GetMachine(ctx, m.ID)
-	if stillSrc.ClusterID == nil || *stillSrc.ClusterID != srcCluster.ID {
-		t.Fatalf("machine membership should remain in source-cluster on reset failure")
-	}
-
-	// 2. Maintenance-mode API verification failure must abort BEFORE changing membership or applying destination config.
-	maintFailFake := &fakeNodeClient{waitMaintenanceErr: errors.New("still serving old mTLS apid")}
-	maintFailOp := &store.Operation{
-		Kind:       "MOVE_MACHINE",
-		ClusterID:  dstCluster.ID,
-		MachineIDs: []string{m.ID},
-		Status:     "PENDING",
-		Progress: map[string]any{
-			"move": map[string]any{
-				"source_cluster_id": srcCluster.ID,
-				"source_role":       "controlplane",
-				"target_cluster_id": dstCluster.ID,
-				"target_role":       "worker",
+		{
+			name:              "stale node version halts rollout after cp-1 and rolls back cluster version",
+			opID:              "op-stale-upg",
+			kind:              "UPGRADE_TALOS",
+			targetVersion:     "v1.14.1",
+			fake:              func() *fakeNodeClient { return &fakeNodeClient{verifyVersion: "v1.14.0"} },
+			wantStatus:        "FAILED",
+			wantTalosVersion:  "v1.14.0",
+			wantK8sVersion:    "v1.33.0",
+			wantUpgradedCount: 1,
+			checkFake: func(t *testing.T, f *fakeNodeClient) {
+				t.Helper()
+				if len(f.verifiedEtcdFlags) != 1 || !f.verifiedEtcdFlags[0] {
+					t.Fatalf("expected etcd quorum check enabled for controlplane node")
+				}
+				if len(f.verifiedCPAddrs) != 1 || len(f.verifiedCPAddrs[0]) != 2 || f.verifiedRemainingCounts[0] != 1 {
+					t.Fatalf("expected 2 CP addrs and remaining=1, got addrs=%v remaining=%v", f.verifiedCPAddrs, f.verifiedRemainingCounts)
+				}
 			},
 		},
-	}
-	_ = st.CreateOperation(ctx, maintFailOp)
-	execMaintFail := NewExecutor(st, km, nil, eng, maintFailFake, nil)
-	execMaintFail.SetSyncMode(true)
-	_, _ = execMaintFail.StartOperation(ctx, &pluginv1.StartOperationRequest{
-		OperationId: maintFailOp.ID,
-		Kind:        "MOVE_MACHINE",
-		ClusterId:   dstCluster.ID,
-		MachineIds:  []string{m.ID},
-	})
-	stMaintFail, _ := execMaintFail.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: maintFailOp.ID})
-	if stMaintFail.GetStatus() != "FAILED" {
-		t.Fatalf("expected FAILED when WaitMaintenanceReady fails, got %q", stMaintFail.GetStatus())
-	}
-	if len(maintFailFake.waitMaintenanceAddrs) != 1 || len(maintFailFake.appliedAddrs) != 0 {
-		t.Fatalf("expected WaitMaintenanceReady attempted and zero ApplyConfiguration calls, got wait=%v apply=%v", maintFailFake.waitMaintenanceAddrs, maintFailFake.appliedAddrs)
-	}
-	stillSrcAfterMaintFail, _ := st.GetMachine(ctx, m.ID)
-	if stillSrcAfterMaintFail.ClusterID == nil || *stillSrcAfterMaintFail.ClusterID != srcCluster.ID {
-		t.Fatalf("machine membership MUST remain in source-cluster when WaitMaintenanceReady fails")
-	}
-
-	// 3. Successful reset + maintenance-mode API readiness transitions membership and applies destination config.
-	okFake := &fakeNodeClient{}
-	okOp := &store.Operation{
-		Kind:       "MOVE_MACHINE",
-		ClusterID:  dstCluster.ID,
-		MachineIDs: []string{m.ID},
-		Status:     "PENDING",
-		Progress: map[string]any{
-			"move": map[string]any{
-				"source_cluster_id": srcCluster.ID,
-				"source_role":       "controlplane",
-				"target_cluster_id": dstCluster.ID,
-				"target_role":       "worker",
+		{
+			name:          "failing UpgradeKubernetes backend fails op without bumping version",
+			opID:          "op-k8s-fail",
+			kind:          "UPGRADE_KUBERNETES",
+			targetVersion: "v1.33.1",
+			fake: func() *fakeNodeClient {
+				return &fakeNodeClient{k8sUpgradeErr: errors.New("upgrade-k8s preflight failed")}
 			},
+			wantStatus:       "FAILED",
+			wantTalosVersion: "v1.14.0",
+			wantK8sVersion:   "v1.33.0",
+		},
+		{
+			name:             "dry-run UpgradeKubernetes does not persist target version",
+			opID:             "op-k8s-dry",
+			kind:             "UPGRADE_KUBERNETES",
+			targetVersion:    "v1.33.1",
+			dryRun:           true,
+			fake:             func() *fakeNodeClient { return &fakeNodeClient{} },
+			wantStatus:       "SUCCEEDED",
+			wantTalosVersion: "v1.14.0",
+			wantK8sVersion:   "v1.33.0",
+		},
+		{
+			name:             "verified UpgradeKubernetes succeeds and persists target version",
+			opID:             "op-k8s-ok",
+			kind:             "UPGRADE_KUBERNETES",
+			targetVersion:    "v1.33.1",
+			fake:             func() *fakeNodeClient { return &fakeNodeClient{} },
+			wantStatus:       "SUCCEEDED",
+			wantTalosVersion: "v1.14.0",
+			wantK8sVersion:   "v1.33.1",
 		},
 	}
-	_ = st.CreateOperation(ctx, okOp)
-	execOK := NewExecutor(st, km, nil, eng, okFake, nil)
-	execOK.SetSyncMode(true)
-	_, _ = execOK.StartOperation(ctx, &pluginv1.StartOperationRequest{
-		OperationId: okOp.ID,
-		Kind:        "MOVE_MACHINE",
-		ClusterId:   dstCluster.ID,
-		MachineIds:  []string{m.ID},
-	})
-	stOK, _ := execOK.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: okOp.ID})
-	if stOK.GetStatus() != "SUCCEEDED" {
-		t.Fatalf("expected SUCCEEDED move, got %+v", stOK)
-	}
-	if len(okFake.waitMaintenanceAddrs) != 1 || len(okFake.appliedAddrs) != 1 {
-		t.Fatalf("expected WaitMaintenanceReady + destination ApplyConfiguration, got wait=%v apply=%v", okFake.waitMaintenanceAddrs, okFake.appliedAddrs)
-	}
-	if len(okFake.waitReachableAddrs) != 0 {
-		t.Fatalf("expected WaitMaintenanceReady instead of plain TCP WaitReachable, got %v", okFake.waitReachableAddrs)
-	}
-	moved, _ := st.GetMachine(ctx, m.ID)
-	if moved.ClusterID == nil || *moved.ClusterID != dstCluster.ID || moved.Role != "worker" {
-		t.Fatalf("expected machine transitioned to dest-cluster worker, got %+v", moved)
-	}
-}
 
-func TestUpgradeHealthGateAndK8sBackendVerification(t *testing.T) {
-	ctx := context.Background()
-	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "upg.db"))
-	if err != nil {
-		t.Fatalf("sqlite.Open: %v", err)
-	}
-	defer func() { _ = st.Close() }()
-	km, _ := sigilscrypto.NewEphemeralKeyManager()
-	eng := talos.NewEngine(st, km)
-
-	b, _ := talos.GenerateSecretsBundle("v1.14.0")
-	enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, b)
-	c := &store.Cluster{
-		Name:              "prod",
-		Endpoint:          "https://prod.k8s.internal:6443",
-		TalosVersion:      "v1.14.0",
-		KubernetesVersion: "v1.33.0",
-		SecretsBundleEnc:  enc,
-		SecretsNonce:      nonce,
-		SecretsKeyID:      keyID,
-	}
-	_ = st.CreateCluster(ctx, c)
-	cp1 := &store.Machine{Name: "cp-1", ClusterID: &c.ID, Role: "controlplane", ManagementAddress: "10.0.2.1"}
-	cp2 := &store.Machine{Name: "cp-2", ClusterID: &c.ID, Role: "controlplane", ManagementAddress: "10.0.2.2"}
-	_ = st.CreateMachine(ctx, cp1)
-	_ = st.CreateMachine(ctx, cp2)
-
-	// 0. Pre-upgrade quorum margin failure MUST abort BEFORE disrupting even the first control-plane node!
-	precheckFailFake := &fakeNodeClient{precheckQuorumErr: errors.New("insufficient etcd quorum margin: 2/2 voters")}
-	execPrecheckFail := NewExecutor(st, km, nil, eng, precheckFailFake, nil)
-	execPrecheckFail.SetSyncMode(true)
-	_, _ = execPrecheckFail.StartOperation(ctx, &pluginv1.StartOperationRequest{
-		OperationId:   "op-precheck-fail",
-		Kind:          "UPGRADE_TALOS",
-		ClusterId:     c.ID,
-		TargetVersion: "v1.14.1",
-	})
-	stPreFail, _ := execPrecheckFail.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: "op-precheck-fail"})
-	if stPreFail.GetStatus() != "FAILED" {
-		t.Fatalf("expected FAILED when pre-upgrade etcd quorum margin fails, got %q", stPreFail.GetStatus())
-	}
-	if precheckFailFake.precheckQuorumCalls != 1 || len(precheckFailFake.upgradedImages) != 0 {
-		t.Fatalf("expected precheck called once and ZERO nodes upgraded, got prechecks=%d upgraded=%d", precheckFailFake.precheckQuorumCalls, len(precheckFailFake.upgradedImages))
-	}
-	curCluster, _ := st.GetCluster(ctx, c.ID)
-	if curCluster.TalosVersion != "v1.14.0" {
-		t.Fatalf("expected cluster.TalosVersion rolled back to v1.14.0 on precheck failure, got %q", curCluster.TalosVersion)
-	}
-
-	// 1. Stale version reported by cp-1 must FAIL the upgrade and halt before touching cp-2!
-	staleFake := &fakeNodeClient{verifyVersion: "v1.14.0"}
-	execStale := NewExecutor(st, km, nil, eng, staleFake, nil)
-	execStale.SetSyncMode(true)
-	_, _ = execStale.StartOperation(ctx, &pluginv1.StartOperationRequest{
-		OperationId:   "op-stale-upg",
-		Kind:          "UPGRADE_TALOS",
-		ClusterId:     c.ID,
-		TargetVersion: "v1.14.1",
-	})
-	stStale, _ := execStale.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: "op-stale-upg"})
-	if stStale.GetStatus() != "FAILED" {
-		t.Fatalf("expected FAILED when node still reports old version v1.14.0, got %q", stStale.GetStatus())
-	}
-	if len(staleFake.upgradedImages) != 1 {
-		t.Fatalf("expected rollout to halt after cp-1 failed verification, but upgraded %d nodes", len(staleFake.upgradedImages))
-	}
-	if len(staleFake.verifiedEtcdFlags) != 1 || !staleFake.verifiedEtcdFlags[0] {
-		t.Fatalf("expected etcd quorum check to be enabled for controlplane node")
-	}
-	if len(staleFake.verifiedCPAddrs) != 1 || len(staleFake.verifiedCPAddrs[0]) != 2 || staleFake.verifiedRemainingCounts[0] != 1 {
-		t.Fatalf("expected all 2 CP addresses and remainingCPUpgrades=1 passed to VerifyNodeUpgrade, got addrs=%v remaining=%v", staleFake.verifiedCPAddrs, staleFake.verifiedRemainingCounts)
-	}
-	curCluster, _ = st.GetCluster(ctx, c.ID)
-	if curCluster.TalosVersion != "v1.14.0" {
-		t.Fatalf("expected cluster.TalosVersion rolled back to v1.14.0 on failure, got %q", curCluster.TalosVersion)
-	}
-
-	// 2. Failing UpgradeKubernetes backend must FAIL operation and NOT bump cluster.KubernetesVersion.
-	k8sFailFake := &fakeNodeClient{k8sUpgradeErr: errors.New("upgrade-k8s preflight failed")}
-	execK8sFail := NewExecutor(st, km, nil, eng, k8sFailFake, nil)
-	execK8sFail.SetSyncMode(true)
-	_, _ = execK8sFail.StartOperation(ctx, &pluginv1.StartOperationRequest{
-		OperationId:   "op-k8s-fail",
-		Kind:          "UPGRADE_KUBERNETES",
-		ClusterId:     c.ID,
-		TargetVersion: "v1.33.1",
-	})
-	stK8sFail, _ := execK8sFail.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: "op-k8s-fail"})
-	if stK8sFail.GetStatus() != "FAILED" {
-		t.Fatalf("expected FAILED when UpgradeKubernetes backend fails, got %q", stK8sFail.GetStatus())
-	}
-	curCluster, _ = st.GetCluster(ctx, c.ID)
-	if curCluster.KubernetesVersion != "v1.33.0" {
-		t.Fatalf("expected cluster.KubernetesVersion unchanged on failed upgrade, got %q", curCluster.KubernetesVersion)
-	}
-
-	// 3. Dry-run UpgradeKubernetes must NOT persist target KubernetesVersion.
-	k8sOKFake := &fakeNodeClient{}
-	execK8sOK := NewExecutor(st, km, nil, eng, k8sOKFake, nil)
-	execK8sOK.SetSyncMode(true)
-	_, _ = execK8sOK.StartOperation(ctx, &pluginv1.StartOperationRequest{
-		OperationId:   "op-k8s-dry",
-		Kind:          "UPGRADE_KUBERNETES",
-		ClusterId:     c.ID,
-		TargetVersion: "v1.33.1",
-		DryRun:        true,
-	})
-	curCluster, _ = st.GetCluster(ctx, c.ID)
-	if curCluster.KubernetesVersion != "v1.33.0" {
-		t.Fatalf("expected dry-run UpgradeKubernetes not to persist version, got %q", curCluster.KubernetesVersion)
-	}
-
-	// 4. Verified UpgradeKubernetes succeeds and persists KubernetesVersion.
-	_, _ = execK8sOK.StartOperation(ctx, &pluginv1.StartOperationRequest{
-		OperationId:   "op-k8s-ok",
-		Kind:          "UPGRADE_KUBERNETES",
-		ClusterId:     c.ID,
-		TargetVersion: "v1.33.1",
-	})
-	curCluster, _ = st.GetCluster(ctx, c.ID)
-	if curCluster.KubernetesVersion != "v1.33.1" {
-		t.Fatalf("expected verified UpgradeKubernetes to update version to v1.33.1, got %q", curCluster.KubernetesVersion)
-	}
-
-	// 5. Two operations targeting the SAME target version (v1.14.1):
-	// Op 1 starts first; while Op 1 is in flight, Op 2 completes and succeeds (recording v1.14.1),
-	// and an unrelated cluster field (ReconcilePolicy) is updated. When Op 1 then FAILS, it MUST NOT
-	// revert cluster.TalosVersion back to v1.14.0 or overwrite ReconcilePolicy!
-	op1FailFake := &hookedUpgradeClient{
-		fakeNodeClient: &fakeNodeClient{verifyErr: errors.New("op1 failed verification")},
-		onUpgrade: func() {
-			// While Op 1 is running, Op 2 targeting the same v1.14.1 succeeds!
-			op2OK := NewExecutor(st, km, nil, eng, &fakeNodeClient{}, nil)
-			op2OK.SetSyncMode(true)
-			_, _ = op2OK.StartOperation(ctx, &pluginv1.StartOperationRequest{
-				OperationId:   "op-same-target-2",
-				Kind:          "UPGRADE_TALOS",
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, km, eng, c := seedUpgradeFixture(t)
+			fake := tc.fake()
+			exec := NewExecutor(st, km, nil, eng, fake, nil)
+			exec.SetSyncMode(true)
+			_, _ = exec.StartOperation(ctx, &pluginv1.StartOperationRequest{
+				OperationId:   tc.opID,
+				Kind:          tc.kind,
 				ClusterId:     c.ID,
-				TargetVersion: "v1.14.1",
+				TargetVersion: tc.targetVersion,
+				DryRun:        tc.dryRun,
 			})
-			cur, _ := st.GetCluster(ctx, c.ID)
-			cur.ReconcilePolicy = "auto_no_reboot"
-			_ = st.UpdateCluster(ctx, cur)
-		},
-	}
-	execOp1 := NewExecutor(st, km, nil, eng, op1FailFake, nil)
-	execOp1.SetSyncMode(true)
-	_, _ = execOp1.StartOperation(ctx, &pluginv1.StartOperationRequest{
-		OperationId:   "op-same-target-1",
-		Kind:          "UPGRADE_TALOS",
-		ClusterId:     c.ID,
-		TargetVersion: "v1.14.1",
-	})
-	afterFail, _ := st.GetCluster(ctx, c.ID)
-	if afterFail.ReconcilePolicy != "auto_no_reboot" {
-		t.Fatalf("failed upgrade clobbered unrelated cluster ReconcilePolicy: got %q", afterFail.ReconcilePolicy)
-	}
-	if afterFail.TalosVersion != "v1.14.1" {
-		t.Fatalf("failed op1 reverted cluster.TalosVersion from successful op2's v1.14.1 to %q", afterFail.TalosVersion)
+			stRes, _ := exec.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: tc.opID})
+			if stRes.GetStatus() != tc.wantStatus {
+				t.Fatalf("status = %q, want %q", stRes.GetStatus(), tc.wantStatus)
+			}
+			if len(fake.upgradedImages) != tc.wantUpgradedCount {
+				t.Fatalf("upgradedImages = %d, want %d", len(fake.upgradedImages), tc.wantUpgradedCount)
+			}
+			if tc.checkFake != nil {
+				tc.checkFake(t, fake)
+			}
+			curCluster, err := st.GetCluster(ctx, c.ID)
+			if err != nil {
+				t.Fatalf("GetCluster: %v", err)
+			}
+			if curCluster.TalosVersion != tc.wantTalosVersion || curCluster.KubernetesVersion != tc.wantK8sVersion {
+				t.Fatalf("cluster versions = (talos=%q k8s=%q), want (talos=%q k8s=%q)",
+					curCluster.TalosVersion, curCluster.KubernetesVersion, tc.wantTalosVersion, tc.wantK8sVersion)
+			}
+		})
 	}
 
-	// 6. Cancelling an in-flight UpgradeTalos MUST NOT leave the target version recorded on the cluster.
-	enteredVerify := make(chan struct{}, 1)
-	cancelDone := make(chan struct{}, 1)
-	cancelClient := &hookedUpgradeClient{
-		fakeNodeClient: &fakeNodeClient{},
-		onVerify: func(vCtx context.Context) error {
-			select {
-			case enteredVerify <- struct{}{}:
-			default:
-			}
-			<-vCtx.Done()
-			return vCtx.Err()
-		},
-	}
-	execCancel := NewExecutor(st, km, nil, eng, cancelClient, func(_ context.Context, ev *ProgressUpdate) error {
-		if ev.Step == "complete" {
-			select {
-			case cancelDone <- struct{}{}:
-			default:
-			}
+	t.Run("failed op does not revert concurrent newer upgrade or clobber unrelated cluster fields", func(t *testing.T) {
+		st, km, eng, c := seedUpgradeFixture(t)
+		op1FailFake := &hookedUpgradeClient{
+			fakeNodeClient: &fakeNodeClient{verifyErr: errors.New("op1 failed verification")},
+			onUpgrade: func() {
+				op2OK := NewExecutor(st, km, nil, eng, &fakeNodeClient{}, nil)
+				op2OK.SetSyncMode(true)
+				_, _ = op2OK.StartOperation(ctx, &pluginv1.StartOperationRequest{
+					OperationId:   "op-same-target-2",
+					Kind:          "UPGRADE_TALOS",
+					ClusterId:     c.ID,
+					TargetVersion: "v1.14.1",
+				})
+				cur, _ := st.GetCluster(ctx, c.ID)
+				cur.ReconcilePolicy = "auto_no_reboot"
+				_ = st.UpdateCluster(ctx, cur)
+			},
 		}
-		return nil
+		execOp1 := NewExecutor(st, km, nil, eng, op1FailFake, nil)
+		execOp1.SetSyncMode(true)
+		_, _ = execOp1.StartOperation(ctx, &pluginv1.StartOperationRequest{
+			OperationId:   "op-same-target-1",
+			Kind:          "UPGRADE_TALOS",
+			ClusterId:     c.ID,
+			TargetVersion: "v1.14.1",
+		})
+		afterFail, _ := st.GetCluster(ctx, c.ID)
+		if afterFail.ReconcilePolicy != "auto_no_reboot" {
+			t.Fatalf("failed upgrade clobbered unrelated cluster ReconcilePolicy: got %q", afterFail.ReconcilePolicy)
+		}
+		if afterFail.TalosVersion != "v1.14.1" {
+			t.Fatalf("failed op1 reverted cluster.TalosVersion from successful op2's v1.14.1 to %q", afterFail.TalosVersion)
+		}
 	})
-	if _, err := execCancel.StartOperation(ctx, &pluginv1.StartOperationRequest{
-		OperationId:   "op-cancel-upg",
-		Kind:          "UPGRADE_TALOS",
-		ClusterId:     c.ID,
-		TargetVersion: "v1.14.2",
-	}); err != nil {
-		t.Fatalf("StartOperation cancel test: %v", err)
-	}
-	<-enteredVerify
-	if _, err := execCancel.CancelOperation(ctx, &pluginv1.CancelOperationRequest{OperationId: "op-cancel-upg"}); err != nil {
-		t.Fatalf("CancelOperation: %v", err)
-	}
-	<-cancelDone
-	afterCancel, _ := st.GetCluster(ctx, c.ID)
-	if afterCancel.TalosVersion != "v1.14.1" {
-		t.Fatalf("cancelled UpgradeTalos left target version recorded: expected v1.14.1, got %q", afterCancel.TalosVersion)
-	}
+
+	t.Run("cancelling in-flight UpgradeTalos does not leave target version recorded", func(t *testing.T) {
+		st, km, eng, c := seedUpgradeFixture(t)
+		enteredVerify := make(chan struct{}, 1)
+		cancelDone := make(chan struct{}, 1)
+		cancelClient := &hookedUpgradeClient{
+			fakeNodeClient: &fakeNodeClient{},
+			onVerify: func(vCtx context.Context) error {
+				select {
+				case enteredVerify <- struct{}{}:
+				default:
+				}
+				<-vCtx.Done()
+				return vCtx.Err()
+			},
+		}
+		execCancel := NewExecutor(st, km, nil, eng, cancelClient, func(_ context.Context, ev *ProgressUpdate) error {
+			if ev.Step == "complete" {
+				select {
+				case cancelDone <- struct{}{}:
+				default:
+				}
+			}
+			return nil
+		})
+		if _, err := execCancel.StartOperation(ctx, &pluginv1.StartOperationRequest{
+			OperationId:   "op-cancel-upg",
+			Kind:          "UPGRADE_TALOS",
+			ClusterId:     c.ID,
+			TargetVersion: "v1.14.2",
+		}); err != nil {
+			t.Fatalf("StartOperation cancel test: %v", err)
+		}
+		<-enteredVerify
+		if _, err := execCancel.CancelOperation(ctx, &pluginv1.CancelOperationRequest{OperationId: "op-cancel-upg"}); err != nil {
+			t.Fatalf("CancelOperation: %v", err)
+		}
+		<-cancelDone
+		afterCancel, _ := st.GetCluster(ctx, c.ID)
+		if afterCancel.TalosVersion != "v1.14.0" {
+			t.Fatalf("cancelled UpgradeTalos left target version recorded: expected v1.14.0, got %q", afterCancel.TalosVersion)
+		}
+	})
 }
 
 type hookedUpgradeClient struct {
