@@ -10,9 +10,9 @@ verification and upgrading workers across at most one `TopologyNode` failure dom
 (`failure_domain_kind`, e.g., `cab-pair` or `availability-zone`) at a time.
 (Constrained by: `S-0004 R1`, `S-0006 R1`)
 
-#### Scenario: Rolling upgrade respects cab-pair failure domains
-- **WHEN** `UpgradeTalos` runs on a cluster spanning `cab-pair:pair-01` and `cab-pair:pair-02` with `failure_domain_kind = "cab-pair"`
-- **THEN** control-plane nodes upgrade one by one with etcd quorum checks, and workers in `pair-02` do not begin upgrading until `pair-01` completes healthy
+#### Scenario: Rolling upgrade respects cab-pair failure domains by topology node identity
+- **WHEN** `UpgradeTalos` runs on a cluster spanning `site:dc1/cab-pair:pair-01` and `site:dc2/cab-pair:pair-01` with `failure_domain_kind = "cab-pair"`
+- **THEN** control-plane nodes upgrade one by one with etcd quorum checks, and workers are grouped by `TopologyNode` ID (`domain_id`) rather than bare node name so identically named domains across sites execute in separate sequential waves
 
 #### Scenario: Preserve per-node hardware schematic on upgrade
 - **WHEN** `UpgradeTalos` bumps a cluster from `v1.14.0` to `v1.14.1`
@@ -25,8 +25,10 @@ verification and upgrading workers across at most one `TopologyNode` failure dom
 ### Requirement: Orchestrated Kubernetes upgrades
 The system SHALL expose `OperationsService.UpgradeKubernetes` to execute the Talos
 `upgrade-k8s` workflow (preflight → control-plane manifests → kubelet rollout →
-cluster addons) and update `cluster.kubernetes_version` upon verified completion.
+cluster addons) and atomically update `cluster.kubernetes_version` upon verified
+completion across both callback (`ReportOperationProgress`) and executor-polling
+(`GetOperation`) finalization paths.
 
 #### Scenario: Successful Kubernetes upgrade
 - **WHEN** `UpgradeKubernetes` runs for a healthy cluster targeting a supported Kubernetes version
-- **THEN** preflight, control-plane, kubelet, and addon stages complete in order and `cluster.kubernetes_version` is updated
+- **THEN** preflight, control-plane, kubelet, and addon stages complete in order and `cluster.kubernetes_version` is updated transactionally regardless of whether completion is observed via callback or executor status polling

@@ -53,6 +53,10 @@ client private keys in Temporal workflow inputs or event history.
 - **WHEN** a bare-metal reboot wait exceeds 5 minutes and a follow-up activity runs
 - **THEN** the activity mints a fresh 5-minute ephemeral cert from `CredentialService` in memory without failing on an expired cert
 
+#### Scenario: Remote executor refuses control-plane move destination before reset
+- **WHEN** `MoveMachine` targets a `controlplane` destination while a remote executor is configured
+- **THEN** Sigils core and the Temporal executor reject the move before issuing `EtcdLeave` or `Reset` so control-plane issuing CA private keys never leave the trusted core boundary (`S-0008 R3`) and the node is never stranded in Maintenance Mode
+
 ### Requirement: Reference Cloud Instance and CMDB Enricher plugins
 The reference cloud instance and CMDB enricher plugins SHALL ship as standalone
 plugin binaries implementing `sigils.plugin.v1.EnricherPluginService` outside Sigils
