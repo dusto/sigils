@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package sigils.plugin.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// StartOperationRequest carries ONLY IDs and operational intent — NEVER secrets.Bundle or CA keys (S-0008 R3).
+message StartOperationRequest {
+  string operation_id = 1;
+  string kind = 2;
+  string cluster_id = 3;
+  repeated string machine_ids = 4;
+  string desired_config_hash = 5;
+  string apply_mode = 6;
+  int32 try_timeout_seconds = 7;
+  bool insecure_maintenance_mode = 8;
+  bool dry_run = 9;
+  string failure_domain_kind = 10;
+  string target_version = 11;
+  string callback_endpoint = 12;
+  int32 max_concurrency_per_domain = 13;
+}
+
+message StartOperationResponse {
+  string external_execution_id = 1;
+  string external_run_id = 2;
+  google.protobuf.Timestamp accepted_at = 3;
+}
+
+message MachineStepStatus {
+  string machine_id = 1;
+  string status = 2;
+  string step = 3;
+  string message = 4;
+  string error = 5;
+}
+
+message OperationStatus {
+  string operation_id = 1;
+  string status = 2;
+  repeated MachineStepStatus machine_statuses = 3;
+  string error_detail = 4;
+}
+
+message GetOperationStatusRequest {
+  string operation_id = 1;
+  string external_execution_id = 2;
+}
+
+message GetOperationStatusResponse {
+  OperationStatus status = 1;
+}
+
+message CancelOperationRequest {
+  string operation_id = 1;
+  string external_execution_id = 2;
+}
+
+message CancelOperationResponse {
+  OperationStatus status = 1;
+}
+
+message WatchOperationRequest {
+  string operation_id = 1;
+  string external_execution_id = 2;
+}
+
+message OperationEvent {
+  string operation_id = 1;
+  string machine_id = 2;
+  string status = 3;
+  string step = 4;
+  string message = 5;
+  string applied_config_hash = 6;
+  string observed_talos_version = 7;
+  string observed_k8s_version = 8;
+  string observed_schematic_id = 9;
+  google.protobuf.Timestamp timestamp = 10;
+}
+
+message WatchOperationResponse {
+  OperationEvent event = 1;
+}
+
+service ExecutorPluginService {
+  rpc StartOperation(StartOperationRequest) returns (StartOperationResponse);
+  rpc GetOperationStatus(GetOperationStatusRequest) returns (GetOperationStatusResponse);
+  rpc CancelOperation(CancelOperationRequest) returns (CancelOperationResponse);
+  rpc WatchOperation(WatchOperationRequest) returns (stream WatchOperationResponse);
+}

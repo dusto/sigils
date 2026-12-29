@@ -59,6 +59,16 @@ func NewEnricherRouter(s store.Store, celEngine *CELEngine, enrichers ...Enriche
 	}
 }
 
+// Register appends one or more enrichers to the ordered enrichment chain.
+func (r *EnricherRouter) Register(enrichers ...Enricher) {
+	r.enrichers = append(r.enrichers, enrichers...)
+}
+
+// Enrichers returns the currently registered enrichers in execution order.
+func (r *EnricherRouter) Enrichers() []Enricher {
+	return append([]Enricher(nil), r.enrichers...)
+}
+
 // EnrichMachine runs the configured enricher chain, evaluates CEL LabelRules, auto-vivifies topology,
 // updates facts and auto_labels without ever modifying manual_labels/managed_by/owner_ref (S-0004 R3),
 // and transactionally re-evaluates cluster membership (S-0005 R2).

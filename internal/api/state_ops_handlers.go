@@ -1,0 +1,1523 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/google/uuid"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	pluginv1 "github.com/dusto/sigils/gen/proto/sigils/plugin/v1"
+	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
+	sigilscrypto "github.com/dusto/sigils/internal/crypto"
+	"github.com/dusto/sigils/internal/inventory"
+	"github.com/dusto/sigils/internal/plugin"
+	"github.com/dusto/sigils/internal/state"
+	"github.com/dusto/sigils/internal/store"
+	"github.com/dusto/sigils/internal/talos"
+)
+
+// StateHandler implements sigilsv1connect.StateServiceHandler.
+type StateHandler struct {
+	mgr *state.Manager
+	km  sigilscrypto.KeyManager
+}
+
+// NewStateHandler constructs or executes NewStateHandler.
+func NewStateHandler(mgr *state.Manager, km sigilscrypto.KeyManager) *StateHandler {
+	return &StateHandler{mgr: mgr, km: km}
+}
+
+// GetEncryptionPublicKey handles the GetEncryptionPublicKey ConnectRPC method.
+func (h *StateHandler) GetEncryptionPublicKey(_ context.Context, _ *connect.Request[sigilsv1.GetEncryptionPublicKeyRequest]) (*connect.Response[sigilsv1.GetEncryptionPublicKeyResponse], error) {
+	pub, err := h.km.PublicKey()
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	return connect.NewResponse(&sigilsv1.GetEncryptionPublicKeyResponse{
+		KeyId:     h.km.KeyID(),
+		PublicKey: pub,
+		Algorithm: sigilscrypto.AlgMLKEM1024,
+	}), nil
+}
+
+// ExportState handles the ExportState ConnectRPC method.
+func (h *StateHandler) ExportState(ctx context.Context, req *connect.Request[sigilsv1.ExportStateRequest]) (*connect.Response[sigilsv1.ExportStateResponse], error) {
+	opts := state.ExportOptions{
+		TargetPublicKey: req.Msg.GetTargetPublicKey(),
+		TargetKeyID:     req.Msg.GetTargetKeyId(),
+	}
+	if req.Msg.GetSign() {
+		kp, err := sigilscrypto.GenerateMLDSA87Key()
+		if err != nil {
+			return nil, toConnectErr(err)
+		}
+		opts.SigningKey = kp
+	}
+	exp, err := h.mgr.Export(ctx, opts)
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	return connect.NewResponse(&sigilsv1.ExportStateResponse{
+		Snapshot:         exp.SnapshotBytes,
+		Checksum:         exp.Checksum,
+		Signature:        exp.Signature,
+		SigningPublicKey: exp.SigningPublicKey,
+		KeyId:            exp.KeyID,
+	}), nil
+}
+
+// ImportState handles the ImportState ConnectRPC method.
+func (h *StateHandler) ImportState(ctx context.Context, req *connect.Request[sigilsv1.ImportStateRequest]) (*connect.Response[sigilsv1.ImportStateResponse], error) {
+	res, err := h.mgr.Import(ctx, req.Msg.GetSnapshot(), req.Msg.GetChecksum(), req.Msg.GetSignature(), req.Msg.GetSigningPublicKey(), req.Msg.GetDryRun())
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	return connect.NewResponse(&sigilsv1.ImportStateResponse{
+		Applied:               res.Applied,
+		ClustersImported:      int32(res.ClustersImported),
+		MachinesImported:      int32(res.MachinesImported),
+		TopologyNodesImported: int32(res.TopologyNodesImported),
+		PatchesImported:       int32(res.PatchesImported),
+		Conflicts:             res.Conflicts,
+	}), nil
+}
+
+// RotateMasterKey handles the RotateMasterKey ConnectRPC method.
+func (h *StateHandler) RotateMasterKey(ctx context.Context, _ *connect.Request[sigilsv1.RotateMasterKeyRequest]) (*connect.Response[sigilsv1.RotateMasterKeyResponse], error) {
+	newKeyID, count, err := h.mgr.RotateMasterKey(ctx)
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	return connect.NewResponse(&sigilsv1.RotateMasterKeyResponse{
+		NewKeyId:          newKeyID,
+		ClustersRewrapped: int32(count),
+	}), nil
+}
+
+const maxOperationSubscriberQueue = 128
+
+type brokerEvent struct {
+	ev         *sigilsv1.OperationEvent
+	opTerminal bool
+}
+
+type operationSubscriber struct {
+	mu       sync.Mutex
+	queue    []brokerEvent
+	overflow bool
+	terminal *brokerEvent
+	notifyCh chan struct{}
+	closed   bool
+}
+
+func (s *operationSubscriber) enqueue(msg brokerEvent) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if msg.opTerminal {
+		// Terminal events are NEVER dropped, even under heavy burst overflow.
+		cp := msg
+		s.terminal = &cp
+	}
+	if len(s.queue) < maxOperationSubscriberQueue {
+		s.queue = append(s.queue, msg)
+	} else {
+		// Record overflow so WatchOperation re-syncs authoritative state from Store.
+		s.overflow = true
+	}
+	s.mu.Unlock()
+	select {
+	case s.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *operationSubscriber) drain() (events []brokerEvent, overflow bool, terminal *brokerEvent) {
+	s.mu.Lock()
+	events = s.queue
+	s.queue = nil
+	overflow = s.overflow
+	s.overflow = false
+	terminal = s.terminal
+	s.mu.Unlock()
+	return events, overflow, terminal
+}
+
+// OperationBroker fans out OperationEvent updates to active WatchOperation streams
+// with lossless terminal delivery and overflow recovery signaling.
+type OperationBroker struct {
+	mu   sync.RWMutex
+	subs map[string]map[*operationSubscriber]struct{}
+}
+
+// NewOperationBroker constructs or executes NewOperationBroker.
+func NewOperationBroker() *OperationBroker {
+	return &OperationBroker{subs: make(map[string]map[*operationSubscriber]struct{})}
+}
+
+// Subscribe registers a lossless-terminal subscriber for opID.
+func (b *OperationBroker) Subscribe(opID string) (*operationSubscriber, func()) {
+	sub := &operationSubscriber{
+		notifyCh: make(chan struct{}, 1),
+	}
+	b.mu.Lock()
+	if b.subs[opID] == nil {
+		b.subs[opID] = make(map[*operationSubscriber]struct{})
+	}
+	b.subs[opID][sub] = struct{}{}
+	b.mu.Unlock()
+	return sub, func() {
+		b.mu.Lock()
+		if m, ok := b.subs[opID]; ok {
+			delete(m, sub)
+			if len(m) == 0 {
+				delete(b.subs, opID)
+			}
+		}
+		b.mu.Unlock()
+		sub.mu.Lock()
+		sub.closed = true
+		sub.mu.Unlock()
+	}
+}
+
+// Publish fans out an operation event; opTerminal indicates whether the parent operation itself has reached a terminal state.
+func (b *OperationBroker) Publish(ev *sigilsv1.OperationEvent, opTerminal bool) {
+	b.mu.RLock()
+	subs := make([]*operationSubscriber, 0, len(b.subs[ev.GetOperationId()]))
+	for sub := range b.subs[ev.GetOperationId()] {
+		subs = append(subs, sub)
+	}
+	b.mu.RUnlock()
+
+	msg := brokerEvent{ev: ev, opTerminal: opTerminal}
+	for _, sub := range subs {
+		sub.enqueue(msg)
+	}
+}
+
+// OpAccessFunc authorizes access to an operation (scoping executor-worker progress
+// callbacks and GetOperation calls to the assigned executor identity and authorized
+// clusters). Callers pass the active store (e.g. transaction store inside WithTx) so
+// policy lookups reuse the held connection instead of stalling a saturated pool.
+type OpAccessFunc func(ctx context.Context, s store.Store, op *store.Operation, action string) error
+
+const defaultLocalOpLeaseTimeout = 10 * time.Minute
+
+// OperationsHandler implements sigilsv1connect.OperationsServiceHandler.
+type OperationsHandler struct {
+	store               store.Store
+	engine              *talos.Engine
+	executor            plugin.Executor
+	remoteExecutor      bool
+	executorIssuer      string
+	executorSubject     string
+	broker              *OperationBroker
+	callbackEndpoint    string
+	opAccess            OpAccessFunc
+	localOpLeaseTimeout time.Duration
+}
+
+// NewOperationsHandler constructs or executes NewOperationsHandler.
+func NewOperationsHandler(s store.Store, engine *talos.Engine, exec plugin.Executor, broker *OperationBroker, callbackEndpoint string) *OperationsHandler {
+	if broker == nil {
+		broker = NewOperationBroker()
+	}
+	return &OperationsHandler{
+		store:               s,
+		engine:              engine,
+		executor:            exec,
+		broker:              broker,
+		callbackEndpoint:    callbackEndpoint,
+		localOpLeaseTimeout: defaultLocalOpLeaseTimeout,
+	}
+}
+
+// SetLocalOpLeaseTimeout configures the lease expiration threshold before an UNKNOWN local
+// or unattached PENDING operation is considered orphaned during status polling.
+func (h *OperationsHandler) SetLocalOpLeaseTimeout(d time.Duration) {
+	if d > 0 {
+		h.localOpLeaseTimeout = d
+	}
+}
+
+// SetOpAccess installs an operation-level authorization hook for progress callbacks and reads.
+func (h *OperationsHandler) SetOpAccess(fn OpAccessFunc) {
+	h.opAccess = fn
+}
+
+// SetExecutorIdentity records the principal identity (issuer and subject) bound to
+// operations dispatched to the configured executor so callbacks verify ownership.
+func (h *OperationsHandler) SetExecutorIdentity(issuer, subject string) {
+	h.executorIssuer = issuer
+	h.executorSubject = subject
+}
+
+// SetExecutor handles the SetExecutor ConnectRPC method.
+func (h *OperationsHandler) SetExecutor(exec plugin.Executor) {
+	h.executor = exec
+}
+
+// SetRemoteExecutor marks whether the attached executor is an external/remote executor
+// (which cannot retrieve control-plane configs containing issuing CA private keys per S-0008 R3).
+func (h *OperationsHandler) SetRemoteExecutor(remote bool) {
+	h.remoteExecutor = remote
+}
+
+func (h *OperationsHandler) isRemoteExecutor() bool {
+	if h.remoteExecutor {
+		return true
+	}
+	return h.executor != nil && h.executorIssuer != "" && h.executorIssuer != "sigils:internal"
+}
+
+// Broker handles the Broker ConnectRPC method.
+func (h *OperationsHandler) Broker() *OperationBroker {
+	return h.broker
+}
+
+func initOpProgress(machineIDs []string, dryRun bool) map[string]any {
+	states := make(map[string]any, len(machineIDs))
+	for _, id := range machineIDs {
+		states[id] = "PENDING"
+	}
+	return map[string]any{
+		"dry_run":        dryRun,
+		"machine_states": states,
+	}
+}
+
+func (h *OperationsHandler) prepareOperation(op *store.Operation, execReq *pluginv1.StartOperationRequest) {
+	if op.ID == "" {
+		op.ID = uuid.NewString()
+	}
+	if op.Progress == nil {
+		op.Progress = map[string]any{}
+	}
+	if execReq != nil {
+		if _, ok := op.Progress["dry_run"]; !ok {
+			op.Progress["dry_run"] = execReq.GetDryRun()
+		}
+		if _, ok := op.Progress["machine_states"]; !ok {
+			states := make(map[string]any, len(op.MachineIDs))
+			for _, id := range op.MachineIDs {
+				states[id] = "PENDING"
+			}
+			op.Progress["machine_states"] = states
+		}
+	}
+	if h.executorSubject != "" || h.executorIssuer != "" {
+		op.Progress["assigned_executor"] = map[string]any{
+			"issuer":  h.executorIssuer,
+			"subject": h.executorSubject,
+		}
+	}
+}
+
+func (h *OperationsHandler) dispatch(ctx context.Context, op *store.Operation, execReq *pluginv1.StartOperationRequest) (*store.Operation, error) {
+	h.prepareOperation(op, execReq)
+	if err := h.store.CreateOperation(ctx, op); err != nil {
+		return nil, toConnectErr(err)
+	}
+	return h.dispatchPersisted(ctx, op, execReq)
+}
+
+func (h *OperationsHandler) dispatchPersisted(ctx context.Context, op *store.Operation, execReq *pluginv1.StartOperationRequest) (*store.Operation, error) {
+	if h.executor != nil {
+		// Pass ONLY IDs and operational intent — NEVER secrets.Bundle or CA keys (S-0008 R3).
+		execReq.OperationId = op.ID
+		execReq.CallbackEndpoint = h.callbackEndpoint
+		resp, err := h.executor.StartOperation(ctx, execReq)
+		if err != nil {
+			_ = h.store.WithTx(ctx, func(tx store.Store) error {
+				cur, gErr := tx.GetOperationForUpdate(ctx, op.ID)
+				if gErr != nil {
+					return gErr
+				}
+				if !isTerminalStatus(cur.Status) {
+					cur.Status = "FAILED"
+					cur.ErrorMessage = err.Error()
+					if relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, cur, "FAILED"); relErr != nil {
+						return relErr
+					}
+					return tx.UpdateOperation(ctx, cur)
+				}
+				return nil
+			})
+			return nil, toConnectErr(err)
+		}
+		// Atomically attach external execution IDs and transition PENDING -> RUNNING without
+		// overwriting terminal status or progress reported concurrently by a fast executor.
+		updated, err := h.store.AttachOperationExecution(ctx, op.ID, resp.GetExternalExecutionId(), resp.GetExternalRunId())
+		if err != nil {
+			return nil, toConnectErr(err)
+		}
+		op = updated
+	}
+	return op, nil
+}
+
+// ApplyMachineConfig handles the ApplyMachineConfig ConnectRPC method.
+func (h *OperationsHandler) ApplyMachineConfig(ctx context.Context, req *connect.Request[sigilsv1.ApplyMachineConfigRequest]) (*connect.Response[sigilsv1.ApplyMachineConfigResponse], error) {
+	m, err := h.store.GetMachine(ctx, req.Msg.GetMachineId())
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	if m.ClusterID == nil || *m.ClusterID == "" {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("machine is not assigned to a cluster"))
+	}
+	res, err := h.engine.RenderMachineConfig(ctx, m.ID)
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+
+	mode := req.Msg.GetApplyMode()
+	if mode == "" {
+		mode = "AUTO"
+	}
+	op := &store.Operation{
+		ID:                uuid.NewString(),
+		Kind:              "APPLY_CONFIG",
+		ClusterID:         *m.ClusterID,
+		MachineIDs:        []string{m.ID},
+		DesiredConfigHash: res.DesiredConfigHash,
+		ApplyMode:         mode,
+		Status:            "PENDING",
+	}
+	execReq := &pluginv1.StartOperationRequest{
+		Kind:                    "APPLY_CONFIG",
+		ClusterId:               *m.ClusterID,
+		MachineIds:              []string{m.ID},
+		DesiredConfigHash:       res.DesiredConfigHash,
+		ApplyMode:               mode,
+		TryTimeoutSeconds:       req.Msg.GetTryTimeoutSeconds(),
+		InsecureMaintenanceMode: req.Msg.GetInsecureMaintenanceMode(),
+		DryRun:                  req.Msg.GetDryRun(),
+	}
+	h.prepareOperation(op, execReq)
+
+	if !req.Msg.GetDryRun() {
+		// Atomically claim machine ownership and persist the Operation in one transaction so
+		// only this operation can release the claim and concurrent applies are rejected.
+		if err := h.store.WithTx(ctx, func(tx store.Store) error {
+			fresh, gErr := tx.GetMachine(ctx, m.ID)
+			if gErr != nil {
+				return gErr
+			}
+			if fresh.SyncStatus == "applying" {
+				return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %q is already applying", fresh.Name))
+			}
+			// Unconditionally record fresh.SyncStatus on every attempt so a retried
+			// serializable transaction (e.g. PostgreSQL 40001) never retains a stale
+			// status captured during an aborted earlier attempt.
+			setPreviousSyncStatus(op, fresh.ID, fresh.SyncStatus)
+			fresh.DesiredConfigHash = res.DesiredConfigHash
+			fresh.SyncStatus = "applying"
+			fresh.ApplyingOwner = store.ApplyOwnerOperation(op.ID)
+			if uErr := tx.UpdateMachine(ctx, fresh); uErr != nil {
+				return uErr
+			}
+			return tx.CreateOperation(ctx, op)
+		}); err != nil {
+			return nil, toConnectErr(err)
+		}
+		op, err = h.dispatchPersisted(ctx, op, execReq)
+	} else {
+		op, err = h.dispatch(ctx, op, execReq)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&sigilsv1.ApplyMachineConfigResponse{Operation: protoOperation(op)}), nil
+}
+
+// BootstrapCluster handles the BootstrapCluster ConnectRPC method.
+func (h *OperationsHandler) BootstrapCluster(ctx context.Context, req *connect.Request[sigilsv1.BootstrapClusterRequest]) (*connect.Response[sigilsv1.BootstrapClusterResponse], error) {
+	if _, err := h.store.GetCluster(ctx, req.Msg.GetClusterId()); err != nil {
+		return nil, toConnectErr(err)
+	}
+	machineIDs := []string{}
+	if req.Msg.GetMachineId() != "" {
+		machineIDs = append(machineIDs, req.Msg.GetMachineId())
+	} else {
+		ms, _ := h.store.ListMachines(ctx, store.MachineFilter{ClusterID: req.Msg.GetClusterId()})
+		for _, m := range ms {
+			if m.Role == "controlplane" {
+				machineIDs = append(machineIDs, m.ID)
+				break
+			}
+		}
+	}
+	op := &store.Operation{
+		Kind:       "BOOTSTRAP_CLUSTER",
+		ClusterID:  req.Msg.GetClusterId(),
+		MachineIDs: machineIDs,
+		Status:     "PENDING",
+	}
+	op, err := h.dispatch(ctx, op, &pluginv1.StartOperationRequest{
+		Kind:       "BOOTSTRAP_CLUSTER",
+		ClusterId:  req.Msg.GetClusterId(),
+		MachineIds: machineIDs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&sigilsv1.BootstrapClusterResponse{Operation: protoOperation(op)}), nil
+}
+
+// ReconcileCluster handles the ReconcileCluster ConnectRPC method.
+func (h *OperationsHandler) ReconcileCluster(ctx context.Context, req *connect.Request[sigilsv1.ReconcileClusterRequest]) (*connect.Response[sigilsv1.ReconcileClusterResponse], error) {
+	ms, err := h.store.ListMachines(ctx, store.MachineFilter{ClusterID: req.Msg.GetClusterId()})
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	ids := make([]string, 0, len(ms))
+	for _, m := range ms {
+		ids = append(ids, m.ID)
+	}
+	op := &store.Operation{
+		Kind:       "APPLY_CONFIG",
+		ClusterID:  req.Msg.GetClusterId(),
+		MachineIDs: ids,
+		ApplyMode:  req.Msg.GetApplyMode(),
+		Status:     "PENDING",
+	}
+	op, err = h.dispatch(ctx, op, &pluginv1.StartOperationRequest{
+		Kind:       "APPLY_CONFIG",
+		ClusterId:  req.Msg.GetClusterId(),
+		MachineIds: ids,
+		ApplyMode:  req.Msg.GetApplyMode(),
+		DryRun:     req.Msg.GetDryRun(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&sigilsv1.ReconcileClusterResponse{Operation: protoOperation(op)}), nil
+}
+
+// DecommissionMachine handles the DecommissionMachine ConnectRPC method.
+func (h *OperationsHandler) DecommissionMachine(ctx context.Context, req *connect.Request[sigilsv1.DecommissionMachineRequest]) (*connect.Response[sigilsv1.DecommissionMachineResponse], error) {
+	m, err := h.store.GetMachine(ctx, req.Msg.GetMachineId())
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	if !req.Msg.GetForce() && (m.ClusterLocked || (m.ManagedBy != "" && m.ManagedBy != "sigils")) {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, store.ErrOwnershipLocked)
+	}
+	clusterID := derefStr(m.ClusterID)
+	op := &store.Operation{
+		Kind:       "DECOMMISSION_MACHINE",
+		ClusterID:  clusterID,
+		MachineIDs: []string{m.ID},
+		Status:     "PENDING",
+	}
+	op, err = h.dispatch(ctx, op, &pluginv1.StartOperationRequest{
+		Kind:       "DECOMMISSION_MACHINE",
+		ClusterId:  clusterID,
+		MachineIds: []string{m.ID},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&sigilsv1.DecommissionMachineResponse{Operation: protoOperation(op)}), nil
+}
+
+// MoveMachine handles the MoveMachine ConnectRPC method.
+func (h *OperationsHandler) MoveMachine(ctx context.Context, req *connect.Request[sigilsv1.MoveMachineRequest]) (*connect.Response[sigilsv1.MoveMachineResponse], error) {
+	m, err := h.store.GetMachine(ctx, req.Msg.GetMachineId())
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	if !req.Msg.GetForce() && (m.ClusterLocked || (m.ManagedBy != "" && m.ManagedBy != "sigils")) {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, store.ErrOwnershipLocked)
+	}
+	sourceClusterID := derefStr(m.ClusterID)
+	sourceRole := m.Role
+	targetClusterID := strings.TrimSpace(req.Msg.GetTargetClusterId())
+	targetRole := strings.TrimSpace(req.Msg.GetTargetRole())
+	updatedManualLabels := req.Msg.GetUpdatedManualLabels()
+
+	// Validate destination BEFORE dispatching any destructive EtcdLeave/Reset operation.
+	if targetClusterID == "" && len(updatedManualLabels) == 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("move requires target_cluster_id or updated_manual_labels"))
+	}
+	if targetRole != "" && targetRole != "controlplane" && targetRole != "worker" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid target_role %q (expected controlplane or worker)", targetRole))
+	}
+	if targetClusterID != "" {
+		if _, err := h.store.GetCluster(ctx, targetClusterID); err != nil {
+			return nil, toConnectErr(err)
+		}
+	}
+	if len(updatedManualLabels) > 0 {
+		candidate := *m
+		candidate.ManualLabels = make(map[string]string, len(m.ManualLabels)+len(updatedManualLabels))
+		maps.Copy(candidate.ManualLabels, m.ManualLabels)
+		maps.Copy(candidate.ManualLabels, updatedManualLabels)
+		matchedClusterID, matchedRole, err := inventory.EvaluateMachineMembership(ctx, h.store, &candidate)
+		if err != nil {
+			return nil, toConnectErr(err)
+		}
+		if matchedClusterID == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("updated_manual_labels do not match any destination cluster"))
+		}
+		if targetClusterID != "" && matchedClusterID != targetClusterID {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("updated_manual_labels resolve to cluster %q, which conflicts with target_cluster_id %q", matchedClusterID, targetClusterID))
+		}
+		if targetRole != "" && matchedRole != targetRole {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("updated_manual_labels resolve to role %q, which conflicts with target_role %q", matchedRole, targetRole))
+		}
+		targetClusterID = matchedClusterID
+		targetRole = matchedRole
+	}
+	if targetClusterID == sourceClusterID && (targetRole == "" || targetRole == sourceRole) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("machine is already assigned to the destination cluster and role"))
+	}
+	effectiveTargetRole := targetRole
+	if effectiveTargetRole == "" {
+		effectiveTargetRole = sourceRole
+	}
+	// External executors (e.g. Temporal workers running as executor-worker) are denied
+	// control-plane RenderMachineConfig because control-plane YAML embeds issuing CA private keys
+	// (S-0008 R3). Reject BEFORE dispatching a destructive reset so the node is never stranded.
+	if h.isRemoteExecutor() && effectiveTargetRole == "controlplane" {
+		return nil, connect.NewError(
+			connect.CodeFailedPrecondition,
+			errors.New("moving a machine to a controlplane destination is not supported via an external executor (S-0008 R3); use the trusted core/local provisioning path"),
+		)
+	}
+
+	// Preserve source identity and role in the operation so executors reset the source node
+	// with source cluster credentials BEFORE transitioning membership to the destination cluster.
+	moveMeta := map[string]any{
+		"source_cluster_id": sourceClusterID,
+		"source_role":       sourceRole,
+		"target_cluster_id": targetClusterID,
+		"target_role":       targetRole,
+		"force":             req.Msg.GetForce(),
+	}
+	if len(req.Msg.GetUpdatedManualLabels()) > 0 {
+		labels := make(map[string]any, len(req.Msg.GetUpdatedManualLabels()))
+		for k, v := range req.Msg.GetUpdatedManualLabels() {
+			labels[k] = v
+		}
+		moveMeta["updated_manual_labels"] = labels
+	}
+
+	// When no live executor is attached (metadata-only mode), apply the membership transition directly.
+	if h.executor == nil {
+		if len(req.Msg.GetUpdatedManualLabels()) > 0 {
+			if err := h.store.WithTx(ctx, func(tx store.Store) error {
+				cur, err := tx.GetMachine(ctx, m.ID)
+				if err != nil {
+					return err
+				}
+				if cur.ManualLabels == nil {
+					cur.ManualLabels = map[string]string{}
+				}
+				maps.Copy(cur.ManualLabels, req.Msg.GetUpdatedManualLabels())
+				if err := tx.UpdateMachine(ctx, cur); err != nil {
+					return err
+				}
+				return inventory.ReconcileMachineMembership(ctx, tx, cur, req.Msg.GetForce())
+			}); err != nil {
+				return nil, toConnectErr(err)
+			}
+		} else if targetClusterID != "" {
+			if err := h.store.WithTx(ctx, func(tx store.Store) error {
+				cur, err := tx.GetMachine(ctx, m.ID)
+				if err != nil {
+					return err
+				}
+				cur.ClusterID = &targetClusterID
+				if targetRole != "" {
+					cur.Role = targetRole
+				}
+				return tx.UpdateMachine(ctx, cur)
+			}); err != nil {
+				return nil, toConnectErr(err)
+			}
+		}
+	}
+
+	progress := initOpProgress([]string{m.ID}, false)
+	progress["move"] = moveMeta
+
+	op := &store.Operation{
+		Kind:       "MOVE_MACHINE",
+		ClusterID:  targetClusterID,
+		MachineIDs: []string{m.ID},
+		Status:     "PENDING",
+		Progress:   progress,
+	}
+	op, err = h.dispatch(ctx, op, &pluginv1.StartOperationRequest{
+		Kind:                    "MOVE_MACHINE",
+		ClusterId:               targetClusterID,
+		MachineIds:              []string{m.ID},
+		InsecureMaintenanceMode: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&sigilsv1.MoveMachineResponse{Operation: protoOperation(op)}), nil
+}
+
+// UpgradeTalos handles the UpgradeTalos ConnectRPC method.
+func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Request[sigilsv1.UpgradeTalosRequest]) (*connect.Response[sigilsv1.UpgradeTalosResponse], error) {
+	c, err := h.store.GetCluster(ctx, req.Msg.GetClusterId())
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	if req.Msg.GetTargetTalosVersion() == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("target_talos_version is required"))
+	}
+	ms, err := h.store.ListMachines(ctx, store.MachineFilter{ClusterID: c.ID})
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	// Order control-plane nodes first, then workers grouped deterministically by failure_domain_kind,
+	// and pre-resolve each machine's hardware-matched installer image for the requested target_talos_version
+	// WITHOUT opening secrets.Bundle or returning machine YAML (S-0006 R1, S-0008 R3).
+	var cpMachines, workerMachines []*store.Machine
+	for _, m := range ms {
+		if m.Role == "controlplane" {
+			cpMachines = append(cpMachines, m)
+		} else {
+			workerMachines = append(workerMachines, m)
+		}
+	}
+	sort.Slice(cpMachines, func(i, j int) bool { return cpMachines[i].Name < cpMachines[j].Name })
+
+	domainKind := strings.TrimSpace(req.Msg.GetFailureDomainKind())
+	type resolvedDomain struct {
+		id    string
+		label string
+	}
+	resolveDomain := func(m *store.Machine) resolvedDomain {
+		if domainKind != "" && m.TopologyNodeID != nil && *m.TopologyNodeID != "" {
+			if anc, aErr := inventory.Ancestors(ctx, h.store, *m.TopologyNodeID); aErr == nil {
+				parts := make([]string, 0, len(anc))
+				for _, n := range anc {
+					parts = append(parts, n.Kind+":"+n.Name)
+					if n.Kind == domainKind {
+						// Key by topology node ID so identically named nodes under different
+						// sites/ancestors NEVER merge into the same failure-domain wave.
+						return resolvedDomain{
+							id:    n.ID,
+							label: strings.Join(parts, "/"),
+						}
+					}
+				}
+			}
+		}
+		return resolvedDomain{id: "default", label: "default"}
+	}
+
+	workerDomains := make(map[string]resolvedDomain, len(workerMachines))
+	waveGroups := make(map[string][]*store.Machine)
+	waveLabels := make(map[string]string)
+	for _, w := range workerMachines {
+		dom := resolveDomain(w)
+		workerDomains[w.ID] = dom
+		waveGroups[dom.id] = append(waveGroups[dom.id], w)
+		waveLabels[dom.id] = dom.label
+	}
+	domainIDs := make([]string, 0, len(waveGroups))
+	for id := range waveGroups {
+		domainIDs = append(domainIDs, id)
+	}
+	sort.Slice(domainIDs, func(i, j int) bool {
+		li, lj := waveLabels[domainIDs[i]], waveLabels[domainIDs[j]]
+		if li != lj {
+			return li < lj
+		}
+		return domainIDs[i] < domainIDs[j]
+	})
+
+	orderedWorkers := make([]*store.Machine, 0, len(workerMachines))
+	upgradeWaves := make([]map[string]any, 0, len(domainIDs))
+	for _, domID := range domainIDs {
+		group := waveGroups[domID]
+		sort.Slice(group, func(i, j int) bool { return group[i].Name < group[j].Name })
+		waveIDs := make([]string, 0, len(group))
+		for _, w := range group {
+			orderedWorkers = append(orderedWorkers, w)
+			waveIDs = append(waveIDs, w.ID)
+		}
+		upgradeWaves = append(upgradeWaves, map[string]any{
+			"domain_id":   domID,
+			"domain":      waveLabels[domID],
+			"machine_ids": waveIDs,
+		})
+	}
+
+	ordered := make([]*store.Machine, 0, len(ms))
+	ordered = append(ordered, cpMachines...)
+	ordered = append(ordered, orderedWorkers...)
+	ids := make([]string, 0, len(ordered))
+	upgradeTargets := make(map[string]any, len(ordered))
+	for _, m := range ordered {
+		ids = append(ids, m.ID)
+		resolved, rErr := h.engine.ResolveMachineUpgradeTarget(ctx, m.ID, req.Msg.GetTargetTalosVersion())
+		if rErr != nil {
+			return nil, toConnectErr(rErr)
+		}
+		dom, ok := workerDomains[m.ID]
+		if !ok {
+			dom = resolveDomain(m)
+		}
+		upgradeTargets[m.ID] = map[string]any{
+			"installer_image":   resolved.InstallerImage,
+			"schematic_id":      resolved.SchematicID,
+			"target_version":    req.Msg.GetTargetTalosVersion(),
+			"role":              m.Role,
+			"name":              m.Name,
+			"failure_domain":    dom.label,
+			"failure_domain_id": dom.id,
+		}
+	}
+	progress := initOpProgress(ids, req.Msg.GetDryRun())
+	progress["upgrade_targets"] = upgradeTargets
+	progress["upgrade_waves"] = upgradeWaves
+	progress["previous_version"] = c.TalosVersion
+	op := &store.Operation{
+		Kind:              "UPGRADE_TALOS",
+		ClusterID:         c.ID,
+		MachineIDs:        ids,
+		TargetVersion:     req.Msg.GetTargetTalosVersion(),
+		FailureDomainKind: req.Msg.GetFailureDomainKind(),
+		Status:            "PENDING",
+		Progress:          progress,
+	}
+	op, err = h.dispatch(ctx, op, &pluginv1.StartOperationRequest{
+		Kind:                    "UPGRADE_TALOS",
+		ClusterId:               c.ID,
+		MachineIds:              ids,
+		TargetVersion:           req.Msg.GetTargetTalosVersion(),
+		FailureDomainKind:       req.Msg.GetFailureDomainKind(),
+		MaxConcurrencyPerDomain: req.Msg.GetMaxConcurrencyPerDomain(),
+		DryRun:                  req.Msg.GetDryRun(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&sigilsv1.UpgradeTalosResponse{Operation: protoOperation(op)}), nil
+}
+
+// UpgradeKubernetes handles the UpgradeKubernetes ConnectRPC method.
+func (h *OperationsHandler) UpgradeKubernetes(ctx context.Context, req *connect.Request[sigilsv1.UpgradeKubernetesRequest]) (*connect.Response[sigilsv1.UpgradeKubernetesResponse], error) {
+	c, err := h.store.GetCluster(ctx, req.Msg.GetClusterId())
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	if req.Msg.GetTargetK8SVersion() == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("target_k8s_version is required"))
+	}
+	ms, err := h.store.ListMachines(ctx, store.MachineFilter{ClusterID: c.ID})
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	ids := make([]string, 0, len(ms))
+	for _, m := range ms {
+		ids = append(ids, m.ID)
+	}
+	progress := initOpProgress(ids, req.Msg.GetDryRun())
+	progress["previous_version"] = c.KubernetesVersion
+	op := &store.Operation{
+		Kind:          "UPGRADE_KUBERNETES",
+		ClusterID:     c.ID,
+		MachineIDs:    ids,
+		TargetVersion: req.Msg.GetTargetK8SVersion(),
+		Status:        "PENDING",
+		Progress:      progress,
+	}
+	op, err = h.dispatch(ctx, op, &pluginv1.StartOperationRequest{
+		Kind:          "UPGRADE_KUBERNETES",
+		ClusterId:     c.ID,
+		MachineIds:    ids,
+		TargetVersion: req.Msg.GetTargetK8SVersion(),
+		DryRun:        req.Msg.GetDryRun(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&sigilsv1.UpgradeKubernetesResponse{Operation: protoOperation(op)}), nil
+}
+
+// ReportOperationProgress handles the ReportOperationProgress ConnectRPC method.
+func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *connect.Request[sigilsv1.ReportOperationProgressRequest]) (*connect.Response[sigilsv1.ReportOperationProgressResponse], error) {
+	var (
+		op             *store.Operation
+		idempotentNoop bool
+	)
+	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+		var err error
+		op, err = tx.GetOperationForUpdate(ctx, req.Msg.GetOperationId())
+		if err != nil {
+			return err
+		}
+		if h.opAccess != nil {
+			if err := h.opAccess(ctx, tx, op, "report:"+req.Msg.GetStep()); err != nil {
+				return err
+			}
+		}
+		if op.Progress == nil {
+			op.Progress = initOpProgress(op.MachineIDs, false)
+		}
+		dryRun, _ := op.Progress["dry_run"].(bool)
+
+		machineID := req.Msg.GetMachineId()
+		reportedStatus := req.Msg.GetStatus()
+
+		// Validate machine membership strictly on every machine-specific report, including
+		// when op.MachineIDs is empty (e.g. reconciling an empty cluster).
+		if machineID != "" && !containsString(op.MachineIDs, machineID) {
+			return fmt.Errorf("%w: machine %q does not belong to operation %q", store.ErrInvalidArgument, machineID, op.ID)
+		}
+
+		// Terminal operations are immutable: retried callbacks matching the terminal status
+		// are idempotent no-ops (preventing delayed retries from mutating machine or cluster
+		// state), while conflicting status transitions are rejected.
+		wasTerminal := isTerminalStatus(op.Status)
+		if wasTerminal {
+			if reportedStatus != "" && reportedStatus != op.Status {
+				return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("operation %s is already terminal (%s)", op.ID, op.Status))
+			}
+			idempotentNoop = true
+			return nil
+		}
+
+		if req.Msg.GetErrorMessage() != "" {
+			op.ErrorMessage = req.Msg.GetErrorMessage()
+		}
+
+		if machineID != "" {
+			op.Progress[machineID] = map[string]any{
+				"status":  reportedStatus,
+				"step":    req.Msg.GetStep(),
+				"message": req.Msg.GetMessage(),
+			}
+			states := machineStatesMap(op)
+			if reportedStatus != "" {
+				states[machineID] = reportedStatus
+			}
+			op.Progress["machine_states"] = states
+
+			// Compute aggregate parent operation status from all tracked machines instead of
+			// letting a single machine's completion mark a multi-machine operation SUCCEEDED.
+			op.Status = computeAggregateOpStatus(op.MachineIDs, states, op.Status)
+
+			// Never persist applied state or observed versions on dry runs.
+			if !dryRun {
+				m, mErr := tx.GetMachine(ctx, machineID)
+				if mErr != nil && !errors.Is(mErr, store.ErrNotFound) {
+					return mErr
+				}
+				if mErr == nil {
+					if req.Msg.GetAppliedConfigHash() != "" {
+						m.AppliedConfigHash = req.Msg.GetAppliedConfigHash()
+					}
+					if req.Msg.GetObservedTalosVersion() != "" {
+						m.ObservedTalosVersion = req.Msg.GetObservedTalosVersion()
+					}
+					if req.Msg.GetObservedK8SVersion() != "" {
+						m.ObservedK8sVersion = req.Msg.GetObservedK8SVersion()
+					}
+					if req.Msg.GetObservedSchematicId() != "" {
+						m.ObservedSchematicID = req.Msg.GetObservedSchematicId()
+					}
+					opOwner := store.ApplyOwnerOperation(op.ID)
+					otherOwnerActive := m.SyncStatus == "applying" && m.ApplyingOwner != "" && m.ApplyingOwner != opOwner
+					if !otherOwnerActive {
+						switch reportedStatus {
+						case "SUCCEEDED":
+							m.SyncStatus = "in_sync"
+							m.ApplyingOwner = ""
+						case "FAILED":
+							m.SyncStatus = "apply_failed"
+							m.ApplyingOwner = ""
+						case "CANCELLED":
+							if m.SyncStatus == "applying" {
+								m.SyncStatus = cancelReleaseSyncStatus(op, m)
+							}
+							m.ApplyingOwner = ""
+						case "RUNNING":
+							if m.SyncStatus != "applying" {
+								recordPreviousSyncStatus(op, machineID, m.SyncStatus)
+							}
+							m.SyncStatus = "applying"
+							m.ApplyingOwner = opOwner
+						}
+					}
+					if err := tx.UpdateMachine(ctx, m); err != nil {
+						return err
+					}
+				}
+			}
+		} else if reportedStatus != "" {
+			// Operation-level status transition: never overwrite a failed/cancelled machine
+			// with SUCCEEDED, and for multi-machine ops that track per-machine states, do not
+			// promote to SUCCEEDED while any machine is still incomplete unless it is a
+			// cluster-level operation (e.g. UPGRADE_KUBERNETES) with no per-machine reports.
+			states := machineStatesMap(op)
+			if reportedStatus == "SUCCEEDED" && hasIncompleteTrackedMachines(op, states) {
+				op.Status = computeAggregateOpStatus(op.MachineIDs, states, op.Status)
+			} else {
+				op.Status = reportedStatus
+			}
+		}
+
+		// Whenever the parent operation transitions to terminal FAILED or CANCELLED (whether
+		// via a single machine's report in a parallel multi-machine op or via an op-level
+		// report), release every remaining machine still durably owned by this operation so
+		// sibling machines are never stranded with a stale applying_owner.
+		if op.Status == "FAILED" || op.Status == "CANCELLED" {
+			if relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, op, op.Status); relErr != nil {
+				return relErr
+			}
+		}
+
+		if err := finalizeClusterUpgradeVersion(ctx, tx, op, dryRun, wasTerminal); err != nil {
+			return err
+		}
+		return tx.UpdateOperation(ctx, op)
+	}); err != nil {
+		return nil, toConnectErr(err)
+	}
+
+	if !idempotentNoop {
+		h.broker.Publish(&sigilsv1.OperationEvent{
+			OperationId:          op.ID,
+			MachineId:            req.Msg.GetMachineId(),
+			Status:               req.Msg.GetStatus(),
+			Step:                 req.Msg.GetStep(),
+			Message:              req.Msg.GetMessage(),
+			AppliedConfigHash:    req.Msg.GetAppliedConfigHash(),
+			ObservedTalosVersion: req.Msg.GetObservedTalosVersion(),
+			ObservedK8SVersion:   req.Msg.GetObservedK8SVersion(),
+			ObservedSchematicId:  req.Msg.GetObservedSchematicId(),
+			Timestamp:            timestamppb.New(time.Now().UTC()),
+		}, isTerminalStatus(op.Status))
+	}
+
+	return connect.NewResponse(&sigilsv1.ReportOperationProgressResponse{Operation: protoOperation(op)}), nil
+}
+
+func containsString(list []string, target string) bool {
+	return slices.Contains(list, target)
+}
+
+func machineStatesMap(op *store.Operation) map[string]any {
+	if raw, ok := op.Progress["machine_states"].(map[string]any); ok {
+		return raw
+	}
+	out := make(map[string]any, len(op.MachineIDs))
+	for _, id := range op.MachineIDs {
+		out[id] = "PENDING"
+	}
+	return out
+}
+
+func computeAggregateOpStatus(machineIDs []string, states map[string]any, fallback string) string {
+	if len(machineIDs) == 0 {
+		return fallback
+	}
+	allSucceeded := true
+	hasCancelled := false
+	for _, id := range machineIDs {
+		st, _ := states[id].(string)
+		switch st {
+		case "FAILED":
+			return "FAILED"
+		case "CANCELLED":
+			hasCancelled = true
+			allSucceeded = false
+		case "SUCCEEDED":
+			// continue checking remaining machines
+		default:
+			allSucceeded = false
+		}
+	}
+	if hasCancelled {
+		return "CANCELLED"
+	}
+	if allSucceeded {
+		return "SUCCEEDED"
+	}
+	return "RUNNING"
+}
+
+func hasIncompleteTrackedMachines(op *store.Operation, states map[string]any) bool {
+	if len(op.MachineIDs) == 0 || op.Kind == "UPGRADE_KUBERNETES" {
+		return false
+	}
+	dryRun, _ := op.Progress["dry_run"].(bool)
+	if dryRun {
+		return false
+	}
+	for _, id := range op.MachineIDs {
+		st, _ := states[id].(string)
+		if st != "SUCCEEDED" {
+			return true
+		}
+	}
+	return false
+}
+
+// GetOperation handles the GetOperation ConnectRPC method.
+func (h *OperationsHandler) GetOperation(ctx context.Context, req *connect.Request[sigilsv1.GetOperationRequest]) (*connect.Response[sigilsv1.GetOperationResponse], error) {
+	op, err := h.store.GetOperation(ctx, req.Msg.GetId())
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	if h.opAccess != nil {
+		if err := h.opAccess(ctx, h.store, op, "get"); err != nil {
+			return nil, toConnectErr(err)
+		}
+	}
+	op = h.reconcileExecutorStatus(ctx, op)
+	return connect.NewResponse(&sigilsv1.GetOperationResponse{Operation: protoOperation(op)}), nil
+}
+
+// ListOperations handles the ListOperations ConnectRPC method.
+func (h *OperationsHandler) ListOperations(ctx context.Context, req *connect.Request[sigilsv1.ListOperationsRequest]) (*connect.Response[sigilsv1.ListOperationsResponse], error) {
+	ops, err := h.store.ListOperations(ctx, req.Msg.GetClusterId())
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	resp := &sigilsv1.ListOperationsResponse{}
+	for _, op := range ops {
+		op = h.reconcileExecutorStatus(ctx, op)
+		resp.Operations = append(resp.Operations, protoOperation(op))
+	}
+	return connect.NewResponse(resp), nil
+}
+
+// normalizeExecutorStatus maps executor-reported status strings (including Temporal
+// WorkflowExecutionStatus enum names) onto Sigils operation statuses.
+func normalizeExecutorStatus(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "SUCCEEDED", "COMPLETED", "WORKFLOW_EXECUTION_STATUS_COMPLETED":
+		return "SUCCEEDED"
+	case "FAILED", "TIMED_OUT", "TERMINATED",
+		"WORKFLOW_EXECUTION_STATUS_FAILED",
+		"WORKFLOW_EXECUTION_STATUS_TIMED_OUT",
+		"WORKFLOW_EXECUTION_STATUS_TERMINATED":
+		return "FAILED"
+	case "CANCELLED", "CANCELED", "WORKFLOW_EXECUTION_STATUS_CANCELED":
+		return "CANCELLED"
+	case "RUNNING", "WORKFLOW_EXECUTION_STATUS_RUNNING":
+		return "RUNNING"
+	default:
+		return ""
+	}
+}
+
+// finalizeClusterUpgradeVersion atomically advances clusters.talos_version or
+// clusters.kubernetes_version conditioned on previous_version inside the active transaction
+// when an upgrade operation reaches SUCCEEDED (shared by callback and executor-polling paths).
+func finalizeClusterUpgradeVersion(ctx context.Context, tx store.Store, op *store.Operation, dryRun, wasTerminal bool) error {
+	if op == nil || dryRun || wasTerminal || op.Status != "SUCCEEDED" || op.ClusterID == "" || op.TargetVersion == "" {
+		return nil
+	}
+	if op.Progress == nil {
+		return nil
+	}
+	versionApplied, _ := op.Progress["version_applied"].(bool)
+	if versionApplied {
+		return nil
+	}
+	prevVersion, _ := op.Progress["previous_version"].(string)
+	if prevVersion == "" || prevVersion == op.TargetVersion {
+		return nil
+	}
+	switch op.Kind {
+	case "UPGRADE_TALOS":
+		swapped, uErr := tx.CompareAndSwapClusterTalosVersion(ctx, op.ClusterID, prevVersion, op.TargetVersion)
+		if uErr != nil {
+			return uErr
+		}
+		op.Progress["version_applied"] = swapped
+	case "UPGRADE_KUBERNETES":
+		swapped, uErr := tx.CompareAndSwapClusterKubernetesVersion(ctx, op.ClusterID, prevVersion, op.TargetVersion)
+		if uErr != nil {
+			return uErr
+		}
+		op.Progress["version_applied"] = swapped
+	}
+	return nil
+}
+
+// reconcileExecutorStatus polls the configured executor for non-terminal operations so
+// failed, timed-out, or terminated remote workflows (e.g. Temporal), expired orphaned
+// local operations, and interrupted unattached PENDING operations never stay stuck forever.
+func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *store.Operation) *store.Operation {
+	if op == nil || isTerminalStatus(op.Status) {
+		return op
+	}
+	isUnattachedOrLocal := op.ExternalExecutionID == "" || strings.HasPrefix(op.ExternalExecutionID, "local-")
+	if h.executor == nil && op.ExternalExecutionID != "" {
+		return op
+	}
+
+	var (
+		st                *pluginv1.OperationStatus
+		term              string
+		lostReason        string
+		requireLeaseCheck bool
+	)
+	if h.executor != nil {
+		pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		var err error
+		st, err = h.executor.GetOperationStatus(pollCtx, &pluginv1.GetOperationStatusRequest{
+			OperationId:         op.ID,
+			ExternalExecutionId: op.ExternalExecutionID,
+		})
+		if err == nil && st != nil {
+			term = normalizeExecutorStatus(st.GetStatus())
+			if term == "" && strings.EqualFold(strings.TrimSpace(st.GetStatus()), "UNKNOWN") && isUnattachedOrLocal {
+				// Respect lease expiration so another server's live local operation (with a fresh
+				// heartbeat) is never falsely failed when queried by a sibling server.
+				if h.localOpLeaseTimeout > 0 && time.Since(op.UpdatedAt) < h.localOpLeaseTimeout {
+					return op
+				}
+				term = "FAILED"
+				requireLeaseCheck = true
+				if op.ExternalExecutionID == "" {
+					lostReason = "operation dispatch interrupted before execution attachment"
+				} else {
+					lostReason = "local executor lost in-flight execution (process restarted)"
+				}
+			}
+		} else if op.ExternalExecutionID == "" && isConfirmedMissingExecutionErr(err) {
+			// Only fail an unattached operation when the executor affirmatively confirms the
+			// execution does not exist (NotFound); transient timeouts/unavailable errors MUST
+			// leave live remote operations running so completion callbacks remain valid.
+			if h.localOpLeaseTimeout > 0 && time.Since(op.UpdatedAt) < h.localOpLeaseTimeout {
+				return op
+			}
+			term = "FAILED"
+			requireLeaseCheck = true
+			lostReason = "operation dispatch interrupted before execution attachment"
+		}
+	} else if op.ExternalExecutionID == "" {
+		if h.localOpLeaseTimeout > 0 && time.Since(op.UpdatedAt) < h.localOpLeaseTimeout {
+			return op
+		}
+		term = "FAILED"
+		requireLeaseCheck = true
+		lostReason = "operation dispatch interrupted before execution attachment"
+	}
+
+	if !isTerminalStatus(term) {
+		return op
+	}
+
+	var updated *store.Operation
+	var transitioned bool
+	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+		cur, gErr := tx.GetOperationForUpdate(ctx, op.ID)
+		if gErr != nil {
+			return gErr
+		}
+		if isTerminalStatus(cur.Status) {
+			updated = cur
+			return nil
+		}
+		if requireLeaseCheck {
+			if cur.ExternalExecutionID != "" && !strings.HasPrefix(cur.ExternalExecutionID, "local-") {
+				updated = cur
+				return nil
+			}
+			if h.localOpLeaseTimeout > 0 && time.Since(cur.UpdatedAt) < h.localOpLeaseTimeout {
+				updated = cur
+				return nil
+			}
+		}
+		// Never blindly promote SUCCEEDED if tracked machines never reported completion.
+		if term == "SUCCEEDED" && hasIncompleteTrackedMachines(cur, machineStatesMap(cur)) {
+			updated = cur
+			return nil
+		}
+		cur.Status = term
+		detail := ""
+		if st != nil {
+			detail = strings.TrimSpace(st.GetErrorDetail())
+		}
+		switch {
+		case detail != "":
+			cur.ErrorMessage = detail
+		case lostReason != "" && cur.ErrorMessage == "":
+			cur.ErrorMessage = lostReason
+		case term == "FAILED" && cur.ErrorMessage == "":
+			if st != nil {
+				cur.ErrorMessage = "executor reported terminal failure (" + st.GetStatus() + ")"
+			} else {
+				cur.ErrorMessage = "executor reported terminal failure"
+			}
+		case term == "CANCELLED" && cur.ErrorMessage == "":
+			if st != nil {
+				cur.ErrorMessage = "executor reported cancellation (" + st.GetStatus() + ")"
+			} else {
+				cur.ErrorMessage = "executor reported cancellation"
+			}
+		}
+		dryRun, _ := cur.Progress["dry_run"].(bool)
+		// Dry-run operations never own machine sync_status, and only the operation durably
+		// recorded in Machine.ApplyingOwner may release a machine's "applying" claim on
+		// FAILED or CANCELLED completion.
+		if term == "FAILED" || term == "CANCELLED" {
+			if relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, cur, term); relErr != nil {
+				return relErr
+			}
+		}
+		// Run the same transactional cluster-version finalization as ReportOperationProgress
+		// so polling-driven completion never leaves clusters.talos_version / kubernetes_version stale.
+		if err := finalizeClusterUpgradeVersion(ctx, tx, cur, dryRun, false); err != nil {
+			return err
+		}
+		if err := tx.UpdateOperation(ctx, cur); err != nil {
+			return err
+		}
+		updated = cur
+		transitioned = true
+		return nil
+	}); err != nil || updated == nil {
+		return op
+	}
+
+	if transitioned {
+		h.broker.Publish(&sigilsv1.OperationEvent{
+			OperationId: updated.ID,
+			Status:      updated.Status,
+			Step:        "executor_reconcile",
+			Message:     updated.ErrorMessage,
+			Timestamp:   timestamppb.New(time.Now().UTC()),
+		}, true)
+	}
+	return updated
+}
+
+// WatchOperation handles the WatchOperation ConnectRPC method.
+func (h *OperationsHandler) WatchOperation(ctx context.Context, req *connect.Request[sigilsv1.WatchOperationRequest], stream *connect.ServerStream[sigilsv1.WatchOperationResponse]) error {
+	opID := req.Msg.GetId()
+	// Subscribe BEFORE reading operation state from Store so a terminal transition
+	// completing between GetOperation and Subscribe can never be missed.
+	sub, unsub := h.broker.Subscribe(opID)
+	defer unsub()
+
+	op, err := h.store.GetOperation(ctx, opID)
+	if err != nil {
+		return toConnectErr(err)
+	}
+	if h.opAccess != nil {
+		if err := h.opAccess(ctx, h.store, op, "get"); err != nil {
+			return toConnectErr(err)
+		}
+	}
+	op = h.reconcileExecutorStatus(ctx, op)
+
+	// Send initial snapshot event.
+	if err := stream.Send(&sigilsv1.WatchOperationResponse{
+		Event: &sigilsv1.OperationEvent{
+			OperationId: op.ID,
+			Status:      op.Status,
+			Step:        "snapshot",
+			Message:     fmt.Sprintf("operation %s status=%s", op.Kind, op.Status),
+			Timestamp:   timestamppb.New(op.UpdatedAt),
+		},
+	}); err != nil {
+		return err
+	}
+	if isTerminalStatus(op.Status) {
+		return nil
+	}
+
+	var pollCh <-chan time.Time
+	if h.executor != nil && op.ExternalExecutionID != "" {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		pollCh = ticker.C
+	}
+
+	for {
+		events, overflow, terminal := sub.drain()
+		sentTerminal := false
+		for _, msg := range events {
+			if err := stream.Send(&sigilsv1.WatchOperationResponse{Event: msg.ev}); err != nil {
+				return err
+			}
+			if msg.opTerminal {
+				sentTerminal = true
+			}
+		}
+		if overflow {
+			// Subscriber buffer overflowed: re-read authoritative state from Store so
+			// missed intermediate updates never leave the watcher stalled.
+			cur, gErr := h.store.GetOperation(ctx, opID)
+			if gErr != nil {
+				return toConnectErr(gErr)
+			}
+			cur = h.reconcileExecutorStatus(ctx, cur)
+			if !sentTerminal {
+				if err := stream.Send(&sigilsv1.WatchOperationResponse{
+					Event: &sigilsv1.OperationEvent{
+						OperationId: cur.ID,
+						Status:      cur.Status,
+						Step:        "resync",
+						Message:     fmt.Sprintf("operation %s status=%s", cur.Kind, cur.Status),
+						Timestamp:   timestamppb.New(cur.UpdatedAt),
+					},
+				}); err != nil {
+					return err
+				}
+				if isTerminalStatus(cur.Status) {
+					return nil
+				}
+			}
+		}
+		if sentTerminal {
+			return nil
+		}
+		if terminal != nil {
+			if err := stream.Send(&sigilsv1.WatchOperationResponse{Event: terminal.ev}); err != nil {
+				return err
+			}
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-sub.notifyCh:
+		case <-pollCh:
+			if cur, gErr := h.store.GetOperation(ctx, opID); gErr == nil {
+				cur = h.reconcileExecutorStatus(ctx, cur)
+				if isTerminalStatus(cur.Status) {
+					if err := stream.Send(&sigilsv1.WatchOperationResponse{
+						Event: &sigilsv1.OperationEvent{
+							OperationId: cur.ID,
+							Status:      cur.Status,
+							Step:        "executor_reconcile",
+							Message:     cur.ErrorMessage,
+							Timestamp:   timestamppb.New(cur.UpdatedAt),
+						},
+					}); err != nil {
+						return err
+					}
+					return nil
+				}
+			}
+		}
+	}
+}
+
+func setPreviousSyncStatus(op *store.Operation, machineID, prevStatus string) {
+	if op == nil || machineID == "" || prevStatus == "applying" {
+		return
+	}
+	if prevStatus == "" {
+		prevStatus = "pending_bootstrap"
+	}
+	if op.Progress == nil {
+		op.Progress = map[string]any{}
+	}
+	prevMap, ok := op.Progress["previous_sync_status"].(map[string]any)
+	if !ok || prevMap == nil {
+		prevMap = map[string]any{}
+		op.Progress["previous_sync_status"] = prevMap
+	}
+	prevMap[machineID] = prevStatus
+}
+
+func recordPreviousSyncStatus(op *store.Operation, machineID, prevStatus string) {
+	if op == nil || machineID == "" || prevStatus == "applying" {
+		return
+	}
+	if op.Progress != nil {
+		if prevMap, ok := op.Progress["previous_sync_status"].(map[string]any); ok {
+			if _, exists := prevMap[machineID]; exists {
+				return
+			}
+		}
+	}
+	setPreviousSyncStatus(op, machineID, prevStatus)
+}
+
+func previousSyncStatus(op *store.Operation, machineID string) string {
+	if op == nil || op.Progress == nil || machineID == "" {
+		return ""
+	}
+	if prevMap, ok := op.Progress["previous_sync_status"].(map[string]any); ok {
+		if s, ok := prevMap[machineID].(string); ok && s != "" && s != "applying" {
+			return s
+		}
+	}
+	return ""
+}
+
+func cancelReleaseSyncStatus(op *store.Operation, m *store.Machine) string {
+	if prev := previousSyncStatus(op, m.ID); prev != "" {
+		return prev
+	}
+	if m.AppliedConfigHash != "" && m.DesiredConfigHash != "" && m.AppliedConfigHash == m.DesiredConfigHash {
+		return "in_sync"
+	}
+	return "out_of_sync"
+}
+
+func releaseOwnedMachinesOnTerminalOp(ctx context.Context, tx store.Store, op *store.Operation, terminalStatus string) error {
+	if op == nil || (terminalStatus != "FAILED" && terminalStatus != "CANCELLED") {
+		return nil
+	}
+	dryRun, _ := op.Progress["dry_run"].(bool)
+	if dryRun {
+		return nil
+	}
+	opOwner := store.ApplyOwnerOperation(op.ID)
+	for _, mID := range op.MachineIDs {
+		m, mErr := tx.GetMachine(ctx, mID)
+		if mErr != nil {
+			if errors.Is(mErr, store.ErrNotFound) {
+				continue
+			}
+			return mErr
+		}
+		if m.SyncStatus != "applying" || m.ApplyingOwner != opOwner {
+			continue
+		}
+		if terminalStatus == "FAILED" {
+			m.SyncStatus = "apply_failed"
+		} else {
+			m.SyncStatus = cancelReleaseSyncStatus(op, m)
+		}
+		m.ApplyingOwner = ""
+		if uErr := tx.UpdateMachine(ctx, m); uErr != nil {
+			return uErr
+		}
+	}
+	return nil
+}
+
+func isConfirmedMissingExecutionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return connect.CodeOf(err) == connect.CodeNotFound || errors.Is(err, store.ErrNotFound)
+}
+
+func isTerminalStatus(status string) bool {
+	return status == "SUCCEEDED" || status == "FAILED" || status == "CANCELLED"
+}

@@ -1,0 +1,193 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+import "google/protobuf/timestamp.proto";
+import "sigils/v1/topology.proto";
+
+message MachineIdentifier {
+  string kind = 1;
+  string value = 2;
+}
+
+message MachineTopologyLink {
+  string topology_node_id = 1;
+  int32 priority = 2;
+}
+
+message Machine {
+  string id = 1;
+  string name = 2;
+  string fqdn = 3;
+  string provider_type = 4;
+  string topology_node_id = 5;
+  string pool_id = 6;
+  string cluster_id = 7;
+  string role = 8;
+  string management_address = 9;
+  string facts_json = 10;
+  map<string, string> auto_labels = 11;
+  map<string, string> manual_labels = 12;
+  map<string, string> effective_labels = 13;
+  string managed_by = 14;
+  string owner_ref = 15;
+  bool cluster_locked = 16;
+  string provisioning_state = 17;
+  string sync_status = 18;
+  string desired_config_hash = 19;
+  string applied_config_hash = 20;
+  string observed_talos_version = 21;
+  string observed_k8s_version = 22;
+  string observed_schematic_id = 23;
+  repeated MachineIdentifier identifiers = 24;
+  repeated MachineTopologyLink secondary_links = 25;
+  google.protobuf.Timestamp last_enriched_at = 26;
+  google.protobuf.Timestamp created_at = 27;
+  google.protobuf.Timestamp updated_at = 28;
+}
+
+message CreateMachineRequest {
+  string name = 1;
+  string fqdn = 2;
+  string provider_type = 3;
+  string topology_node_id = 4;
+  string topology_path = 5;
+  string pool_id = 6;
+  string management_address = 7;
+  string facts_json = 8;
+  map<string, string> manual_labels = 9;
+  string managed_by = 10;
+  string owner_ref = 11;
+  bool cluster_locked = 12;
+  repeated MachineIdentifier identifiers = 13;
+  repeated MachineTopologyLink secondary_links = 14;
+  bool enrich = 15;
+  bool force = 16;
+  string sync_status = 17;
+}
+
+message CreateMachineResponse {
+  Machine machine = 1;
+}
+
+message UpsertMachineRequest {
+  string id = 1;
+  string name = 2;
+  string fqdn = 3;
+  string provider_type = 4;
+  string topology_node_id = 5;
+  string topology_path = 6;
+  repeated TopologySegment topology_segments = 7;
+  string pool_id = 8;
+  string management_address = 9;
+  string facts_json = 10;
+  map<string, string> manual_labels = 11;
+  string managed_by = 12;
+  string owner_ref = 13;
+  optional bool cluster_locked = 14;
+  repeated MachineIdentifier identifiers = 15;
+  repeated MachineTopologyLink secondary_links = 16;
+  bool enrich = 17;
+  bool force = 18;
+  string sync_status = 19;
+}
+
+message UpsertMachineResponse {
+  Machine machine = 1;
+  string async_operation_id = 2;
+}
+
+message GetMachineRequest {
+  string id = 1;
+  string name = 2;
+  string identifier_kind = 3;
+  string identifier_value = 4;
+}
+
+message GetMachineResponse {
+  Machine machine = 1;
+}
+
+message ListMachinesRequest {
+  string cluster_id = 1;
+  string topology_node_id = 2;
+  string pool_id = 3;
+  string provider_type = 4;
+  string provisioning_state = 5;
+  string sync_status = 6;
+  string search = 7;
+  map<string, string> label_selector = 8;
+}
+
+message ListMachinesResponse {
+  repeated Machine machines = 1;
+}
+
+message UpdateMachineRequest {
+  string id = 1;
+  string name = 2;
+  string fqdn = 3;
+  string provider_type = 4;
+  string pool_id = 5;
+  string management_address = 6;
+  string managed_by = 7;
+  string owner_ref = 8;
+  optional bool cluster_locked = 9;
+  repeated MachineIdentifier identifiers = 10;
+  bool force = 11;
+}
+
+message UpdateMachineResponse {
+  Machine machine = 1;
+}
+
+message DeleteMachineRequest {
+  string id = 1;
+}
+
+message DeleteMachineResponse {}
+
+message SetMachineLabelsRequest {
+  string machine_id = 1;
+  map<string, string> manual_labels = 2;
+  bool replace = 3;
+  bool force = 4;
+}
+
+message SetMachineLabelsResponse {
+  Machine machine = 1;
+}
+
+message SetMachineTopologyRequest {
+  string machine_id = 1;
+  string topology_node_id = 2;
+  string topology_path = 3;
+  repeated MachineTopologyLink secondary_links = 4;
+  bool force = 5;
+}
+
+message SetMachineTopologyResponse {
+  Machine machine = 1;
+}
+
+message EnrichMachineRequest {
+  string machine_id = 1;
+  bool force = 2;
+}
+
+message EnrichMachineResponse {
+  Machine machine = 1;
+  string async_operation_id = 2;
+}
+
+service MachineService {
+  rpc CreateMachine(CreateMachineRequest) returns (CreateMachineResponse);
+  rpc UpsertMachine(UpsertMachineRequest) returns (UpsertMachineResponse);
+  rpc GetMachine(GetMachineRequest) returns (GetMachineResponse);
+  rpc ListMachines(ListMachinesRequest) returns (ListMachinesResponse);
+  rpc UpdateMachine(UpdateMachineRequest) returns (UpdateMachineResponse);
+  rpc DeleteMachine(DeleteMachineRequest) returns (DeleteMachineResponse);
+  rpc SetMachineLabels(SetMachineLabelsRequest) returns (SetMachineLabelsResponse);
+  rpc SetMachineTopology(SetMachineTopologyRequest) returns (SetMachineTopologyResponse);
+  rpc EnrichMachine(EnrichMachineRequest) returns (EnrichMachineResponse);
+}

@@ -1,0 +1,130 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message Principal {
+  string issuer = 1;
+  string subject = 2;
+  string email = 3;
+  repeated string groups = 4;
+  repeated string roles = 5;
+  string auth_method = 6;
+}
+
+message WhoAmIRequest {}
+
+message WhoAmIResponse {
+  Principal principal = 1;
+}
+
+message ServiceToken {
+  string id = 1;
+  string name = 2;
+  string prefix = 3;
+  string subject = 4;
+  repeated string groups = 5;
+  repeated string roles = 6;
+  google.protobuf.Timestamp expires_at = 7;
+  google.protobuf.Timestamp revoked_at = 8;
+  string created_by = 9;
+  google.protobuf.Timestamp created_at = 10;
+}
+
+message CreateServiceTokenRequest {
+  string name = 1;
+  string subject = 2;
+  repeated string groups = 3;
+  repeated string roles = 4;
+  google.protobuf.Timestamp expires_at = 5;
+}
+
+message CreateServiceTokenResponse {
+  ServiceToken token = 1;
+  string raw_token = 2;
+}
+
+message ListServiceTokensRequest {}
+
+message ListServiceTokensResponse {
+  repeated ServiceToken tokens = 1;
+}
+
+message RevokeServiceTokenRequest {
+  string id = 1;
+}
+
+message RevokeServiceTokenResponse {}
+
+message ClusterAccessPolicy {
+  string id = 1;
+  string name = 2;
+  string issuer = 3;
+  string subject = 4;
+  string group_name = 5;
+  string cluster_id_pattern = 6;
+  repeated string management_roles = 7;
+  repeated string allowed_talos_roles = 8;
+  repeated string allowed_k8s_groups = 9;
+  int64 max_talos_ttl_seconds = 10;
+  int64 max_k8s_ttl_seconds = 11;
+  google.protobuf.Timestamp created_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+}
+
+message UpsertClusterPolicyRequest {
+  ClusterAccessPolicy policy = 1;
+}
+
+message UpsertClusterPolicyResponse {
+  ClusterAccessPolicy policy = 1;
+}
+
+message ListClusterPoliciesRequest {}
+
+message ListClusterPoliciesResponse {
+  repeated ClusterAccessPolicy policies = 1;
+}
+
+message DeleteClusterPolicyRequest {
+  string id = 1;
+}
+
+message DeleteClusterPolicyResponse {}
+
+message AuditEvent {
+  string id = 1;
+  google.protobuf.Timestamp timestamp = 2;
+  string issuer = 3;
+  string subject = 4;
+  string auth_method = 5;
+  string action = 6;
+  string resource_type = 7;
+  string resource_id = 8;
+  string outcome = 9;
+  string detail_json = 10;
+  string remote_addr = 11;
+}
+
+message ListAuditEventsRequest {
+  string action = 1;
+  string subject = 2;
+  string outcome = 3;
+  int32 limit = 4;
+}
+
+message ListAuditEventsResponse {
+  repeated AuditEvent events = 1;
+}
+
+service AuthService {
+  rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse);
+  rpc CreateServiceToken(CreateServiceTokenRequest) returns (CreateServiceTokenResponse);
+  rpc ListServiceTokens(ListServiceTokensRequest) returns (ListServiceTokensResponse);
+  rpc RevokeServiceToken(RevokeServiceTokenRequest) returns (RevokeServiceTokenResponse);
+  rpc UpsertClusterPolicy(UpsertClusterPolicyRequest) returns (UpsertClusterPolicyResponse);
+  rpc ListClusterPolicies(ListClusterPoliciesRequest) returns (ListClusterPoliciesResponse);
+  rpc DeleteClusterPolicy(DeleteClusterPolicyRequest) returns (DeleteClusterPolicyResponse);
+  rpc ListAuditEvents(ListAuditEventsRequest) returns (ListAuditEventsResponse);
+}

@@ -43,7 +43,11 @@ SHA-384/512 `desired_config_hash`, provenance trace, and warnings; Stage-1
 
 #### Scenario: Stage-1 bootstrap defers post_enrich patches
 - **WHEN** `RenderBootstrapConfig` renders a Stage-1 config before hardware enrichment
-- **THEN** `bootstrap_only` and `all` patches are applied while `post_enrich` templated patches are skipped without error
+- **THEN** `bootstrap_only` and `all` patches are applied while `post_enrich` templated patches are skipped without error, and the machine's `sync_status` remains unchanged unless `mark_bootstrap_applied = true` is explicitly supplied
+
+#### Scenario: Explicit bootstrap confirmation validates machine identity, cluster, and role transactionally
+- **WHEN** `RenderBootstrapConfig` is called with `mark_bootstrap_applied = true`
+- **THEN** `machine_id` is required, the machine's persisted cluster and role are validated both before rendering and inside the write transaction, mismatches or unassigned machines are rejected (`CodeInvalidArgument` / `CodeFailedPrecondition`), and only matching `pending_bootstrap` machines transition to `bootstrap_applied`
 
 #### Scenario: Auto HostnameConfig synthesis
 - **WHEN** `cluster.auto_hostname_config` is enabled and `machine.fqdn` is set

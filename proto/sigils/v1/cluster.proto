@@ -1,0 +1,160 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+import "google/protobuf/timestamp.proto";
+import "sigils/v1/machine.proto";
+
+message K8sLabelSyncConfig {
+  bool enabled = 1;
+  repeated string include_prefixes = 2;
+  repeated string exclude_prefixes = 3;
+  repeated string include_keys = 4;
+  repeated string exclude_keys = 5;
+}
+
+message Cluster {
+  string id = 1;
+  string name = 2;
+  string endpoint = 3;
+  string talos_version = 4;
+  string kubernetes_version = 5;
+  string installer_registry = 6;
+  string default_schematic_id = 7;
+  string gen_options_json = 8;
+  string kubeconfig_auth_json = 9;
+  map<string, string> controlplane_selector = 10;
+  map<string, string> worker_selector = 11;
+  K8sLabelSyncConfig k8s_label_sync = 12;
+  bool auto_hostname_config = 13;
+  string reconcile_policy = 14;
+  int64 revision = 15;
+  google.protobuf.Timestamp created_at = 16;
+  google.protobuf.Timestamp updated_at = 17;
+}
+
+message CreateClusterRequest {
+  string name = 1;
+  string endpoint = 2;
+  string talos_version = 3;
+  string kubernetes_version = 4;
+  string installer_registry = 5;
+  string default_schematic_id = 6;
+  string gen_options_json = 7;
+  string kubeconfig_auth_json = 8;
+  map<string, string> controlplane_selector = 9;
+  map<string, string> worker_selector = 10;
+  K8sLabelSyncConfig k8s_label_sync = 11;
+  bool auto_hostname_config = 12;
+  string reconcile_policy = 13;
+  bool force = 14;
+}
+
+message CreateClusterResponse {
+  Cluster cluster = 1;
+}
+
+message ImportClusterRequest {
+  string name = 1;
+  string endpoint = 2;
+  string talos_version = 3;
+  string kubernetes_version = 4;
+  string installer_registry = 5;
+  string default_schematic_id = 6;
+  string kubeconfig_auth_json = 7;
+  map<string, string> controlplane_selector = 8;
+  map<string, string> worker_selector = 9;
+  bytes secrets_bundle_json = 10;
+  bool auto_hostname_config = 11;
+  bool force = 12;
+}
+
+message ImportClusterResponse {
+  Cluster cluster = 1;
+}
+
+message GetClusterRequest {
+  string id = 1;
+  string name = 2;
+}
+
+message GetClusterResponse {
+  Cluster cluster = 1;
+}
+
+message ListClustersRequest {}
+
+message ListClustersResponse {
+  repeated Cluster clusters = 1;
+}
+
+message UpdateClusterRequest {
+  string id = 1;
+  string name = 2;
+  string endpoint = 3;
+  string talos_version = 4;
+  string kubernetes_version = 5;
+  string installer_registry = 6;
+  string default_schematic_id = 7;
+  string gen_options_json = 8;
+  string kubeconfig_auth_json = 9;
+  map<string, string> controlplane_selector = 10;
+  map<string, string> worker_selector = 11;
+  K8sLabelSyncConfig k8s_label_sync = 12;
+  optional bool auto_hostname_config = 13;
+  string reconcile_policy = 14;
+  bool force = 15;
+}
+
+message UpdateClusterResponse {
+  Cluster cluster = 1;
+}
+
+message DeleteClusterRequest {
+  string id = 1;
+  bool force = 2;
+}
+
+message DeleteClusterResponse {}
+
+message ListClusterMachinesRequest {
+  string cluster_id = 1;
+}
+
+message ListClusterMachinesResponse {
+  repeated Machine machines = 1;
+}
+
+message SelectorMatch {
+  string machine_id = 1;
+  string machine_name = 2;
+  string role = 3;
+}
+
+message SelectorConflict {
+  string machine_id = 1;
+  string machine_name = 2;
+  string reason = 3;
+}
+
+message PreviewSelectorMatchesRequest {
+  string cluster_id = 1;
+  map<string, string> controlplane_selector = 2;
+  map<string, string> worker_selector = 3;
+}
+
+message PreviewSelectorMatchesResponse {
+  repeated SelectorMatch matches = 1;
+  repeated SelectorConflict conflicts = 2;
+}
+
+service ClusterService {
+  rpc CreateCluster(CreateClusterRequest) returns (CreateClusterResponse);
+  rpc ImportCluster(ImportClusterRequest) returns (ImportClusterResponse);
+  rpc GetCluster(GetClusterRequest) returns (GetClusterResponse);
+  rpc ListClusters(ListClustersRequest) returns (ListClustersResponse);
+  rpc UpdateCluster(UpdateClusterRequest) returns (UpdateClusterResponse);
+  rpc DeleteCluster(DeleteClusterRequest) returns (DeleteClusterResponse);
+  rpc ListClusterMachines(ListClusterMachinesRequest) returns (ListClusterMachinesResponse);
+  rpc PreviewSelectorMatches(PreviewSelectorMatchesRequest) returns (PreviewSelectorMatchesResponse);
+}

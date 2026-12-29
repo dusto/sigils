@@ -1,0 +1,86 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message SchematicRule {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  string scope_kind = 4;
+  string cluster_id = 5;
+  string topology_node_id = 6;
+  map<string, string> selector = 7;
+  string pool_id = 8;
+  string machine_id = 9;
+  string schematic_id = 10;
+  int32 priority = 11;
+  google.protobuf.Timestamp created_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+}
+
+message CreateSchematicRuleRequest {
+  string name = 1;
+  string description = 2;
+  string scope_kind = 3;
+  string cluster_id = 4;
+  string topology_node_id = 5;
+  map<string, string> selector = 6;
+  string pool_id = 7;
+  string machine_id = 8;
+  string schematic_id = 9;
+  int32 priority = 10;
+}
+
+message CreateSchematicRuleResponse {
+  SchematicRule rule = 1;
+}
+
+message ListSchematicRulesRequest {}
+
+message ListSchematicRulesResponse {
+  repeated SchematicRule rules = 1;
+}
+
+message UpdateSchematicRuleRequest {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  string scope_kind = 4;
+  string cluster_id = 5;
+  string topology_node_id = 6;
+  map<string, string> selector = 7;
+  string pool_id = 8;
+  string machine_id = 9;
+  string schematic_id = 10;
+  int32 priority = 11;
+}
+
+message UpdateSchematicRuleResponse {
+  SchematicRule rule = 1;
+}
+
+message DeleteSchematicRuleRequest {
+  string id = 1;
+}
+
+message DeleteSchematicRuleResponse {}
+
+message ResolveMachineSchematicRequest {
+  string machine_id = 1;
+}
+
+message ResolveMachineSchematicResponse {
+  string schematic_id = 1;
+  string installer_image = 2;
+  string matched_rule = 3;
+}
+
+service SchematicService {
+  rpc CreateSchematicRule(CreateSchematicRuleRequest) returns (CreateSchematicRuleResponse);
+  rpc ListSchematicRules(ListSchematicRulesRequest) returns (ListSchematicRulesResponse);
+  rpc UpdateSchematicRule(UpdateSchematicRuleRequest) returns (UpdateSchematicRuleResponse);
+  rpc DeleteSchematicRule(DeleteSchematicRuleRequest) returns (DeleteSchematicRuleResponse);
+  rpc ResolveMachineSchematic(ResolveMachineSchematicRequest) returns (ResolveMachineSchematicResponse);
+}

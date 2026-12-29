@@ -1,0 +1,80 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message LabelRule {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  string expression = 4;
+  int32 priority = 5;
+  bool enabled = 6;
+  google.protobuf.Timestamp created_at = 7;
+  google.protobuf.Timestamp updated_at = 8;
+}
+
+message CreateLabelRuleRequest {
+  string name = 1;
+  string description = 2;
+  string expression = 3;
+  int32 priority = 4;
+  bool enabled = 5;
+}
+
+message CreateLabelRuleResponse {
+  LabelRule rule = 1;
+}
+
+message GetLabelRuleRequest {
+  string id = 1;
+}
+
+message GetLabelRuleResponse {
+  LabelRule rule = 1;
+}
+
+message ListLabelRulesRequest {}
+
+message ListLabelRulesResponse {
+  repeated LabelRule rules = 1;
+}
+
+message UpdateLabelRuleRequest {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  string expression = 4;
+  int32 priority = 5;
+  bool enabled = 6;
+}
+
+message UpdateLabelRuleResponse {
+  LabelRule rule = 1;
+}
+
+message DeleteLabelRuleRequest {
+  string id = 1;
+}
+
+message DeleteLabelRuleResponse {}
+
+message TestLabelRuleRequest {
+  string expression = 1;
+  string machine_id = 2;
+  string sample_facts_json = 3;
+}
+
+message TestLabelRuleResponse {
+  map<string, string> derived_labels = 1;
+}
+
+service LabelRuleService {
+  rpc CreateLabelRule(CreateLabelRuleRequest) returns (CreateLabelRuleResponse);
+  rpc GetLabelRule(GetLabelRuleRequest) returns (GetLabelRuleResponse);
+  rpc ListLabelRules(ListLabelRulesRequest) returns (ListLabelRulesResponse);
+  rpc UpdateLabelRule(UpdateLabelRuleRequest) returns (UpdateLabelRuleResponse);
+  rpc DeleteLabelRule(DeleteLabelRuleRequest) returns (DeleteLabelRuleResponse);
+  rpc TestLabelRule(TestLabelRuleRequest) returns (TestLabelRuleResponse);
+}

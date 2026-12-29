@@ -2,170 +2,132 @@ package cmd
 
 import (
 	"context"
-	_ "embed"
 	"fmt"
-	"net/http"
-	"os"
+	"log/slog"
 	"os/signal"
 	"path/filepath"
 	"syscall"
-	"time"
 
-	"github.com/danielgtaylor/huma/v2"
-	"github.com/danielgtaylor/huma/v2/adapters/humachi"
-	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
-	"github.com/go-chi/httplog/v2"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v3"
 
-	"github.com/dusto/sigils/internal/repository"
-	"github.com/dusto/sigils/internal/route"
+	"github.com/dusto/sigils/internal/api"
+	"github.com/dusto/sigils/internal/boothttp"
+	sigilscrypto "github.com/dusto/sigils/internal/crypto"
+	"github.com/dusto/sigils/internal/inventory"
+	"github.com/dusto/sigils/internal/repository/postgres"
+	"github.com/dusto/sigils/internal/repository/sqlite"
+	"github.com/dusto/sigils/internal/server"
+	"github.com/dusto/sigils/internal/store"
+	"github.com/dusto/sigils/internal/talos"
 )
 
-type ServerOptions struct {
-	StorePath    string `help:"Path to database file" default:"."`
-	DatabaseFile string `help:"Filename for database" default:"sigils.db"`
-	Port         int    `help:"Port to listen on " default:"8888"`
-	MetricsPort  int    `help:"Port to serve Prometheus metrics" default:"9001"`
-	AutoAdd      bool   `help:"Enable/Disable Auto adding hosts that tried to get a machineconfig" default:"true"`
-	OpenAPI      bool   `help:"Print openapi spec to stdout" default:"false"`
-}
+func newServerCmd(logger *slog.Logger, registry *prometheus.Registry) *cobra.Command {
+	var (
+		sqlitePath       string
+		postgresDSN      string
+		keyFile          string
+		listenAddr       string
+		metricsAddr      string
+		bootHTTPListen   string
+		bootCIDRs        []string
+		bootAutoDiscover bool
+		tlsCert          string
+		tlsKey           string
+		tlsClientCA      string
+		tlsPQCOnly       bool
+		h2cEnabled       bool
+	)
 
-func (c *Cmd) server() *cobra.Command {
-
-	var opts = &ServerOptions{}
-
-	var server = &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "server",
-		Short: "Run sigils server",
-		Run: func(cmd *cobra.Command, args []string) {
-			ctx := context.Background()
+		Short: "Run the Sigils v2 ConnectRPC control plane",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			defer stop()
 
-			dbPath := filepath.Join(opts.StorePath, opts.DatabaseFile)
-			db := &repository.MultiSqliteDB{}
-			err := db.SetupMultiSqliteDB(dbPath, repository.DefaultConnectionParams())
+			var st store.Store
+			var err error
+			if postgresDSN != "" {
+				st, err = postgres.Open(ctx, postgres.OpenOptions{
+					DSN:     postgresDSN,
+					PQCOnly: tlsPQCOnly,
+				})
+			} else {
+				st, err = sqlite.Open(ctx, sqlitePath)
+			}
 			if err != nil {
-				c.httplogger.Error("Could not open database %s")
-				panic(err)
-			}
-			c.promreg.MustRegister(
-				db.CollectorReadDB(),
-				db.CollectorWriteDB(),
-			)
-
-			if _, err := db.ExecContext(ctx, c.backendDDL); err != nil {
-				panic(err)
+				return fmt.Errorf("open store: %w", err)
 			}
 
-			queries := repository.New(db)
-			router := chi.NewRouter()
-			router.Use(middleware.RequestID)
-			router.Use(middleware.RealIP)
-			router.Use(httplog.RequestLogger(c.httplogger))
-			router.Use(middleware.Recoverer)
-
-			c.api = humachi.New(router, huma.DefaultConfig("Sigils", "0.0.1"))
-
-			handleOpts := &route.HandlerOpts{
-				AutoAdd: opts.AutoAdd,
+			km, err := sigilscrypto.LoadOrCreateKeyFile(keyFile)
+			if err != nil {
+				_ = st.Close()
+				return fmt.Errorf("init key manager: %w", err)
 			}
 
-			handle := route.NewHandler(c.api, db, queries, c.httplogger, handleOpts)
-			handle.Register()
-
-			if opts.OpenAPI {
-				b, _ := yaml.Marshal(c.api.OpenAPI())
-				fmt.Println(string(b))
-				return
+			celEng, err := inventory.NewCELEngine()
+			if err != nil {
+				_ = st.Close()
+				return err
 			}
 
-			// One off define style for docs
-			router.Get("/docs", func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "text/html")
-				w.Write([]byte(`<!doctype html>
-            <html>
-              <head>
-                <title>API Reference</title>
-                <meta charset="utf-8" />
-                <meta
-                  name="viewport"
-                  content="width=device-width, initial-scale=1" />
-              </head>
-              <body>
-                <script
-                  id="api-reference"
-                  data-url="/openapi.json"></script>
-                <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
-              </body>
-            </html>`))
+			talosEng := talos.NewEngine(st, km)
+			svcs := api.NewServices(api.Dependencies{
+				Store:       st,
+				KeyManager:  km,
+				CELEngine:   celEng,
+				TalosEngine: talosEng,
 			})
 
-			srv := &http.Server{
-				Addr:    fmt.Sprintf(":%d", opts.Port),
-				Handler: router,
+			if (tlsCert != "") != (tlsKey != "") {
+				_ = st.Close()
+				return fmt.Errorf("incomplete TLS flags: both --tls-cert and --tls-key must be set")
+			}
+			var tlsOpts *sigilscrypto.TLSOptions
+			if tlsCert != "" && tlsKey != "" {
+				tlsOpts = &sigilscrypto.TLSOptions{
+					CertFile:     tlsCert,
+					KeyFile:      tlsKey,
+					ClientCAFile: tlsClientCA,
+					PQCOnly:      tlsPQCOnly,
+				}
 			}
 
-			metricssrv := &http.Server{
-				Addr:    fmt.Sprintf(":%d", opts.MetricsPort),
-				Handler: promhttp.HandlerFor(c.promreg, promhttp.HandlerOpts{}),
+			srv, err := server.New(server.Config{
+				ControlPlaneAddr: listenAddr,
+				MetricsAddr:      metricsAddr,
+				TLS:              tlsOpts,
+				H2C:              h2cEnabled,
+				BootHTTP: boothttp.Options{
+					Enabled:       bootHTTPListen != "",
+					ListenAddr:    bootHTTPListen,
+					CIDRAllowlist: bootCIDRs,
+					AutoDiscover:  bootAutoDiscover,
+				},
+				Logger:   logger,
+				Registry: registry,
+			}, st, svcs, talosEng)
+			if err != nil {
+				_ = st.Close()
+				return err
 			}
-
-			done := make(chan struct{}, 1)
-			go func() {
-
-				go func() {
-					c.httplogger.Info("Server is running", "port", opts.Port)
-					err := srv.ListenAndServe()
-					if err != nil && err != http.ErrServerClosed {
-						c.httplogger.Error("Failed to start api", "error", err)
-						os.Exit(1)
-					}
-					done <- struct{}{}
-				}()
-
-				go func() {
-					c.httplogger.Info("Metrics is running", "port", opts.MetricsPort)
-					err := metricssrv.ListenAndServe()
-					if err != nil && err != http.ErrServerClosed {
-						c.httplogger.Error("Failed to start metrics", "error", err)
-						os.Exit(1)
-					}
-					done <- struct{}{}
-				}()
-			}()
-
-			sigC := make(chan os.Signal, 1)
-			signal.Notify(sigC, syscall.SIGTERM, syscall.SIGINT)
-
-			select {
-			case <-done:
-				// done quit
-			case <-sigC:
-				fmt.Fprintln(os.Stderr, "Gracefully shutting down server...")
-				go func() {
-					go func() {
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						defer cancel()
-						srv.Shutdown(ctx)
-					}()
-					go func() {
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						defer cancel()
-						metricssrv.Shutdown(ctx)
-					}()
-
-				}()
-			}
+			return srv.Run(ctx)
 		},
 	}
 
-	server.Flags().StringVarP(&opts.StorePath, "storepath", "s", ".", "Path to database files")
-	server.Flags().StringVarP(&opts.DatabaseFile, "dbname", "d", "sigils.db", "Filename for database")
-	server.Flags().IntVarP(&opts.Port, "port", "p", 8888, "Port for Rest API to listen on")
-	server.Flags().IntVarP(&opts.MetricsPort, "metrics_port", "m", 9001, "Port for Metrics endpoint")
-	server.Flags().BoolVarP(&opts.AutoAdd, "auto_add", "a", true, "Enable/Disable auto adding hosts that tried to get a machine config")
-	server.Flags().BoolVarP(&opts.OpenAPI, "openapi", "o", false, "Print OpenAPI docs to stdout")
-	return server
+	cmd.Flags().StringVar(&sqlitePath, "sqlite", filepath.Join(".", "sigils.db"), "Path to SQLite database file")
+	cmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "PostgreSQL DSN (uses PostgreSQL backend when set)")
+	cmd.Flags().StringVar(&keyFile, "key-file", filepath.Join(".", "sigils.key"), "Path to local ML-KEM-1024 master keyfile")
+	cmd.Flags().StringVar(&listenAddr, "listen", ":9090", "ConnectRPC control-plane listen address")
+	cmd.Flags().StringVar(&metricsAddr, "metrics-listen", ":9001", "Prometheus metrics listen address")
+	cmd.Flags().StringVar(&bootHTTPListen, "boot-http-listen", "", "Enable optional Boot HTTP listener at address (e.g. :8888; disabled by default)")
+	cmd.Flags().StringSliceVar(&bootCIDRs, "boot-cidr-allowlist", nil, "Optional CIDR allowlist for Boot HTTP requests")
+	cmd.Flags().BoolVar(&bootAutoDiscover, "boot-auto-discover", false, "Record unknown Boot HTTP callers as discovered machines")
+	cmd.Flags().StringVar(&tlsCert, "tls-cert", "", "Path to TLS certificate PEM")
+	cmd.Flags().StringVar(&tlsKey, "tls-key", "", "Path to TLS private key PEM")
+	cmd.Flags().StringVar(&tlsClientCA, "tls-client-ca", "", "Optional client CA bundle PEM for mTLS")
+	cmd.Flags().BoolVar(&tlsPQCOnly, "tls-pqc-only", false, "Require hybrid/post-quantum TLS 1.3 key exchange")
+	cmd.Flags().BoolVar(&h2cEnabled, "h2c", false, "Allow plaintext HTTP/2 (h2c) behind an internal mesh")
+	return cmd
 }

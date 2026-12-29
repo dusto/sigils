@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+message ExportStateRequest {
+  bytes target_public_key = 1;
+  string target_key_id = 2;
+  bool sign = 3;
+}
+
+message ExportStateResponse {
+  bytes snapshot = 1;
+  string checksum = 2;
+  bytes signature = 3;
+  bytes signing_public_key = 4;
+  string key_id = 5;
+}
+
+message ImportStateRequest {
+  bytes snapshot = 1;
+  string checksum = 2;
+  bytes signature = 3;
+  bytes signing_public_key = 4;
+  bool dry_run = 5;
+}
+
+message ImportStateResponse {
+  bool applied = 1;
+  int32 clusters_imported = 2;
+  int32 machines_imported = 3;
+  int32 topology_nodes_imported = 4;
+  int32 patches_imported = 5;
+  repeated string conflicts = 6;
+}
+
+message RotateMasterKeyRequest {}
+
+message RotateMasterKeyResponse {
+  string new_key_id = 1;
+  int32 clusters_rewrapped = 2;
+}
+
+message GetEncryptionPublicKeyRequest {}
+
+message GetEncryptionPublicKeyResponse {
+  string key_id = 1;
+  bytes public_key = 2;
+  string algorithm = 3;
+}
+
+service StateService {
+  rpc GetEncryptionPublicKey(GetEncryptionPublicKeyRequest) returns (GetEncryptionPublicKeyResponse);
+  rpc ExportState(ExportStateRequest) returns (ExportStateResponse);
+  rpc ImportState(ImportStateRequest) returns (ImportStateResponse);
+  rpc RotateMasterKey(RotateMasterKeyRequest) returns (RotateMasterKeyResponse);
+}
