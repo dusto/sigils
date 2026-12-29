@@ -365,6 +365,9 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				})
 				svcs.Operations.SetExecutor(localExec)
 				svcs.Operations.SetExecutorIdentity(execIssuer, execSubject)
+				if err := localExec.RecoverOrphanedOperations(ctx); err != nil {
+					logger.Warn("failed to recover orphaned local operations on startup", "error", err)
+				}
 
 				// Start the automatic reconciliation controller loop unless explicitly disabled (S-0008 R2).
 				if !fileCfg.Reconcile.Disabled {

@@ -43,10 +43,11 @@ type Executor struct {
 	nodeClient NodeClient
 	reporter   ProgressReporter
 
-	mu       sync.RWMutex
-	statuses map[string]*pluginv1.OperationStatus
-	cancels  map[string]context.CancelFunc
-	syncMode bool // run synchronously when true (handy in deterministic tests)
+	mu                sync.RWMutex
+	statuses          map[string]*pluginv1.OperationStatus
+	cancels           map[string]context.CancelFunc
+	syncMode          bool          // run synchronously when true (handy in deterministic tests)
+	heartbeatInterval time.Duration // optional lease heartbeat interval for active operations
 }
 
 // NewExecutor constructs NewExecutor.
@@ -58,19 +59,79 @@ func NewExecutor(s store.Store, km sigilscrypto.KeyManager, signer sigilscrypto.
 		nodeClient = NewTalosNodeClient()
 	}
 	return &Executor{
-		store:      s,
-		km:         km,
-		signer:     signer,
-		engine:     engine,
-		nodeClient: nodeClient,
-		reporter:   reporter,
-		statuses:   make(map[string]*pluginv1.OperationStatus),
-		cancels:    make(map[string]context.CancelFunc),
+		store:             s,
+		km:                km,
+		signer:            signer,
+		engine:            engine,
+		nodeClient:        nodeClient,
+		reporter:          reporter,
+		statuses:          make(map[string]*pluginv1.OperationStatus),
+		cancels:           make(map[string]context.CancelFunc),
+		heartbeatInterval: 30 * time.Second,
 	}
 }
 
 // SetSyncMode forces operations to finish before StartOperation returns (useful for deterministic testing).
 func (e *Executor) SetSyncMode(syncMode bool) { e.syncMode = syncMode }
+
+// RecoverOrphanedOperations marks any persisted PENDING/RUNNING "local-*" operations that are
+// not tracked in memory (e.g. after a server crash/restart) as FAILED and transitions their
+// "applying" machines out of "applying" so they are never stranded indefinitely.
+func (e *Executor) RecoverOrphanedOperations(ctx context.Context) error {
+	ops, err := e.store.ListOperations(ctx, "")
+	if err != nil {
+		return err
+	}
+	for _, op := range ops {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if (op.Status != "PENDING" && op.Status != "RUNNING") || !strings.HasPrefix(op.ExternalExecutionID, "local-") {
+			continue
+		}
+		e.mu.RLock()
+		_, active := e.statuses[op.ID]
+		e.mu.RUnlock()
+		if active {
+			continue
+		}
+		if err := failOrphanedLocalOperation(ctx, e.store, op.ID, time.Duration(0)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func failOrphanedLocalOperation(ctx context.Context, s store.Store, opID string, minAge time.Duration) error {
+	return s.WithTx(ctx, func(tx store.Store) error {
+		cur, gErr := tx.GetOperationForUpdate(ctx, opID)
+		if gErr != nil {
+			return gErr
+		}
+		if (cur.Status != "PENDING" && cur.Status != "RUNNING") || !strings.HasPrefix(cur.ExternalExecutionID, "local-") {
+			return nil
+		}
+		if minAge > 0 && time.Since(cur.UpdatedAt) < minAge {
+			return nil
+		}
+		cur.Status = "FAILED"
+		if cur.ErrorMessage == "" {
+			cur.ErrorMessage = "local executor lost in-flight execution (process restarted)"
+		}
+		dryRun, _ := cur.Progress["dry_run"].(bool)
+		releaseStatus := "apply_failed"
+		if dryRun {
+			releaseStatus = "out_of_sync"
+		}
+		for _, mID := range cur.MachineIDs {
+			if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" {
+				m.SyncStatus = releaseStatus
+				_ = tx.UpdateMachine(ctx, m)
+			}
+		}
+		return tx.UpdateOperation(ctx, cur)
+	})
+}
 
 // StartOperation implements Executor.StartOperation.
 func (e *Executor) StartOperation(ctx context.Context, req *pluginv1.StartOperationRequest) (*pluginv1.StartOperationResponse, error) {
@@ -87,7 +148,38 @@ func (e *Executor) StartOperation(ctx context.Context, req *pluginv1.StartOperat
 
 	run := func() {
 		defer cancel()
+		hbCtx, stopHB := context.WithCancel(context.Background())
+		hbDone := make(chan struct{})
+		go func() {
+			defer close(hbDone)
+			if e.heartbeatInterval <= 0 {
+				return
+			}
+			ticker := time.NewTicker(e.heartbeatInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-hbCtx.Done():
+					return
+				case <-ticker.C:
+					_ = e.store.WithTx(hbCtx, func(tx store.Store) error {
+						cur, gErr := tx.GetOperationForUpdate(hbCtx, opID)
+						if gErr != nil {
+							return gErr
+						}
+						if cur.Status != "PENDING" && cur.Status != "RUNNING" {
+							return nil
+						}
+						return tx.UpdateOperation(hbCtx, cur)
+					})
+				}
+			}
+		}()
+
 		err := e.execute(opCtx, req)
+		stopHB()
+		<-hbDone
+
 		finalStatus := "SUCCEEDED"
 		errMsg := ""
 		if err != nil {

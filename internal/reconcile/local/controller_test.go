@@ -227,12 +227,11 @@ func TestReconcilePreservesPendingBootstrapRetriesTransientFailureAndNeverOverwr
 		t.Fatalf("UpdateMachine bootstrap_applied: %v", err)
 	}
 
-	// Simulate a concurrent enrichment update during ApplyConfiguration on attempt 3!
+	// Simulate a concurrent non-address enrichment update during ApplyConfiguration on attempt 3!
 	flaky.onApply = func() {
 		if flaky.attempts.Load() == 2 { // about to become attempt 3
 			cur, gErr := st.GetMachine(ctx, m.ID)
 			if gErr == nil {
-				cur.ManagementAddress = "10.0.20.99"
 				cur.Facts = map[string]any{"vendor": "supermicro"}
 				cur.AutoLabels = map[string]string{"rack": "r42"}
 				_ = st.UpdateMachine(ctx, cur)
@@ -270,9 +269,9 @@ func TestReconcilePreservesPendingBootstrapRetriesTransientFailureAndNeverOverwr
 	if finalM.SyncStatus != "in_sync" || finalM.AppliedConfigHash == "" {
 		t.Fatalf("expected final machine in_sync with applied hash, got %+v", finalM)
 	}
-	if finalM.ManagementAddress != "10.0.20.99" || finalM.Facts["vendor"] != "supermicro" || finalM.AutoLabels["rack"] != "r42" {
-		t.Fatalf("reconciliation overwrote concurrent enrichment update: addr=%q facts=%v autoLabels=%v",
-			finalM.ManagementAddress, finalM.Facts, finalM.AutoLabels)
+	if finalM.Facts["vendor"] != "supermicro" || finalM.AutoLabels["rack"] != "r42" {
+		t.Fatalf("reconciliation overwrote concurrent enrichment update: facts=%v autoLabels=%v",
+			finalM.Facts, finalM.AutoLabels)
 	}
 }
 
@@ -422,6 +421,7 @@ func TestReconcileCancellationAndRestartRecoverApplyingMachines(t *testing.T) {
 	fakeAfterRestart := &fakeNodeClient{}
 	exec2 := NewExecutor(st, km, nil, eng, fakeAfterRestart, nil)
 	ctrl2 := NewReconcileController(st, eng, fakeAfterRestart, exec2)
+	ctrl2.SetStaleApplyingTimeout(40 * time.Millisecond)
 	runCtx, runCancel := context.WithCancel(ctx)
 	runDone := make(chan error, 1)
 	go func() {
@@ -708,5 +708,320 @@ func TestPartitionByFailureDomainUsesTopologyNodeIdentity(t *testing.T) {
 	}
 	if waves[0].DomainName != "site:dc1/cab-pair:pair-01" || waves[1].DomainName != "site:dc2/cab-pair:pair-01" {
 		t.Fatalf("unexpected wave labels: %q, %q", waves[0].DomainName, waves[1].DomainName)
+	}
+}
+
+func TestSecondControllerStartupDoesNotDuplicateLiveApply(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "two-controllers.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	eng := talos.NewEngine(st, km)
+
+	bundle, _ := talos.GenerateSecretsBundle("v1.14.9")
+	enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, bundle)
+	c := &store.Cluster{
+		Name:              "prod",
+		Endpoint:          "https://prod.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		ReconcilePolicy:   "auto",
+		SecretsBundleEnc:  enc,
+		SecretsNonce:      nonce,
+		SecretsKeyID:      keyID,
+	}
+	_ = st.CreateCluster(ctx, c)
+	m := &store.Machine{
+		Name:              "live-apply-node",
+		ClusterID:         &c.ID,
+		Role:              "worker",
+		ManagementAddress: "10.0.80.1",
+		ProvisioningState: "enriched",
+		SyncStatus:        "out_of_sync",
+	}
+	_ = st.CreateMachine(ctx, m)
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	client1 := &blockingApplyClient{
+		fakeNodeClient: &fakeNodeClient{},
+		started:        started,
+		onCall: func(_ context.Context, _ string, _ ApplyOptions) error {
+			<-release
+			return nil
+		},
+	}
+	client2 := &blockingApplyClient{fakeNodeClient: &fakeNodeClient{}}
+
+	exec1 := NewExecutor(st, km, nil, eng, client1, nil)
+	ctrl1 := NewReconcileController(st, eng, client1, exec1)
+	ctrl1.SetStaleApplyingTimeout(60 * time.Millisecond)
+
+	exec2 := NewExecutor(st, km, nil, eng, client2, nil)
+	ctrl2 := NewReconcileController(st, eng, client2, exec2)
+	ctrl2.SetStaleApplyingTimeout(60 * time.Millisecond)
+
+	// Start live apply on controller 1.
+	done1 := make(chan error, 1)
+	go func() {
+		_, rErr := ctrl1.ReconcileMachineOnce(ctx, m.ID)
+		done1 <- rErr
+	}()
+	<-started
+
+	// Start controller 2's Run loop WHILE controller 1 is actively applying (even longer than
+	// staleApplyingTimeout, verifying both startup age respect AND lease heartbeat renewal!).
+	run2Ctx, cancel2 := context.WithCancel(ctx)
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- ctrl2.Run(run2Ctx, 20*time.Millisecond)
+	}()
+	time.Sleep(150 * time.Millisecond)
+	cancel2()
+	if err := <-done2; err != nil {
+		t.Fatalf("ctrl2.Run error: %v", err)
+	}
+
+	close(release)
+	if err := <-done1; err != nil {
+		t.Fatalf("ctrl1.ReconcileMachineOnce error: %v", err)
+	}
+
+	if client1.appliedCnt.Load() != 1 || client2.appliedCnt.Load() != 0 {
+		t.Fatalf("second controller caused duplicate configuration push: ctrl1=%d ctrl2=%d",
+			client1.appliedCnt.Load(), client2.appliedCnt.Load())
+	}
+}
+
+func TestCrashedLocalExecutorOperationAndApplyingMachineRecover(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "local-exec-crash.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	eng := talos.NewEngine(st, km)
+
+	bundle, _ := talos.GenerateSecretsBundle("v1.14.9")
+	enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, bundle)
+	c := &store.Cluster{
+		Name:              "prod",
+		Endpoint:          "https://prod.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		ReconcilePolicy:   "auto",
+		SecretsBundleEnc:  enc,
+		SecretsNonce:      nonce,
+		SecretsKeyID:      keyID,
+	}
+	_ = st.CreateCluster(ctx, c)
+
+	// Case 1: Controller lease-aged recovery recovers an orphaned local-* RUNNING op whose restarted executor returns UNKNOWN.
+	m1 := &store.Machine{
+		Name:              "local-crash-1",
+		ClusterID:         &c.ID,
+		Role:              "worker",
+		ManagementAddress: "10.0.81.1",
+		ProvisioningState: "enriched",
+		SyncStatus:        "applying",
+	}
+	_ = st.CreateMachine(ctx, m1)
+	op1 := &store.Operation{
+		Kind:                "APPLY_CONFIG",
+		ClusterID:           c.ID,
+		MachineIDs:          []string{m1.ID},
+		Status:              "RUNNING",
+		ExternalExecutionID: "local-op-crashed-1",
+	}
+	_ = st.CreateOperation(ctx, op1)
+
+	fake := &fakeNodeClient{}
+	restartedExec := NewExecutor(st, km, nil, eng, fake, nil)
+	ctrl := NewReconcileController(st, eng, fake, restartedExec)
+	ctrl.SetStaleApplyingTimeout(30 * time.Millisecond)
+
+	time.Sleep(50 * time.Millisecond)
+	if err := ctrl.RecoverStaleApplying(ctx); err != nil {
+		t.Fatalf("RecoverStaleApplying: %v", err)
+	}
+	gotOp1, _ := st.GetOperation(ctx, op1.ID)
+	if gotOp1.Status != "FAILED" {
+		t.Fatalf("expected crashed local-* operation to recover to FAILED, got %q", gotOp1.Status)
+	}
+	gotM1, _ := st.GetMachine(ctx, m1.ID)
+	if gotM1.SyncStatus != "apply_failed" {
+		t.Fatalf("expected machine released from applying to apply_failed, got %q", gotM1.SyncStatus)
+	}
+
+	// Case 2: Executor.RecoverOrphanedOperations on server restart immediately recovers crashed local-* operations.
+	m2 := &store.Machine{
+		Name:              "local-crash-2",
+		ClusterID:         &c.ID,
+		Role:              "worker",
+		ManagementAddress: "10.0.81.2",
+		ProvisioningState: "enriched",
+		SyncStatus:        "applying",
+	}
+	_ = st.CreateMachine(ctx, m2)
+	op2 := &store.Operation{
+		Kind:                "UPGRADE_TALOS",
+		ClusterID:           c.ID,
+		MachineIDs:          []string{m2.ID},
+		Status:              "RUNNING",
+		ExternalExecutionID: "local-op-crashed-2",
+	}
+	_ = st.CreateOperation(ctx, op2)
+
+	if err := restartedExec.RecoverOrphanedOperations(ctx); err != nil {
+		t.Fatalf("RecoverOrphanedOperations: %v", err)
+	}
+	gotOp2, _ := st.GetOperation(ctx, op2.ID)
+	if gotOp2.Status != "FAILED" {
+		t.Fatalf("expected RecoverOrphanedOperations to mark local-* op FAILED, got %q", gotOp2.Status)
+	}
+	gotM2, _ := st.GetMachine(ctx, m2.ID)
+	if gotM2.SyncStatus != "apply_failed" {
+		t.Fatalf("expected RecoverOrphanedOperations to release applying machine to apply_failed, got %q", gotM2.SyncStatus)
+	}
+}
+
+func TestReconcileDoesNotMarkNewManagementAddressInSyncWhenAddressChangesDuringApply(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "addr-change-mid-apply.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	eng := talos.NewEngine(st, km)
+
+	bundle, _ := talos.GenerateSecretsBundle("v1.14.9")
+	enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, bundle)
+	c := &store.Cluster{
+		Name:              "prod",
+		Endpoint:          "https://prod.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		ReconcilePolicy:   "auto_post_bootstrap",
+		SecretsBundleEnc:  enc,
+		SecretsNonce:      nonce,
+		SecretsKeyID:      keyID,
+	}
+	_ = st.CreateCluster(ctx, c)
+	m := &store.Machine{
+		Name:              "readdressed-node",
+		ClusterID:         &c.ID,
+		Role:              "worker",
+		ManagementAddress: "10.0.82.1",
+		ProvisioningState: "enriched",
+		SyncStatus:        "bootstrap_applied",
+	}
+	_ = st.CreateMachine(ctx, m)
+
+	var appliedEndpoints []string
+	client := &blockingApplyClient{
+		fakeNodeClient: &fakeNodeClient{},
+		onCall: func(_ context.Context, addr string, opts ApplyOptions) error {
+			if !opts.DryRun {
+				appliedEndpoints = append(appliedEndpoints, addr)
+				if addr == "10.0.82.1" {
+					// Concurrently change management_address WHILE applying to old endpoint 10.0.82.1.
+					cur, gErr := st.GetMachine(ctx, m.ID)
+					if gErr != nil {
+						return gErr
+					}
+					cur.ManagementAddress = "10.0.82.2"
+					return st.UpdateMachine(ctx, cur)
+				}
+			}
+			return nil
+		},
+	}
+	exec := NewExecutor(st, km, nil, eng, client, nil)
+	ctrl := NewReconcileController(st, eng, client, exec)
+
+	// Sweep 1 applied ONLY to 10.0.82.1 while address changed to 10.0.82.2 -> MUST NOT mark 10.0.82.2 in_sync!
+	st1, err := ctrl.ReconcileMachineOnce(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("sweep 1 ReconcileMachineOnce: %v", err)
+	}
+	after1, _ := st.GetMachine(ctx, m.ID)
+	if after1.ManagementAddress != "10.0.82.2" {
+		t.Fatalf("expected new management_address 10.0.82.2 preserved, got %q", after1.ManagementAddress)
+	}
+	if st1 == "in_sync" || after1.SyncStatus == "in_sync" || after1.AppliedConfigHash != "" {
+		t.Fatalf("new management endpoint was falsely marked in_sync without being applied: status=%q hash=%q",
+			after1.SyncStatus, after1.AppliedConfigHash)
+	}
+
+	// Sweep 2 applies to the NEW endpoint 10.0.82.2 and only THEN marks in_sync!
+	st2, err := ctrl.ReconcileMachineOnce(ctx, m.ID)
+	if err != nil || st2 != "in_sync" {
+		t.Fatalf("sweep 2 expected in_sync after applying to new endpoint, got status=%q err=%v", st2, err)
+	}
+	if len(appliedEndpoints) != 2 || appliedEndpoints[0] != "10.0.82.1" || appliedEndpoints[1] != "10.0.82.2" {
+		t.Fatalf("expected apply to old then new endpoint, got %v", appliedEndpoints)
+	}
+}
+
+func TestEarlierDryRunDoesNotPreventStage2CrashRecovery(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "dryrun-stage2-recovery.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	eng := talos.NewEngine(st, km)
+
+	bundle, _ := talos.GenerateSecretsBundle("v1.14.9")
+	enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, bundle)
+	c := &store.Cluster{
+		Name:              "prod",
+		Endpoint:          "https://prod.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		ReconcilePolicy:   "auto_post_bootstrap",
+		SecretsBundleEnc:  enc,
+		SecretsNonce:      nonce,
+		SecretsKeyID:      keyID,
+	}
+	_ = st.CreateCluster(ctx, c)
+	m := &store.Machine{
+		Name:              "stage2-after-dryrun",
+		ClusterID:         &c.ID,
+		Role:              "worker",
+		ManagementAddress: "10.0.83.1",
+		ProvisioningState: "enriched",
+		SyncStatus:        "applying",
+		AppliedConfigHash: "",
+	}
+	_ = st.CreateMachine(ctx, m)
+
+	// Earlier successful dry-run operation targeting this machine.
+	_ = st.CreateOperation(ctx, &store.Operation{
+		Kind:       "APPLY_CONFIG",
+		ClusterID:  c.ID,
+		MachineIDs: []string{m.ID},
+		Status:     "SUCCEEDED",
+		Progress:   map[string]any{"dry_run": true},
+	})
+
+	fake := &fakeNodeClient{}
+	exec := NewExecutor(st, km, nil, eng, fake, nil)
+	ctrl := NewReconcileController(st, eng, fake, exec)
+	ctrl.SetStaleApplyingTimeout(30 * time.Millisecond)
+
+	time.Sleep(50 * time.Millisecond)
+	if err := ctrl.ReconcileAllOnce(ctx); err != nil {
+		t.Fatalf("ReconcileAllOnce: %v", err)
+	}
+	after, _ := st.GetMachine(ctx, m.ID)
+	if after.SyncStatus != "in_sync" || after.AppliedConfigHash == "" {
+		t.Fatalf("earlier dry run blocked automatic Stage-2 crash recovery: status=%q hash=%q", after.SyncStatus, after.AppliedConfigHash)
 	}
 }

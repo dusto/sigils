@@ -30,8 +30,12 @@ configurable `reconcile_policy` (`manual`, `auto_post_bootstrap`, `auto_no_reboo
 
 #### Scenario: Auto post-bootstrap Stage-2 apply
 - **WHEN** a cluster uses `reconcile_policy = "auto_post_bootstrap"` and a `bootstrap_applied` machine finishes enrichment and becomes reachable on `apid:50000`
-- **THEN** the reconciler automatically pushes the Stage-2 full config and transitions the machine to `in_sync`
+- **THEN** the reconciler automatically pushes the Stage-2 full config and transitions the machine to `in_sync`; transient Stage-2 failures preserve `bootstrap_applied` for automatic retry, while unrelated `apply_failed` machines (e.g. failed upgrades) are never auto-applied
 
-#### Scenario: Auto no-reboot gates reboot-requiring changes
-- **WHEN** a cluster uses `reconcile_policy = "auto_no_reboot"` and Talos `DryRun` reports that a config diff requires a reboot
-- **THEN** the reconciler leaves the machine `out_of_sync` and does not reboot the node without explicit operator action
+#### Scenario: Auto no-reboot gates reboot-requiring changes and address drift
+- **WHEN** a cluster uses `reconcile_policy = "auto_no_reboot"` and Talos `DryRun` reports that a config diff requires a reboot, or `management_address` changes concurrently before or during apply
+- **THEN** the reconciler leaves the machine `out_of_sync` without rebooting or marking a different management endpoint `in_sync`
+
+#### Scenario: Lease-based applying recovery and crashed local executor cleanup
+- **WHEN** an in-flight reconciliation is cancelled, a controller crashes mid-apply, or a local executor crashes leaving a `RUNNING` `local-*` operation
+- **THEN** cancellation immediately restores the pre-apply status, lease-aged recovery (`staleApplyingTimeout`, with in-flight heartbeats preventing a second controller from duplicating active applies) recovers orphaned `applying` machines without being blocked by earlier dry runs, and orphaned `local-*` operations reporting `UNKNOWN` transition to `FAILED` while releasing their `applying` machines
