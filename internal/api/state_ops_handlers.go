@@ -217,6 +217,7 @@ type OperationsHandler struct {
 	store            store.Store
 	engine           *talos.Engine
 	executor         plugin.Executor
+	remoteExecutor   bool
 	executorIssuer   string
 	executorSubject  string
 	broker           *OperationBroker
@@ -253,6 +254,19 @@ func (h *OperationsHandler) SetExecutorIdentity(issuer, subject string) {
 // SetExecutor handles the SetExecutor ConnectRPC method.
 func (h *OperationsHandler) SetExecutor(exec plugin.Executor) {
 	h.executor = exec
+}
+
+// SetRemoteExecutor marks whether the attached executor is an external/remote executor
+// (which cannot retrieve control-plane configs containing issuing CA private keys per S-0008 R3).
+func (h *OperationsHandler) SetRemoteExecutor(remote bool) {
+	h.remoteExecutor = remote
+}
+
+func (h *OperationsHandler) isRemoteExecutor() bool {
+	if h.remoteExecutor {
+		return true
+	}
+	return h.executor != nil && h.executorIssuer != "" && h.executorIssuer != "sigils:internal"
 }
 
 // Broker handles the Broker ConnectRPC method.
@@ -514,6 +528,19 @@ func (h *OperationsHandler) MoveMachine(ctx context.Context, req *connect.Reques
 	}
 	if targetClusterID == sourceClusterID && (targetRole == "" || targetRole == sourceRole) {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("machine is already assigned to the destination cluster and role"))
+	}
+	effectiveTargetRole := targetRole
+	if effectiveTargetRole == "" {
+		effectiveTargetRole = sourceRole
+	}
+	// External executors (e.g. Temporal workers running as executor-worker) are denied
+	// control-plane RenderMachineConfig because control-plane YAML embeds issuing CA private keys
+	// (S-0008 R3). Reject BEFORE dispatching a destructive reset so the node is never stranded.
+	if h.isRemoteExecutor() && effectiveTargetRole == "controlplane" {
+		return nil, connect.NewError(
+			connect.CodeFailedPrecondition,
+			errors.New("moving a machine to a controlplane destination is not supported via an external executor (S-0008 R3); use the trusted core/local provisioning path"),
+		)
 	}
 
 	// Preserve source identity and role in the operation so executors reset the source node
@@ -856,28 +883,8 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 			}
 		}
 
-		// Atomically advance only the target version column conditioned on previous_version
-		// so concurrent or delayed upgrades never overwrite a newer cluster version or any
-		// unrelated cluster fields.
-		versionApplied, _ := op.Progress["version_applied"].(bool)
-		if !dryRun && !wasTerminal && !versionApplied && op.Status == "SUCCEEDED" && op.ClusterID != "" && op.TargetVersion != "" {
-			prevVersion, _ := op.Progress["previous_version"].(string)
-			if prevVersion != "" && prevVersion != op.TargetVersion {
-				switch op.Kind {
-				case "UPGRADE_TALOS":
-					swapped, uErr := tx.CompareAndSwapClusterTalosVersion(ctx, op.ClusterID, prevVersion, op.TargetVersion)
-					if uErr != nil {
-						return uErr
-					}
-					op.Progress["version_applied"] = swapped
-				case "UPGRADE_KUBERNETES":
-					swapped, uErr := tx.CompareAndSwapClusterKubernetesVersion(ctx, op.ClusterID, prevVersion, op.TargetVersion)
-					if uErr != nil {
-						return uErr
-					}
-					op.Progress["version_applied"] = swapped
-				}
-			}
+		if err := finalizeClusterUpgradeVersion(ctx, tx, op, dryRun, wasTerminal); err != nil {
+			return err
 		}
 		return tx.UpdateOperation(ctx, op)
 	}); err != nil {
@@ -1012,6 +1019,41 @@ func normalizeExecutorStatus(raw string) string {
 	}
 }
 
+// finalizeClusterUpgradeVersion atomically advances clusters.talos_version or
+// clusters.kubernetes_version conditioned on previous_version inside the active transaction
+// when an upgrade operation reaches SUCCEEDED (shared by callback and executor-polling paths).
+func finalizeClusterUpgradeVersion(ctx context.Context, tx store.Store, op *store.Operation, dryRun, wasTerminal bool) error {
+	if op == nil || dryRun || wasTerminal || op.Status != "SUCCEEDED" || op.ClusterID == "" || op.TargetVersion == "" {
+		return nil
+	}
+	if op.Progress == nil {
+		return nil
+	}
+	versionApplied, _ := op.Progress["version_applied"].(bool)
+	if versionApplied {
+		return nil
+	}
+	prevVersion, _ := op.Progress["previous_version"].(string)
+	if prevVersion == "" || prevVersion == op.TargetVersion {
+		return nil
+	}
+	switch op.Kind {
+	case "UPGRADE_TALOS":
+		swapped, uErr := tx.CompareAndSwapClusterTalosVersion(ctx, op.ClusterID, prevVersion, op.TargetVersion)
+		if uErr != nil {
+			return uErr
+		}
+		op.Progress["version_applied"] = swapped
+	case "UPGRADE_KUBERNETES":
+		swapped, uErr := tx.CompareAndSwapClusterKubernetesVersion(ctx, op.ClusterID, prevVersion, op.TargetVersion)
+		if uErr != nil {
+			return uErr
+		}
+		op.Progress["version_applied"] = swapped
+	}
+	return nil
+}
+
 // reconcileExecutorStatus polls the configured executor for non-terminal operations so
 // failed, timed-out, or terminated remote workflows (e.g. Temporal) are never left
 // stuck in RUNNING indefinitely when callbacks fail or workers crash.
@@ -1057,16 +1099,19 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 		} else if term == "CANCELLED" && cur.ErrorMessage == "" {
 			cur.ErrorMessage = "executor reported cancellation (" + st.GetStatus() + ")"
 		}
-		if term == "FAILED" {
-			dryRun, _ := cur.Progress["dry_run"].(bool)
-			if !dryRun {
-				for _, mID := range cur.MachineIDs {
-					if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" {
-						m.SyncStatus = "apply_failed"
-						_ = tx.UpdateMachine(ctx, m)
-					}
+		dryRun, _ := cur.Progress["dry_run"].(bool)
+		if term == "FAILED" && !dryRun {
+			for _, mID := range cur.MachineIDs {
+				if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" {
+					m.SyncStatus = "apply_failed"
+					_ = tx.UpdateMachine(ctx, m)
 				}
 			}
+		}
+		// Run the same transactional cluster-version finalization as ReportOperationProgress
+		// so polling-driven completion never leaves clusters.talos_version / kubernetes_version stale.
+		if err := finalizeClusterUpgradeVersion(ctx, tx, cur, dryRun, false); err != nil {
+			return err
 		}
 		if err := tx.UpdateOperation(ctx, cur); err != nil {
 			return err

@@ -691,11 +691,22 @@ func (h *ConfigHandler) RenderBootstrapConfig(ctx context.Context, req *connect.
 	if err != nil {
 		return nil, err
 	}
-	// Transition pending_bootstrap machine into bootstrap_applied when Stage-1 config is rendered for it.
-	if targetMachine != nil && (targetMachine.SyncStatus == "" || targetMachine.SyncStatus == "pending_bootstrap") {
-		targetMachine.SyncStatus = "bootstrap_applied"
-		targetMachine.DesiredConfigHash = res.DesiredConfigHash
-		if err := h.store.UpdateMachine(ctx, targetMachine); err != nil {
+	// Only transition pending_bootstrap -> bootstrap_applied when the caller explicitly
+	// confirms bootstrap config application (mark_bootstrap_applied=true); default renders
+	// remain strictly read-only previews so they never trigger premature reconciliation.
+	if req.Msg.GetMarkBootstrapApplied() && targetMachine != nil && (targetMachine.SyncStatus == "" || targetMachine.SyncStatus == "pending_bootstrap") {
+		if err := h.store.WithTx(ctx, func(tx store.Store) error {
+			cur, gErr := tx.GetMachine(ctx, targetMachine.ID)
+			if gErr != nil {
+				return gErr
+			}
+			if cur.SyncStatus == "" || cur.SyncStatus == "pending_bootstrap" {
+				cur.SyncStatus = "bootstrap_applied"
+				cur.DesiredConfigHash = res.DesiredConfigHash
+				return tx.UpdateMachine(ctx, cur)
+			}
+			return nil
+		}); err != nil {
 			return nil, toConnectErr(err)
 		}
 	}

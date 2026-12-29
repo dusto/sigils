@@ -519,3 +519,190 @@ func TestWatchOperationDeliversTerminalUnderBurstOverflowAndRecoversExecutorFail
 		t.Fatalf("expected error detail preserved, got %q", got.Msg.GetOperation().GetErrorMessage())
 	}
 }
+
+func TestExecutorPollingFinalizesKubernetesUpgradeClusterVersion(t *testing.T) {
+	ctx := context.Background()
+	exec := &spyExecutor{status: "RUNNING"}
+	_, _, srv, _ := newTestControlPlane(t, exec)
+
+	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+	cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "k8s-poll-cluster",
+		Endpoint:          "https://k8s-poll.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.32.0",
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	cID := cResp.Msg.GetCluster().GetId()
+
+	upgResp, err := ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{
+		ClusterId:        cID,
+		TargetK8SVersion: "v1.33.0",
+	}))
+	if err != nil {
+		t.Fatalf("UpgradeKubernetes: %v", err)
+	}
+	opID := upgResp.Msg.GetOperation().GetId()
+
+	// Executor finishes BEFORE callback arrives; GetOperation polls SUCCEEDED from executor.
+	exec.status = "WORKFLOW_EXECUTION_STATUS_COMPLETED"
+	gotOp, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: opID}))
+	if err != nil {
+		t.Fatalf("GetOperation: %v", err)
+	}
+	if gotOp.Msg.GetOperation().GetStatus() != "SUCCEEDED" {
+		t.Fatalf("expected SUCCEEDED from executor polling, got %q", gotOp.Msg.GetOperation().GetStatus())
+	}
+
+	// Cluster kubernetes_version MUST be updated to v1.33.0 atomically on polling finalization!
+	gotCluster, err := clusters.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: cID}))
+	if err != nil {
+		t.Fatalf("GetCluster: %v", err)
+	}
+	if gotCluster.Msg.GetCluster().GetKubernetesVersion() != "v1.33.0" {
+		t.Fatalf("executor polling finalized SUCCEEDED without updating cluster.kubernetes_version: got %q want v1.33.0",
+			gotCluster.Msg.GetCluster().GetKubernetesVersion())
+	}
+
+	// Subsequent delayed SUCCEEDED callback stays an idempotent no-op.
+	if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+		OperationId:        opID,
+		Status:             "SUCCEEDED",
+		Step:               "upgrade_k8s",
+		ObservedK8SVersion: "v1.33.0",
+	})); err != nil {
+		t.Fatalf("idempotent post-polling ReportOperationProgress(SUCCEEDED) failed: %v", err)
+	}
+}
+
+func TestRemoteExecutorRejectsControlPlaneDestinationMoveBeforeReset(t *testing.T) {
+	ctx := context.Background()
+	exec := &spyExecutor{status: "RUNNING"}
+	_, _, srv, svcs := newTestControlPlane(t, exec)
+	svcs.Operations.SetRemoteExecutor(true)
+	svcs.Operations.SetExecutorIdentity("sigils:mtls", "temporal-worker")
+
+	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+	ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+	cSrc, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "src-cluster",
+		Endpoint:          "https://src.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"cluster": "src"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster src: %v", err)
+	}
+	cDst, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:                 "dst-cluster",
+		Endpoint:             "https://dst.internal:6443",
+		TalosVersion:         "v1.14.9",
+		KubernetesVersion:    "v1.33.0",
+		ControlplaneSelector: map[string]string{"cluster": "dst", "role": "cp"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster dst: %v", err)
+	}
+	mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:              "node-cp-dest",
+		ManagementAddress: "10.0.5.10",
+		ManualLabels:      map[string]string{"cluster": "src"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	mID := mResp.Msg.GetMachine().GetId()
+
+	// Moving to controlplane destination via external executor MUST be rejected before dispatch.
+	if _, err := ops.MoveMachine(ctx, connect.NewRequest(&sigilsv1.MoveMachineRequest{
+		MachineId:       mID,
+		TargetClusterId: cDst.Msg.GetCluster().GetId(),
+		TargetRole:      "controlplane",
+	})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition for remote controlplane move, got %v", err)
+	}
+	if _, err := ops.MoveMachine(ctx, connect.NewRequest(&sigilsv1.MoveMachineRequest{
+		MachineId:           mID,
+		UpdatedManualLabels: map[string]string{"cluster": "dst", "role": "cp"},
+	})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition for label-driven remote controlplane move, got %v", err)
+	}
+	if exec.startCalls.Load() != 0 {
+		t.Fatalf("expected 0 executor dispatches for unsupported remote controlplane move, got %d", exec.startCalls.Load())
+	}
+
+	// Moving to worker destination via external executor still succeeds.
+	if _, err := ops.MoveMachine(ctx, connect.NewRequest(&sigilsv1.MoveMachineRequest{
+		MachineId:       mID,
+		TargetClusterId: cDst.Msg.GetCluster().GetId(),
+		TargetRole:      "worker",
+	})); err != nil {
+		t.Fatalf("expected remote worker move to succeed, got %v", err)
+	}
+	if exec.startCalls.Load() != 1 {
+		t.Fatalf("expected 1 executor dispatch for worker move, got %d", exec.startCalls.Load())
+	}
+	_ = cSrc
+}
+
+func TestRenderBootstrapConfigPreviewDoesNotMutateSyncStatusUnlessOptedIn(t *testing.T) {
+	ctx := context.Background()
+	_, _, srv, _ := newTestControlPlane(t, nil)
+
+	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+	configs := sigilsv1connect.NewConfigServiceClient(srv.Client(), srv.URL)
+
+	cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "boot-preview",
+		Endpoint:          "https://boot.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"env": "boot"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:         "boot-node",
+		ManualLabels: map[string]string{"env": "boot"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	mID := mResp.Msg.GetMachine().GetId()
+
+	// Preview render (default mark_bootstrap_applied=false) MUST NOT mark bootstrap_applied!
+	if _, err := configs.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{
+		ClusterId: cResp.Msg.GetCluster().GetId(),
+		Role:      "worker",
+		MachineId: mID,
+	})); err != nil {
+		t.Fatalf("RenderBootstrapConfig preview: %v", err)
+	}
+	afterPreview, _ := machines.GetMachine(ctx, connect.NewRequest(&sigilsv1.GetMachineRequest{Id: mID}))
+	if afterPreview.Msg.GetMachine().GetSyncStatus() != "pending_bootstrap" {
+		t.Fatalf("preview RenderBootstrapConfig prematurely mutated sync_status to %q", afterPreview.Msg.GetMachine().GetSyncStatus())
+	}
+
+	// Explicit mark_bootstrap_applied=true transitions pending_bootstrap -> bootstrap_applied.
+	if _, err := configs.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{
+		ClusterId:            cResp.Msg.GetCluster().GetId(),
+		Role:                 "worker",
+		MachineId:            mID,
+		MarkBootstrapApplied: true,
+	})); err != nil {
+		t.Fatalf("RenderBootstrapConfig mark_bootstrap_applied=true: %v", err)
+	}
+	afterApply, _ := machines.GetMachine(ctx, connect.NewRequest(&sigilsv1.GetMachineRequest{Id: mID}))
+	if afterApply.Msg.GetMachine().GetSyncStatus() != "bootstrap_applied" {
+		t.Fatalf("expected bootstrap_applied when mark_bootstrap_applied=true, got %q", afterApply.Msg.GetMachine().GetSyncStatus())
+	}
+}

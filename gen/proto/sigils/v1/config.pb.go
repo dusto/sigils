@@ -114,14 +114,15 @@ func (x *ProvenanceEntry) GetPriority() int32 {
 }
 
 type RenderBootstrapConfigRequest struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	ClusterId      string                 `protobuf:"bytes,1,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
-	Role           string                 `protobuf:"bytes,2,opt,name=role,proto3" json:"role,omitempty"`
-	CoarseLabels   map[string]string      `protobuf:"bytes,3,rep,name=coarse_labels,json=coarseLabels,proto3" json:"coarse_labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	TopologyNodeId string                 `protobuf:"bytes,4,opt,name=topology_node_id,json=topologyNodeId,proto3" json:"topology_node_id,omitempty"`
-	MachineId      string                 `protobuf:"bytes,5,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	ClusterId            string                 `protobuf:"bytes,1,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
+	Role                 string                 `protobuf:"bytes,2,opt,name=role,proto3" json:"role,omitempty"`
+	CoarseLabels         map[string]string      `protobuf:"bytes,3,rep,name=coarse_labels,json=coarseLabels,proto3" json:"coarse_labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	TopologyNodeId       string                 `protobuf:"bytes,4,opt,name=topology_node_id,json=topologyNodeId,proto3" json:"topology_node_id,omitempty"`
+	MachineId            string                 `protobuf:"bytes,5,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
+	MarkBootstrapApplied bool                   `protobuf:"varint,6,opt,name=mark_bootstrap_applied,json=markBootstrapApplied,proto3" json:"mark_bootstrap_applied,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *RenderBootstrapConfigRequest) Reset() {
@@ -187,6 +188,13 @@ func (x *RenderBootstrapConfigRequest) GetMachineId() string {
 		return x.MachineId
 	}
 	return ""
+}
+
+func (x *RenderBootstrapConfigRequest) GetMarkBootstrapApplied() bool {
+	if x != nil {
+		return x.MarkBootstrapApplied
+	}
+	return false
 }
 
 type RenderBootstrapConfigResponse struct {
@@ -545,7 +553,7 @@ const file_sigils_v1_config_proto_rawDesc = "" +
 	"patch_name\x18\x05 \x01(\tR\tpatchName\x12\x1d\n" +
 	"\n" +
 	"scope_kind\x18\x06 \x01(\tR\tscopeKind\x12\x1a\n" +
-	"\bpriority\x18\a \x01(\x05R\bpriority\"\xbb\x02\n" +
+	"\bpriority\x18\a \x01(\x05R\bpriority\"\xf1\x02\n" +
 	"\x1cRenderBootstrapConfigRequest\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\tR\tclusterId\x12\x12\n" +
@@ -553,7 +561,8 @@ const file_sigils_v1_config_proto_rawDesc = "" +
 	"\rcoarse_labels\x18\x03 \x03(\v29.sigils.v1.RenderBootstrapConfigRequest.CoarseLabelsEntryR\fcoarseLabels\x12(\n" +
 	"\x10topology_node_id\x18\x04 \x01(\tR\x0etopologyNodeId\x12\x1d\n" +
 	"\n" +
-	"machine_id\x18\x05 \x01(\tR\tmachineId\x1a?\n" +
+	"machine_id\x18\x05 \x01(\tR\tmachineId\x124\n" +
+	"\x16mark_bootstrap_applied\x18\x06 \x01(\bR\x14markBootstrapApplied\x1a?\n" +
 	"\x11CoarseLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x87\x02\n" +
