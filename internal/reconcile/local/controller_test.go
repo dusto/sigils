@@ -410,10 +410,11 @@ func TestReconcileCancellationAndRestartRecoverApplyingMachines(t *testing.T) {
 		t.Fatalf("CreateMachine activeOpM: %v", err)
 	}
 	if err := st.CreateOperation(ctx, &store.Operation{
-		Kind:       "UPGRADE_TALOS",
-		ClusterID:  c.ID,
-		MachineIDs: []string{activeOpM.ID},
-		Status:     "RUNNING",
+		Kind:                "UPGRADE_TALOS",
+		ClusterID:           c.ID,
+		MachineIDs:          []string{activeOpM.ID},
+		Status:              "RUNNING",
+		ExternalExecutionID: "sigils-active-remote-op",
 	}); err != nil {
 		t.Fatalf("CreateOperation: %v", err)
 	}
@@ -857,7 +858,8 @@ func TestCrashedLocalExecutorOperationAndApplyingMachineRecover(t *testing.T) {
 		t.Fatalf("expected machine released from applying to apply_failed, got %q", gotM1.SyncStatus)
 	}
 
-	// Case 2: Executor.RecoverOrphanedOperations on server restart immediately recovers crashed local-* operations.
+	// Case 2: Second server startup calling RecoverOrphanedOperations MUST respect lease expiry
+	// and NEVER fail another server's live local operation while its heartbeat is fresh.
 	m2 := &store.Machine{
 		Name:              "local-crash-2",
 		ClusterID:         &c.ID,
@@ -876,16 +878,97 @@ func TestCrashedLocalExecutorOperationAndApplyingMachineRecover(t *testing.T) {
 	}
 	_ = st.CreateOperation(ctx, op2)
 
+	// Fresh lease (default 10m): sibling server startup MUST NOT mark op2 FAILED!
 	if err := restartedExec.RecoverOrphanedOperations(ctx); err != nil {
-		t.Fatalf("RecoverOrphanedOperations: %v", err)
+		t.Fatalf("RecoverOrphanedOperations fresh: %v", err)
+	}
+	gotOp2Fresh, _ := st.GetOperation(ctx, op2.ID)
+	if gotOp2Fresh.Status != "RUNNING" {
+		t.Fatalf("second server startup prematurely failed live local-* op with fresh heartbeat: got %q", gotOp2Fresh.Status)
+	}
+	gotM2Fresh, _ := st.GetMachine(ctx, m2.ID)
+	if gotM2Fresh.SyncStatus != "applying" {
+		t.Fatalf("second server startup disturbed live applying machine: got %q", gotM2Fresh.SyncStatus)
+	}
+
+	// Once lease expires, RecoverOrphanedOperations marks op2 FAILED and releases m2.
+	restartedExec.SetStaleOpTimeout(30 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	if err := restartedExec.RecoverOrphanedOperations(ctx); err != nil {
+		t.Fatalf("RecoverOrphanedOperations expired: %v", err)
 	}
 	gotOp2, _ := st.GetOperation(ctx, op2.ID)
 	if gotOp2.Status != "FAILED" {
-		t.Fatalf("expected RecoverOrphanedOperations to mark local-* op FAILED, got %q", gotOp2.Status)
+		t.Fatalf("expected RecoverOrphanedOperations to mark expired local-* op FAILED, got %q", gotOp2.Status)
 	}
 	gotM2, _ := st.GetMachine(ctx, m2.ID)
 	if gotM2.SyncStatus != "apply_failed" {
 		t.Fatalf("expected RecoverOrphanedOperations to release applying machine to apply_failed, got %q", gotM2.SyncStatus)
+	}
+
+	// Case 3: Interrupted operation with empty ExternalExecutionID (PENDING) and machine applying
+	// recovers via RecoverStaleApplying once lease expires.
+	m3 := &store.Machine{
+		Name:              "unattached-crash-3",
+		ClusterID:         &c.ID,
+		Role:              "worker",
+		ManagementAddress: "10.0.81.3",
+		ProvisioningState: "enriched",
+		SyncStatus:        "applying",
+	}
+	_ = st.CreateMachine(ctx, m3)
+	op3 := &store.Operation{
+		Kind:       "APPLY_CONFIG",
+		ClusterID:  c.ID,
+		MachineIDs: []string{m3.ID},
+		Status:     "PENDING",
+	}
+	_ = st.CreateOperation(ctx, op3)
+
+	time.Sleep(50 * time.Millisecond)
+	if err := ctrl.RecoverStaleApplying(ctx); err != nil {
+		t.Fatalf("RecoverStaleApplying unattached: %v", err)
+	}
+	gotOp3, _ := st.GetOperation(ctx, op3.ID)
+	if gotOp3.Status != "FAILED" {
+		t.Fatalf("expected expired unattached PENDING op to recover to FAILED, got %q", gotOp3.Status)
+	}
+	gotM3, _ := st.GetMachine(ctx, m3.ID)
+	if gotM3.SyncStatus != "apply_failed" {
+		t.Fatalf("expected machine released from applying after unattached op recovery, got %q", gotM3.SyncStatus)
+	}
+
+	// Case 4: Recovering an orphaned dry-run operation MUST leave a separate live apply's
+	// "applying" machine state completely untouched!
+	m4 := &store.Machine{
+		Name:              "dryrun-live-apply-4",
+		ClusterID:         &c.ID,
+		Role:              "worker",
+		ManagementAddress: "10.0.81.4",
+		ProvisioningState: "enriched",
+		SyncStatus:        "applying",
+	}
+	_ = st.CreateMachine(ctx, m4)
+	opDry := &store.Operation{
+		Kind:                "APPLY_CONFIG",
+		ClusterID:           c.ID,
+		MachineIDs:          []string{m4.ID},
+		Status:              "RUNNING",
+		ExternalExecutionID: "local-op-dryrun-4",
+		Progress:            map[string]any{"dry_run": true},
+	}
+	_ = st.CreateOperation(ctx, opDry)
+	time.Sleep(50 * time.Millisecond)
+	if err := restartedExec.RecoverOrphanedOperations(ctx); err != nil {
+		t.Fatalf("RecoverOrphanedOperations dryrun: %v", err)
+	}
+	gotOpDry, _ := st.GetOperation(ctx, opDry.ID)
+	if gotOpDry.Status != "FAILED" {
+		t.Fatalf("expected expired orphaned dry-run op marked FAILED, got %q", gotOpDry.Status)
+	}
+	gotM4, _ := st.GetMachine(ctx, m4.ID)
+	if gotM4.SyncStatus != "applying" {
+		t.Fatalf("dry-run recovery mutated separate live applying machine to %q", gotM4.SyncStatus)
 	}
 }
 

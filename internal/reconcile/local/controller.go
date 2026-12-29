@@ -159,29 +159,37 @@ func (c *ReconcileController) RecoverStaleApplying(ctx context.Context) error {
 		if op.Status != "PENDING" && op.Status != "RUNNING" {
 			continue
 		}
-		// If a persisted in-process "local-*" operation is UNKNOWN to our local executor and
-		// its lease has expired, the executor crashed/restarted without completing it: mark
-		// the operation FAILED and release its "applying" machines so they never strand.
-		if c.executor != nil && strings.HasPrefix(op.ExternalExecutionID, "local-") {
-			st, gErr := c.executor.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{
-				OperationId:         op.ID,
-				ExternalExecutionId: op.ExternalExecutionID,
-			})
-			if gErr == nil && strings.EqualFold(strings.TrimSpace(st.GetStatus()), "UNKNOWN") &&
-				(c.staleApplyingTimeout <= 0 || now.Sub(op.UpdatedAt) >= c.staleApplyingTimeout) {
-				if fErr := failOrphanedLocalOperation(ctx, c.store, op.ID, c.staleApplyingTimeout); fErr != nil {
-					c.logger.Warn("failed to recover orphaned local operation", "operation_id", op.ID, "error", fErr)
-					for _, mid := range op.MachineIDs {
-						activeOpMachines[mid] = struct{}{}
+		dryRun, _ := op.Progress["dry_run"].(bool)
+		// If a persisted in-process "local-*" operation OR an interrupted unattached operation
+		// (empty ExternalExecutionID) is UNKNOWN to our local executor and its lease has expired,
+		// mark it FAILED and release non-dry-run "applying" machines so they never strand.
+		if isLocalOrUnattachedOp(op) {
+			isUnknown := c.executor == nil
+			if c.executor != nil {
+				st, gErr := c.executor.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{
+					OperationId:         op.ID,
+					ExternalExecutionId: op.ExternalExecutionID,
+				})
+				isUnknown = gErr == nil && strings.EqualFold(strings.TrimSpace(st.GetStatus()), "UNKNOWN")
+			}
+			if isUnknown && (c.staleApplyingTimeout <= 0 || now.Sub(op.UpdatedAt) >= c.staleApplyingTimeout) {
+				if fErr := failOrphanedOperation(ctx, c.store, op.ID, c.staleApplyingTimeout); fErr != nil {
+					c.logger.Warn("failed to recover orphaned operation", "operation_id", op.ID, "error", fErr)
+					if !dryRun {
+						for _, mid := range op.MachineIDs {
+							activeOpMachines[mid] = struct{}{}
+						}
 					}
 				} else {
-					c.logger.Warn("recovered orphaned local operation after executor loss", "operation_id", op.ID)
+					c.logger.Warn("recovered orphaned operation after lease expiry", "operation_id", op.ID)
 				}
 				continue
 			}
 		}
-		for _, mid := range op.MachineIDs {
-			activeOpMachines[mid] = struct{}{}
+		if !dryRun {
+			for _, mid := range op.MachineIDs {
+				activeOpMachines[mid] = struct{}{}
+			}
 		}
 	}
 

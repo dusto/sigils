@@ -47,7 +47,8 @@ type Executor struct {
 	statuses          map[string]*pluginv1.OperationStatus
 	cancels           map[string]context.CancelFunc
 	syncMode          bool          // run synchronously when true (handy in deterministic tests)
-	heartbeatInterval time.Duration // optional lease heartbeat interval for active operations
+	heartbeatInterval time.Duration // lease heartbeat interval for active operations
+	staleOpTimeout    time.Duration // lease expiry threshold before recovering orphaned local/unattached ops
 }
 
 // NewExecutor constructs NewExecutor.
@@ -68,15 +69,32 @@ func NewExecutor(s store.Store, km sigilscrypto.KeyManager, signer sigilscrypto.
 		statuses:          make(map[string]*pluginv1.OperationStatus),
 		cancels:           make(map[string]context.CancelFunc),
 		heartbeatInterval: 30 * time.Second,
+		staleOpTimeout:    defaultStaleApplyingTimeout,
 	}
 }
 
 // SetSyncMode forces operations to finish before StartOperation returns (useful for deterministic testing).
 func (e *Executor) SetSyncMode(syncMode bool) { e.syncMode = syncMode }
 
-// RecoverOrphanedOperations marks any persisted PENDING/RUNNING "local-*" operations that are
-// not tracked in memory (e.g. after a server crash/restart) as FAILED and transitions their
-// "applying" machines out of "applying" so they are never stranded indefinitely.
+// SetStaleOpTimeout configures the lease expiration threshold for RecoverOrphanedOperations
+// and adjusts the active-operation heartbeat interval so live runs stay within the lease.
+func (e *Executor) SetStaleOpTimeout(d time.Duration) {
+	if d > 0 {
+		e.staleOpTimeout = d
+		if hb := max(d/2, 10*time.Millisecond); hb < e.heartbeatInterval {
+			e.heartbeatInterval = hb
+		}
+	}
+}
+
+func isLocalOrUnattachedOp(op *store.Operation) bool {
+	return op != nil && (op.ExternalExecutionID == "" || strings.HasPrefix(op.ExternalExecutionID, "local-"))
+}
+
+// RecoverOrphanedOperations marks expired persisted PENDING/RUNNING "local-*" or unattached
+// operations not tracked in memory as FAILED and releases non-dry-run "applying" machines.
+// Lease expiration (staleOpTimeout) is ALWAYS enforced so a second server starting up never
+// fails another server's live operation while its heartbeat is fresh.
 func (e *Executor) RecoverOrphanedOperations(ctx context.Context) error {
 	ops, err := e.store.ListOperations(ctx, "")
 	if err != nil {
@@ -86,7 +104,7 @@ func (e *Executor) RecoverOrphanedOperations(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if (op.Status != "PENDING" && op.Status != "RUNNING") || !strings.HasPrefix(op.ExternalExecutionID, "local-") {
+		if (op.Status != "PENDING" && op.Status != "RUNNING") || !isLocalOrUnattachedOp(op) {
 			continue
 		}
 		e.mu.RLock()
@@ -95,20 +113,20 @@ func (e *Executor) RecoverOrphanedOperations(ctx context.Context) error {
 		if active {
 			continue
 		}
-		if err := failOrphanedLocalOperation(ctx, e.store, op.ID, time.Duration(0)); err != nil {
+		if err := failOrphanedOperation(ctx, e.store, op.ID, e.staleOpTimeout); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func failOrphanedLocalOperation(ctx context.Context, s store.Store, opID string, minAge time.Duration) error {
+func failOrphanedOperation(ctx context.Context, s store.Store, opID string, minAge time.Duration) error {
 	return s.WithTx(ctx, func(tx store.Store) error {
 		cur, gErr := tx.GetOperationForUpdate(ctx, opID)
 		if gErr != nil {
 			return gErr
 		}
-		if (cur.Status != "PENDING" && cur.Status != "RUNNING") || !strings.HasPrefix(cur.ExternalExecutionID, "local-") {
+		if (cur.Status != "PENDING" && cur.Status != "RUNNING") || !isLocalOrUnattachedOp(cur) {
 			return nil
 		}
 		if minAge > 0 && time.Since(cur.UpdatedAt) < minAge {
@@ -116,17 +134,21 @@ func failOrphanedLocalOperation(ctx context.Context, s store.Store, opID string,
 		}
 		cur.Status = "FAILED"
 		if cur.ErrorMessage == "" {
-			cur.ErrorMessage = "local executor lost in-flight execution (process restarted)"
+			if cur.ExternalExecutionID == "" {
+				cur.ErrorMessage = "operation dispatch interrupted before execution attachment"
+			} else {
+				cur.ErrorMessage = "local executor lost in-flight execution (process restarted)"
+			}
 		}
+		// Dry-run operations never own machine sync_status; leave machine state untouched
+		// so recovering an orphaned dry run cannot disturb a separate live apply.
 		dryRun, _ := cur.Progress["dry_run"].(bool)
-		releaseStatus := "apply_failed"
-		if dryRun {
-			releaseStatus = "out_of_sync"
-		}
-		for _, mID := range cur.MachineIDs {
-			if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" {
-				m.SyncStatus = releaseStatus
-				_ = tx.UpdateMachine(ctx, m)
+		if !dryRun {
+			for _, mID := range cur.MachineIDs {
+				if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" {
+					m.SyncStatus = "apply_failed"
+					_ = tx.UpdateMachine(ctx, m)
+				}
 			}
 		}
 		return tx.UpdateOperation(ctx, cur)
