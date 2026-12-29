@@ -87,6 +87,7 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 		ctx = WithPrincipal(ctx, principal)
 		if err := i.authz.AuthorizeRPCRequest(ctx, principal, proc, req.Any()); err != nil {
 			detail := cloneAuditDetail(reqDetail)
+			i.enrichAuditDetail(ctx, req.Any(), detail)
 			detail["error"] = err.Error()
 			_ = i.audit.Record(ctx, &store.AuditEvent{
 				Issuer:       principal.Issuer,
@@ -108,6 +109,7 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 				respMsg = resp.Any()
 			}
 			resType, resID, detail := extractAuditMetadata(proc, req.Any(), respMsg)
+			i.enrichAuditDetail(ctx, req.Any(), detail)
 			outcome := "success"
 			if callErr != nil {
 				outcome = "error"
@@ -186,6 +188,28 @@ func cloneAuditDetail(src map[string]any) map[string]any {
 	dst := make(map[string]any, len(src)+1)
 	maps.Copy(dst, src)
 	return dst
+}
+
+// enrichAuditDetail resolves machine-derived cluster_id and role for RenderBootstrapConfig
+// requests that specify only machine_id so the audit event always records full target context.
+func (i *authInterceptor) enrichAuditDetail(ctx context.Context, reqMsg any, detail map[string]any) {
+	if i.audit == nil || i.audit.store == nil || detail == nil {
+		return
+	}
+	if m, ok := reqMsg.(*sigilsv1.RenderBootstrapConfigRequest); ok && m.GetMachineId() != "" {
+		_, hasCluster := detail["cluster_id"]
+		_, hasRole := detail["role"]
+		if !hasCluster || !hasRole {
+			if machine, err := i.audit.store.GetMachine(ctx, m.GetMachineId()); err == nil {
+				if !hasCluster && machine.ClusterID != nil && *machine.ClusterID != "" {
+					detail["cluster_id"] = *machine.ClusterID
+				}
+				if !hasRole && machine.Role != "" {
+					detail["role"] = machine.Role
+				}
+			}
+		}
+	}
 }
 
 // extractAuditMetadata derives ResourceType, ResourceID, and safe structured Detail fields

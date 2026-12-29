@@ -307,14 +307,13 @@ func TestRenderBootstrapConfigMarkAppliedAuditedAndDeniedForViewer(t *testing.T)
 		t.Fatalf("viewer mark_bootstrap_applied=true expected PermissionDenied, got %v", err)
 	}
 
-	// 3. Operator with mark_bootstrap_applied=true succeeds AND MUST emit a mutation audit event (S-0009 R3).
+	// 3. Operator with mark_bootstrap_applied=true supplying ONLY machine_id (omitting cluster_id
+	// and role) succeeds AND MUST emit an audit event with resolved cluster_id and role (S-0009 R3).
 	if _, err := opConfig.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{
-		ClusterId:            clusterID,
-		Role:                 "worker",
 		MachineId:            machineID,
 		MarkBootstrapApplied: true,
 	})); err != nil {
-		t.Fatalf("operator RenderBootstrapConfig(mark_bootstrap_applied=true): %v", err)
+		t.Fatalf("operator RenderBootstrapConfig(machine_id only, mark_bootstrap_applied=true): %v", err)
 	}
 
 	auditResp, err := adminAuth.ListAuditEvents(ctx, connect.NewRequest(&sigilsv1.ListAuditEventsRequest{Limit: 50}))
