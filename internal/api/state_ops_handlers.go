@@ -1092,6 +1092,13 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 		return op
 	}
 	term := normalizeExecutorStatus(st.GetStatus())
+	localLost := false
+	if term == "" && strings.EqualFold(strings.TrimSpace(st.GetStatus()), "UNKNOWN") && strings.HasPrefix(op.ExternalExecutionID, "local-") {
+		// An in-process local executor tracks active runs strictly in memory; UNKNOWN for a
+		// persisted "local-*" execution means the process crashed/restarted and will never resume it.
+		term = "FAILED"
+		localLost = true
+	}
 	if !isTerminalStatus(term) {
 		return op
 	}
@@ -1113,18 +1120,26 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 			return nil
 		}
 		cur.Status = term
-		if detail := strings.TrimSpace(st.GetErrorDetail()); detail != "" {
+		detail := strings.TrimSpace(st.GetErrorDetail())
+		switch {
+		case detail != "":
 			cur.ErrorMessage = detail
-		} else if term == "FAILED" && cur.ErrorMessage == "" {
+		case localLost && cur.ErrorMessage == "":
+			cur.ErrorMessage = "local executor lost in-flight execution (process restarted)"
+		case term == "FAILED" && cur.ErrorMessage == "":
 			cur.ErrorMessage = "executor reported terminal failure (" + st.GetStatus() + ")"
-		} else if term == "CANCELLED" && cur.ErrorMessage == "" {
+		case term == "CANCELLED" && cur.ErrorMessage == "":
 			cur.ErrorMessage = "executor reported cancellation (" + st.GetStatus() + ")"
 		}
 		dryRun, _ := cur.Progress["dry_run"].(bool)
-		if term == "FAILED" && !dryRun {
+		if term == "FAILED" {
+			releaseStatus := "apply_failed"
+			if dryRun {
+				releaseStatus = "out_of_sync"
+			}
 			for _, mID := range cur.MachineIDs {
 				if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" {
-					m.SyncStatus = "apply_failed"
+					m.SyncStatus = releaseStatus
 					_ = tx.UpdateMachine(ctx, m)
 				}
 			}

@@ -707,6 +707,15 @@ func TestRenderBootstrapConfigPreviewDoesNotMutateSyncStatusUnlessOptedIn(t *tes
 		t.Fatalf("mismatched role confirmation mutated sync_status to %q", afterMismatch.Msg.GetMachine().GetSyncStatus())
 	}
 
+	// mark_bootstrap_applied=true without machine_id MUST fail rather than silently succeeding!
+	if _, err := configs.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{
+		ClusterId:            cResp.Msg.GetCluster().GetId(),
+		Role:                 "worker",
+		MarkBootstrapApplied: true,
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument when mark_bootstrap_applied=true without machine_id, got %v", err)
+	}
+
 	// Explicit mark_bootstrap_applied=true with matching role transitions pending_bootstrap -> bootstrap_applied.
 	if _, err := configs.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{
 		ClusterId:            cResp.Msg.GetCluster().GetId(),
@@ -719,6 +728,121 @@ func TestRenderBootstrapConfigPreviewDoesNotMutateSyncStatusUnlessOptedIn(t *tes
 	afterApply, _ := machines.GetMachine(ctx, connect.NewRequest(&sigilsv1.GetMachineRequest{Id: mID}))
 	if afterApply.Msg.GetMachine().GetSyncStatus() != "bootstrap_applied" {
 		t.Fatalf("expected bootstrap_applied when mark_bootstrap_applied=true, got %q", afterApply.Msg.GetMachine().GetSyncStatus())
+	}
+}
+
+func TestRenderBootstrapConfigRevalidatesRoleInsideTransactionOnConcurrentChange(t *testing.T) {
+	ctx := context.Background()
+	st, _, srv, svcs := newTestControlPlane(t, nil)
+
+	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+	configs := sigilsv1connect.NewConfigServiceClient(srv.Client(), srv.URL)
+
+	cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:                 "role-race",
+		Endpoint:             "https://race.internal:6443",
+		TalosVersion:         "v1.14.9",
+		KubernetesVersion:    "v1.33.0",
+		ControlplaneSelector: map[string]string{"role": "cp"},
+		WorkerSelector:       map[string]string{"role": "worker"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:         "race-node",
+		ManualLabels: map[string]string{"role": "worker"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	mID := mResp.Msg.GetMachine().GetId()
+
+	// Inject a concurrent role mutation right after RenderBootstrapConfig finishes rendering
+	// and before its post-render WithTx runs.
+	svcs.Config.SetRenderAccess(func(rCtx context.Context, _, _ string) (bool, error) {
+		cur, gErr := st.GetMachine(rCtx, mID)
+		if gErr != nil {
+			return false, gErr
+		}
+		cur.Role = "controlplane"
+		if uErr := st.UpdateMachine(rCtx, cur); uErr != nil {
+			return false, uErr
+		}
+		return false, nil
+	})
+
+	if _, err := configs.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{
+		ClusterId:            cResp.Msg.GetCluster().GetId(),
+		Role:                 "worker",
+		MachineId:            mID,
+		MarkBootstrapApplied: true,
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument on concurrent role change during bootstrap confirmation, got %v", err)
+	}
+	after, _ := st.GetMachine(ctx, mID)
+	if after.SyncStatus != "pending_bootstrap" {
+		t.Fatalf("concurrent role change must not mark machine bootstrap_applied, got %q", after.SyncStatus)
+	}
+}
+
+func TestGetOperationRecoversCrashedLocalExecutorUnknownStatus(t *testing.T) {
+	ctx := context.Background()
+	exec := &spyExecutor{status: "UNKNOWN"}
+	st, _, srv, _ := newTestControlPlane(t, exec)
+
+	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+	ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+	cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "local-crash",
+		Endpoint:          "https://local-crash.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"env": "crash"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:              "crash-w1",
+		ManagementAddress: "10.9.0.1",
+		ManualLabels:      map[string]string{"env": "crash"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	mID := mResp.Msg.GetMachine().GetId()
+
+	// Persist a crashed local-executor RUNNING operation and machine stuck in applying.
+	m, _ := st.GetMachine(ctx, mID)
+	m.SyncStatus = "applying"
+	if err := st.UpdateMachine(ctx, m); err != nil {
+		t.Fatalf("UpdateMachine applying: %v", err)
+	}
+	op := &store.Operation{
+		Kind:                "APPLY_CONFIG",
+		ClusterID:           cResp.Msg.GetCluster().GetId(),
+		MachineIDs:          []string{mID},
+		Status:              "RUNNING",
+		ExternalExecutionID: "local-op-crashed",
+	}
+	if err := st.CreateOperation(ctx, op); err != nil {
+		t.Fatalf("CreateOperation: %v", err)
+	}
+
+	got, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: op.ID}))
+	if err != nil {
+		t.Fatalf("GetOperation: %v", err)
+	}
+	if got.Msg.GetOperation().GetStatus() != "FAILED" {
+		t.Fatalf("expected crashed local-* operation returning UNKNOWN to transition to FAILED, got %q", got.Msg.GetOperation().GetStatus())
+	}
+	afterM, _ := st.GetMachine(ctx, mID)
+	if afterM.SyncStatus != "apply_failed" {
+		t.Fatalf("expected machine released from applying to apply_failed, got %q", afterM.SyncStatus)
 	}
 }
 

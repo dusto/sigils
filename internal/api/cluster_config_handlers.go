@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"connectrpc.com/connect"
 	"github.com/siderolabs/talos/pkg/machinery/config/generate/secrets"
@@ -661,6 +662,10 @@ func (h *ConfigHandler) applyRenderPolicy(ctx context.Context, clusterID, role s
 
 // RenderBootstrapConfig handles the RenderBootstrapConfig ConnectRPC method.
 func (h *ConfigHandler) RenderBootstrapConfig(ctx context.Context, req *connect.Request[sigilsv1.RenderBootstrapConfigRequest]) (*connect.Response[sigilsv1.RenderBootstrapConfigResponse], error) {
+	if req.Msg.GetMarkBootstrapApplied() && strings.TrimSpace(req.Msg.GetMachineId()) == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("machine_id is required when mark_bootstrap_applied is true"))
+	}
+
 	clusterID := req.Msg.GetClusterId()
 	role := req.Msg.GetRole()
 	topologyNodeID := req.Msg.GetTopologyNodeId()
@@ -708,13 +713,26 @@ func (h *ConfigHandler) RenderBootstrapConfig(ctx context.Context, req *connect.
 		return nil, err
 	}
 	// Only transition pending_bootstrap -> bootstrap_applied when the caller explicitly
-	// confirms bootstrap config application (mark_bootstrap_applied=true); default renders
-	// remain strictly read-only previews so they never trigger premature reconciliation.
-	if req.Msg.GetMarkBootstrapApplied() && targetMachine != nil && (targetMachine.SyncStatus == "" || targetMachine.SyncStatus == "pending_bootstrap") {
+	// confirms bootstrap config application (mark_bootstrap_applied=true), revalidating
+	// cluster and role inside the transaction so concurrent reassignment cannot confirm
+	// a mismatched config.
+	if req.Msg.GetMarkBootstrapApplied() && targetMachine != nil {
 		if err := h.store.WithTx(ctx, func(tx store.Store) error {
 			cur, gErr := tx.GetMachine(ctx, targetMachine.ID)
 			if gErr != nil {
 				return gErr
+			}
+			if cur.ClusterID == nil || *cur.ClusterID == "" {
+				return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %q is not assigned to a cluster and cannot be marked bootstrap_applied", cur.Name))
+			}
+			if *cur.ClusterID != clusterID {
+				return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("machine %q cluster changed concurrently to %q, which does not match rendered cluster_id %q", cur.Name, *cur.ClusterID, clusterID))
+			}
+			if cur.Role == "" {
+				return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %q has no assigned role and cannot be marked bootstrap_applied", cur.Name))
+			}
+			if cur.Role != role {
+				return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("machine %q role changed concurrently to %q, which does not match rendered bootstrap role %q", cur.Name, cur.Role, role))
 			}
 			if cur.SyncStatus == "" || cur.SyncStatus == "pending_bootstrap" {
 				cur.SyncStatus = "bootstrap_applied"
