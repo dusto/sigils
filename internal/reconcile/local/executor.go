@@ -2,6 +2,7 @@ package local
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -146,10 +147,20 @@ func failOrphanedOperation(ctx context.Context, s store.Store, opID string, minA
 		if !dryRun {
 			opOwner := store.ApplyOwnerOperation(cur.ID)
 			for _, mID := range cur.MachineIDs {
-				if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" && m.ApplyingOwner == opOwner {
-					m.SyncStatus = "apply_failed"
-					m.ApplyingOwner = ""
-					_ = tx.UpdateMachine(ctx, m)
+				m, mErr := tx.GetMachine(ctx, mID)
+				if mErr != nil {
+					if errors.Is(mErr, store.ErrNotFound) {
+						continue
+					}
+					return mErr
+				}
+				if m.SyncStatus != "applying" || m.ApplyingOwner != opOwner {
+					continue
+				}
+				m.SyncStatus = "apply_failed"
+				m.ApplyingOwner = ""
+				if uErr := tx.UpdateMachine(ctx, m); uErr != nil {
+					return uErr
 				}
 			}
 		}
