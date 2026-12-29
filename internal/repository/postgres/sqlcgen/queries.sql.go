@@ -138,7 +138,7 @@ func (q *Queries) DeleteTopologyNode(ctx context.Context, id string) (int64, err
 }
 
 const findMachineByIdentifier = `-- name: FindMachineByIdentifier :one
-SELECT m.id, m.name, m.fqdn, m.provider_type, m.topology_node_id, m.pool_id, m.cluster_id, m.role, m.management_address, m.facts_json, m.auto_labels_json, m.manual_labels_json, m.managed_by, m.owner_ref, m.cluster_locked, m.provisioning_state, m.sync_status, m.applying_owner, m.desired_config_hash, m.applied_config_hash, m.observed_talos_version, m.observed_k8s_version, m.observed_schematic_id, m.last_enriched_at, m.created_at, m.updated_at FROM machines m
+SELECT m.id, m.name, m.fqdn, m.provider_type, m.topology_node_id, m.pool_id, m.cluster_id, m.role, m.management_address, m.facts_json, m.auto_labels_json, m.manual_labels_json, m.managed_by, m.owner_ref, m.cluster_locked, m.provisioning_state, m.sync_status, m.desired_config_hash, m.applied_config_hash, m.observed_talos_version, m.observed_k8s_version, m.observed_schematic_id, m.last_enriched_at, m.created_at, m.updated_at, m.applying_owner FROM machines m
 JOIN machine_identifiers mi ON mi.machine_id = m.id
 WHERE mi.kind = $1 AND mi.value = $2
 `
@@ -169,7 +169,6 @@ func (q *Queries) FindMachineByIdentifier(ctx context.Context, arg FindMachineBy
 		&i.ClusterLocked,
 		&i.ProvisioningState,
 		&i.SyncStatus,
-		&i.ApplyingOwner,
 		&i.DesiredConfigHash,
 		&i.AppliedConfigHash,
 		&i.ObservedTalosVersion,
@@ -178,6 +177,7 @@ func (q *Queries) FindMachineByIdentifier(ctx context.Context, arg FindMachineBy
 		&i.LastEnrichedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ApplyingOwner,
 	)
 	return i, err
 }
@@ -349,7 +349,7 @@ func (q *Queries) GetLabelRule(ctx context.Context, id string) (LabelRule, error
 }
 
 const getMachine = `-- name: GetMachine :one
-SELECT id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role, management_address, facts_json, auto_labels_json, manual_labels_json, managed_by, owner_ref, cluster_locked, provisioning_state, sync_status, applying_owner, desired_config_hash, applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id, last_enriched_at, created_at, updated_at FROM machines WHERE id = $1
+SELECT id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role, management_address, facts_json, auto_labels_json, manual_labels_json, managed_by, owner_ref, cluster_locked, provisioning_state, sync_status, desired_config_hash, applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id, last_enriched_at, created_at, updated_at, applying_owner FROM machines WHERE id = $1
 `
 
 func (q *Queries) GetMachine(ctx context.Context, id string) (Machine, error) {
@@ -373,7 +373,6 @@ func (q *Queries) GetMachine(ctx context.Context, id string) (Machine, error) {
 		&i.ClusterLocked,
 		&i.ProvisioningState,
 		&i.SyncStatus,
-		&i.ApplyingOwner,
 		&i.DesiredConfigHash,
 		&i.AppliedConfigHash,
 		&i.ObservedTalosVersion,
@@ -382,12 +381,13 @@ func (q *Queries) GetMachine(ctx context.Context, id string) (Machine, error) {
 		&i.LastEnrichedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ApplyingOwner,
 	)
 	return i, err
 }
 
 const getMachineByName = `-- name: GetMachineByName :one
-SELECT id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role, management_address, facts_json, auto_labels_json, manual_labels_json, managed_by, owner_ref, cluster_locked, provisioning_state, sync_status, applying_owner, desired_config_hash, applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id, last_enriched_at, created_at, updated_at FROM machines WHERE name = $1
+SELECT id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role, management_address, facts_json, auto_labels_json, manual_labels_json, managed_by, owner_ref, cluster_locked, provisioning_state, sync_status, desired_config_hash, applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id, last_enriched_at, created_at, updated_at, applying_owner FROM machines WHERE name = $1
 `
 
 func (q *Queries) GetMachineByName(ctx context.Context, name string) (Machine, error) {
@@ -411,7 +411,6 @@ func (q *Queries) GetMachineByName(ctx context.Context, name string) (Machine, e
 		&i.ClusterLocked,
 		&i.ProvisioningState,
 		&i.SyncStatus,
-		&i.ApplyingOwner,
 		&i.DesiredConfigHash,
 		&i.AppliedConfigHash,
 		&i.ObservedTalosVersion,
@@ -420,6 +419,7 @@ func (q *Queries) GetMachineByName(ctx context.Context, name string) (Machine, e
 		&i.LastEnrichedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ApplyingOwner,
 	)
 	return i, err
 }
@@ -1376,7 +1376,7 @@ func (q *Queries) ListMachineTopologyLinks(ctx context.Context, machineID string
 }
 
 const listMachines = `-- name: ListMachines :many
-SELECT id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role, management_address, facts_json, auto_labels_json, manual_labels_json, managed_by, owner_ref, cluster_locked, provisioning_state, sync_status, applying_owner, desired_config_hash, applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id, last_enriched_at, created_at, updated_at FROM machines ORDER BY name
+SELECT id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role, management_address, facts_json, auto_labels_json, manual_labels_json, managed_by, owner_ref, cluster_locked, provisioning_state, sync_status, desired_config_hash, applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id, last_enriched_at, created_at, updated_at, applying_owner FROM machines ORDER BY name
 `
 
 func (q *Queries) ListMachines(ctx context.Context) ([]Machine, error) {
@@ -1406,7 +1406,6 @@ func (q *Queries) ListMachines(ctx context.Context) ([]Machine, error) {
 			&i.ClusterLocked,
 			&i.ProvisioningState,
 			&i.SyncStatus,
-			&i.ApplyingOwner,
 			&i.DesiredConfigHash,
 			&i.AppliedConfigHash,
 			&i.ObservedTalosVersion,
@@ -1415,6 +1414,7 @@ func (q *Queries) ListMachines(ctx context.Context) ([]Machine, error) {
 			&i.LastEnrichedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ApplyingOwner,
 		); err != nil {
 			return nil, err
 		}

@@ -90,7 +90,6 @@ type Machine struct {
 	ClusterLocked        bool
 	ProvisioningState    string
 	SyncStatus           string
-	ApplyingOwner        string
 	DesiredConfigHash    string
 	AppliedConfigHash    string
 	ObservedTalosVersion string
@@ -99,6 +98,7 @@ type Machine struct {
 	LastEnrichedAt       pgtype.Timestamptz
 	CreatedAt            pgtype.Timestamptz
 	UpdatedAt            pgtype.Timestamptz
+	ApplyingOwner        string
 }
 
 type MachineIdentifier struct {

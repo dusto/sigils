@@ -90,7 +90,6 @@ type Machine struct {
 	ClusterLocked        int64
 	ProvisioningState    string
 	SyncStatus           string
-	ApplyingOwner        string
 	DesiredConfigHash    string
 	AppliedConfigHash    string
 	ObservedTalosVersion string
@@ -99,6 +98,7 @@ type Machine struct {
 	LastEnrichedAt       sql.NullString
 	CreatedAt            string
 	UpdatedAt            string
+	ApplyingOwner        string
 }
 
 type MachineIdentifier struct {
