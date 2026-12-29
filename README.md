@@ -1,42 +1,33 @@
 # Sigils
 
-Rest API for generating, patch, managing machine configs for Talos Linux.
+Sigils is a Talos Linux `v1.14+` configuration control plane, composable inventory, credential minter, and node lifecycle orchestrator built as a single CGO-free Go binary.
 
-## Why
+## Architecture highlights
 
-To fill a need for creating/managing home lab environment and constantly creating new clusters to test different configurations.
-Also, this was a good project to refresh my Go skills after not using Go for a couple years.
+- **Dual persistence (`S-0001`):** Pure-Go SQLite (`modernc.org/sqlite`, WAL mode, bounded 64 MiB cache) for Day-0 laptop bootstrap and homelabs, and PostgreSQL (`pgx/v5` + `pgxpool` over TLS 1.3) for production HA — behind one `Store` interface with transactional `sigils state migrate`.
+- **Post-quantum crypto agility (`S-0002`):** TLS 1.3 with hybrid PQC key exchange (`SecP384r1MLKEM1024` / `X25519MLKEM768`, `--tls-pqc-only`), ML-KEM-1024 HPKE + AES-256-GCM + HKDF-SHA-384 envelope encryption for cluster `secrets.Bundle` and exports, SHA-384/Argon2id digests, and ML-DSA-87 export signatures using Go stdlib crypto.
+- **ConnectRPC control plane + optional Boot HTTP (`S-0003`):** Typed Protobuf/ConnectRPC API on `:9090` (gRPC, gRPC-Web, Connect JSON, reflection, health), Prometheus metrics on `:9001`, and an optional minimal stdlib Boot HTTP server (disabled by default; enabled via `--boot-http-listen :8888`).
+- **Composable topology & 7-stage rendering (`S-0004`–`S-0006`):** Sparse auto-vivifying `TopologyNode` trees, multi-identifier `Machine` resolution, CEL `LabelRule`s, transactional single-cluster membership enforcement, opt-in Go `text/template` patches (`missingkey=error`), `HostnameConfig`, `KubeNodeConfig`, and Image Factory `SchematicRule`s.
+- **Flexible auth, RBAC & kubeconfig distribution (`S-0009`):** Configurable authenticator chain supporting OIDC discovery, direct JWKS, static-key internal JWTs (e.g., Envoy `ext_authz` on custom headers over trusted-proxy mTLS), hashed service tokens, and mTLS; native OIDC/`exec` kubeconfig distribution (`sigils kubeconfig`) plus policy-gated short-lived client cert minting (`sigils talosconfig`, `sigils exec-credential`).
+- **Zero-SDK core & pluggable executors/enrichers (`S-0008`):** Built-in `local` executor and lightweight enrichers (static file, HTTP webhook, DNS), plus standalone plugin binaries over Unix domain sockets or remote ConnectRPC/gRPC without leaking root CA secrets.
 
-## Features
+## Quick start (Day-0 laptop bootstrap)
 
-* Uses the packages from `github.com/siderolabs/talos` to generate and patch all configs so it acts the same as `talosctl`.
-* Generate base controlplane, worker, talosctl configs and save as a cluster.
-* Import existing base controlplane, worker, talosctl configs.
-* Allows for multiple cluster definitions.
-* Profiles that are a collection of Patches. Support both JSON6902 and Strategic patches that talosctl supports.
-* Hosts are stored with UUID, Mac, FQDN (hostname) so they can be fetched via PXE booting based on parameters available to `talos.config` kernel parameters.
-* Associate profiles to multiple hosts for reusing patches
-* Associate Host to a cluster
-* Removing the main components Cluster, Host, Profile does not remove any other only associations
-* Based on association the Host has with a Cluster and Profiles generates a patched machine config of the correct type i.e. controlplane or worker
+```sh
+# 1. Start local bootstrap server on 127.0.0.1:9090 (auto-creates ./sigils.db, ./sigils.key, and ~/.config/sigils/config.yaml)
+sigils server --bootstrap
 
+# 2. Verify CLI connectivity
+sigils auth whoami
 
-## TODO
+# 3. Once the in-cluster PostgreSQL Sigils server is running, migrate state transactionally with zero-drift verification
+sigils state migrate --to https://sigils.mgmt.internal:9090
+```
 
-* Improve CRUD operations:
-    * Missing some operations for disassociation clusters/hosts/profiles
-    * Add ability to manage update clusters/hosts/profiles/patch
-    * Add abilty to manage patches in a profile, currently have to delete a profile and re-add with changes
-* Auth:
-    * No intentions exposing to the internet
-    * No expectations for this to be used for anything beyond homelab and my own musings
-* GRPC:
-    * Move all CRUD operations to be done via GRPC and allow for a single HTTP endpoint for PXE
+## Development & verification
 
-## API docs
+```sh
+make check
+```
 
-Sigils is using `https://huma.rocks` which gives live `docs` endpoint to provide the openapi spec along with UI for working with the API. Go to `http://localhost:8888/docs` if you start the binary on your local host.
-
-The openapi spec is in the `docs/` directory in the repo
-
-Also, see the markdown of the openapi spec [here](API.md)
+See [docs/design/system-overview.md](docs/design/system-overview.md), [docs/adr/README.md](docs/adr/README.md), and [docs/contracts/README.md](docs/contracts/README.md) for architecture and wire contracts.

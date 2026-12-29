@@ -1,4 +1,6 @@
-## ADDED Requirements
+# Specification: bootstrap-migration
+
+## Requirements
 
 ### Requirement: Day-0 laptop bootstrap mode
 The system SHALL support `sigils server --bootstrap` running from a single CGO-free
