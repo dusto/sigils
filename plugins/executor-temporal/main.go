@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -53,6 +54,7 @@ func (h *TemporalBridgeHandler) StartOperation(ctx context.Context, req *connect
 		InsecureMaintenanceMode: req.Msg.GetInsecureMaintenanceMode(),
 		DryRun:                  req.Msg.GetDryRun(),
 		FailureDomainKind:       req.Msg.GetFailureDomainKind(),
+		MaxConcurrencyPerDomain: req.Msg.GetMaxConcurrencyPerDomain(),
 		TargetVersion:           req.Msg.GetTargetVersion(),
 	}
 	wfID := "sigils-op-" + in.OperationID
@@ -70,7 +72,22 @@ func (h *TemporalBridgeHandler) StartOperation(ctx context.Context, req *connect
 	}), nil
 }
 
-// GetOperationStatus queries Temporal workflow status.
+func mapTemporalStatus(s enumspb.WorkflowExecutionStatus) string {
+	switch s {
+	case enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW:
+		return "RUNNING"
+	case enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED:
+		return "SUCCEEDED"
+	case enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED:
+		return "CANCELLED"
+	case enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED:
+		return "FAILED"
+	default:
+		return "PENDING"
+	}
+}
+
+// GetOperationStatus queries Temporal workflow status and maps it to Sigils plugin contract states.
 func (h *TemporalBridgeHandler) GetOperationStatus(ctx context.Context, req *connect.Request[pluginv1.GetOperationStatusRequest]) (*connect.Response[pluginv1.GetOperationStatusResponse], error) {
 	wfID := req.Msg.GetExternalExecutionId()
 	if wfID == "" {
@@ -80,10 +97,17 @@ func (h *TemporalBridgeHandler) GetOperationStatus(ctx context.Context, req *con
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, err)
 	}
+	rawStatus := desc.GetWorkflowExecutionInfo().GetStatus()
+	mapped := mapTemporalStatus(rawStatus)
+	var errDetail string
+	if mapped == "FAILED" || mapped == "CANCELLED" {
+		errDetail = "temporal workflow status: " + rawStatus.String()
+	}
 	return connect.NewResponse(&pluginv1.GetOperationStatusResponse{
 		Status: &pluginv1.OperationStatus{
 			OperationId: req.Msg.GetOperationId(),
-			Status:      desc.GetWorkflowExecutionInfo().GetStatus().String(),
+			Status:      mapped,
+			ErrorDetail: errDetail,
 		},
 	}), nil
 }
@@ -171,6 +195,7 @@ func buildBridgeTLSConfig(certFile, keyFile, clientCAFile string) (*tls.Config, 
 	tlsCfg := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h2", "http/1.1"},
 	}
 	if clientCAFile != "" {
 		caPEM, err := os.ReadFile(clientCAFile)
@@ -272,9 +297,6 @@ func run() error {
 		}
 	} else {
 		ln, err = net.Listen("tcp", *listenAddr)
-		if err == nil && tlsCfg != nil {
-			ln = tls.NewListener(ln, tlsCfg)
-		}
 	}
 	if err != nil {
 		return fmt.Errorf("listen failed: %w", err)
@@ -285,6 +307,10 @@ func run() error {
 		protocols = new(http.Protocols)
 		protocols.SetHTTP1(true)
 		protocols.SetUnencryptedHTTP2(true)
+	} else {
+		protocols = new(http.Protocols)
+		protocols.SetHTTP1(true)
+		protocols.SetHTTP2(true)
 	}
 	srv := &http.Server{
 		Handler:           mux,
@@ -301,9 +327,15 @@ func run() error {
 		_ = srv.Shutdown(shutCtx)
 	}()
 
-	slog.Info("sigils temporal executor bridge listening", "addr", ln.Addr().String())
-	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-		return fmt.Errorf("serve failed: %w", err)
+	slog.Info("sigils temporal executor bridge listening", "addr", ln.Addr().String(), "tls", tlsCfg != nil)
+	var serveErr error
+	if tlsCfg != nil {
+		serveErr = srv.ServeTLS(ln, "", "")
+	} else {
+		serveErr = srv.Serve(ln)
+	}
+	if serveErr != nil && serveErr != http.ErrServerClosed {
+		return fmt.Errorf("serve failed: %w", serveErr)
 	}
 	return nil
 }

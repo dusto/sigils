@@ -19,6 +19,7 @@ import (
 	clientconfig "github.com/siderolabs/talos/pkg/machinery/client/config"
 	"github.com/siderolabs/talos/pkg/machinery/config/encoder"
 	talosconstants "github.com/siderolabs/talos/pkg/machinery/constants"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // TalosNodeRunner executes live Talos and Kubernetes node operations strictly in memory
@@ -58,18 +59,22 @@ func (r *TalosNodeRunner) dial(ctx context.Context, addr string, insecure bool, 
 }
 
 // ApplyConfiguration pushes cfgYAML directly to addr over the in-memory Talos gRPC client.
-func (r *TalosNodeRunner) ApplyConfiguration(ctx context.Context, addr string, cfgYAML, ephemeralTC []byte, mode string, insecureMaintenance, dryRun bool) error {
+func (r *TalosNodeRunner) ApplyConfiguration(ctx context.Context, addr string, cfgYAML, ephemeralTC []byte, mode string, tryTimeout time.Duration, insecureMaintenance, dryRun bool) error {
 	cli, err := r.dial(ctx, addr, insecureMaintenance, ephemeralTC)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = cli.Close() }()
 
-	_, err = cli.ApplyConfiguration(ctx, &talosmachine.ApplyConfigurationRequest{
+	req := &talosmachine.ApplyConfigurationRequest{
 		Data:   cfgYAML,
 		Mode:   mapApplyMode(mode),
 		DryRun: dryRun,
-	})
+	}
+	if tryTimeout > 0 {
+		req.TryModeTimeout = durationpb.New(tryTimeout)
+	}
+	_, err = cli.ApplyConfiguration(ctx, req)
 	if err != nil {
 		return fmt.Errorf("talos ApplyConfiguration(%s): %w", addr, err)
 	}

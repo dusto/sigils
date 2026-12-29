@@ -130,6 +130,7 @@ type mockOpsSvc struct {
 	reports      []*sigilsv1.ReportOperationProgressRequest
 	ops          map[string]*sigilsv1.Operation
 	onMaintReady func(machineID string)
+	failReports  int // number of initial SUCCEEDED ReportOperationProgress calls to fail transiently
 }
 
 func (m *mockOpsSvc) ApplyMachineConfig(context.Context, *connect.Request[sigilsv1.ApplyMachineConfigRequest]) (*connect.Response[sigilsv1.ApplyMachineConfigResponse], error) {
@@ -155,6 +156,11 @@ func (m *mockOpsSvc) UpgradeKubernetes(context.Context, *connect.Request[sigilsv
 }
 func (m *mockOpsSvc) ReportOperationProgress(_ context.Context, req *connect.Request[sigilsv1.ReportOperationProgressRequest]) (*connect.Response[sigilsv1.ReportOperationProgressResponse], error) {
 	m.mu.Lock()
+	if req.Msg.GetStatus() == "SUCCEEDED" && m.failReports > 0 {
+		m.failReports--
+		m.mu.Unlock()
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("transient callback outage"))
+	}
 	m.reports = append(m.reports, req.Msg)
 	hook := m.onMaintReady
 	m.mu.Unlock()
@@ -185,21 +191,26 @@ type recordingRunner struct {
 	events             []string
 	appliedConfigs     [][]byte
 	applyInsecureFlags []bool
+	applyTryTimeouts   []time.Duration
 	upgradeImages      []string
 	upgradeTargets     []string
 	k8sAddrs           []string
-	failFirstUpgrade   bool
-	upgradeAttempts    atomic.Int32
+	failFirstVerify    bool
+	verifyAttempts     atomic.Int32
+	upgradeCalls       atomic.Int32
+	resetCalls         atomic.Int32
 	waitMaintErr       error
 	precheckQuorumErr  error
+	upgradeErr         error
 }
 
-func (r *recordingRunner) ApplyConfiguration(_ context.Context, addr string, cfgYAML, _ []byte, _ string, insecureMaintenance, _ bool) error {
+func (r *recordingRunner) ApplyConfiguration(_ context.Context, addr string, cfgYAML, _ []byte, _ string, tryTimeout time.Duration, insecureMaintenance, _ bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.events = append(r.events, "apply:"+addr)
 	r.appliedConfigs = append(r.appliedConfigs, append([]byte(nil), cfgYAML...))
 	r.applyInsecureFlags = append(r.applyInsecureFlags, insecureMaintenance)
+	r.applyTryTimeouts = append(r.applyTryTimeouts, tryTimeout)
 	return nil
 }
 func (r *recordingRunner) EtcdLeave(_ context.Context, addr string, tc []byte) error {
@@ -209,6 +220,7 @@ func (r *recordingRunner) EtcdLeave(_ context.Context, addr string, tc []byte) e
 	return nil
 }
 func (r *recordingRunner) Reset(_ context.Context, addr string, tc []byte, _ bool) error {
+	r.resetCalls.Add(1)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.events = append(r.events, "reset:"+addr+":"+firstLine(tc))
@@ -235,8 +247,9 @@ func (r *recordingRunner) Upgrade(_ context.Context, addr string, tc []byte, ins
 	if len(tc) == 0 {
 		return errors.New("missing ephemeral cert")
 	}
-	if r.failFirstUpgrade && r.upgradeAttempts.Add(1) == 1 {
-		return errors.New("node temporarily unreachable")
+	r.upgradeCalls.Add(1)
+	if r.upgradeErr != nil {
+		return r.upgradeErr
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -248,6 +261,9 @@ func (r *recordingRunner) Upgrade(_ context.Context, addr string, tc []byte, ins
 func (r *recordingRunner) VerifyNodeUpgrade(_ context.Context, addr string, tc []byte, targetVersion string, _ bool, _ []string, _ int) (string, error) {
 	if len(tc) == 0 {
 		return "", errors.New("missing verify cert")
+	}
+	if r.failFirstVerify && r.verifyAttempts.Add(1) == 1 {
+		return "", errors.New("node rebooting, apid temporarily unreachable")
 	}
 	r.mu.Lock()
 	r.events = append(r.events, "verify:"+addr+":"+firstLine(tc))
@@ -340,7 +356,10 @@ func TestTemporalWorkflowControlPlaneUpgradeUsesTargetImageWithoutRenderAndRemin
 
 	var ts testsuite.WorkflowTestSuite
 	env := ts.NewTestWorkflowEnvironment()
-	runner := &recordingRunner{failFirstUpgrade: true}
+	// Fail VerifyNodeUpgrade on first attempt AND fail ReportOperationProgress twice:
+	// Temporal MUST retry ONLY VerifyNodeUpgrade and ReportOperationProgress — NEVER calling Upgrade twice!
+	opsSvc.failReports = 2
+	runner := &recordingRunner{failFirstVerify: true}
 	acts := &Activities{
 		SigilsEndpoint: sigilsSrv.URL,
 		ServiceToken:   "sgl_worker_scoped",
@@ -387,9 +406,13 @@ func TestTemporalWorkflowControlPlaneUpgradeUsesTargetImageWithoutRenderAndRemin
 		t.Fatalf("expected 0 RenderMachineConfig calls during UPGRADE_TALOS, got %d", renderCalls)
 	}
 
-	// Every mint request must carry the resolved endpoint [10.42.0.11] and least-privilege roles.
-	if credSvc.mints.Load() < 5 {
-		t.Fatalf("expected >= 5 fresh 5m ephemeral cert mints across retry (attempt1 precheck+upgrade + attempt2 precheck+upgrade+verify), got %d", credSvc.mints.Load())
+	// Destructive Upgrade MUST execute EXACTLY ONCE even though VerifyNodeUpgrade failed once and ReportOperationProgress failed twice!
+	if runner.upgradeCalls.Load() != 1 {
+		t.Fatalf("expected Upgrade called EXACTLY ONCE across verify+callback retries, got %d", runner.upgradeCalls.Load())
+	}
+	// Precheck (1) + Upgrade (1) + Verify attempt 1 (1) + Verify attempt 2 (1) = 4 fresh 5m cert mints.
+	if credSvc.mints.Load() != 4 {
+		t.Fatalf("expected 4 fresh 5m ephemeral cert mints (precheck + upgrade + 2 verify attempts), got %d", credSvc.mints.Load())
 	}
 	credSvc.mu.Lock()
 	for i, req := range credSvc.reqs {
@@ -406,21 +429,19 @@ func TestTemporalWorkflowControlPlaneUpgradeUsesTargetImageWithoutRenderAndRemin
 		t.Fatalf("expected runner Upgrade to use target-version v1.15.0 image, got %v", runner.upgradeImages)
 	}
 
-	// Cluster grant lacking os:admin MUST fail mutating UPGRADE_TALOS before calling Upgrade.
+	// Cluster grant lacking os:admin MUST fail mutating InitiateNodeUpgrade before calling Upgrade.
 	credSvc.mu.Lock()
 	credSvc.allowedRoles["cluster-prod"] = []string{"os:operator", "os:reader"}
 	credSvc.mu.Unlock()
 	deniedRunner := &recordingRunner{}
 	deniedActs := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "sgl_worker_scoped", HTTPClient: sigilsSrv.Client(), Runner: deniedRunner}
-	if _, err := deniedActs.ExecuteMachineStep(context.Background(), MachineStepInput{
-		OperationID:   "op-temporal-1",
-		Kind:          "UPGRADE_TALOS",
-		ClusterID:     "cluster-prod",
-		MachineID:     "cp-1",
-		AllMachineIDs: []string{"cp-1"},
-		TargetVersion: "v1.15.0",
+	if err := deniedActs.InitiateNodeUpgrade(context.Background(), InitiateUpgradeInput{
+		ClusterID:         "cluster-prod",
+		MachineID:         "cp-1",
+		ManagementAddress: "10.42.0.11:50000",
+		InstallerImage:    "factory.talos.dev/installer/nvidia-schem:v1.15.0",
 	}); err == nil || !strings.Contains(err.Error(), "os:admin") {
-		t.Fatalf("expected cluster grant without os:admin to reject UPGRADE_TALOS, got: %v", err)
+		t.Fatalf("expected cluster grant without os:admin to reject InitiateNodeUpgrade, got: %v", err)
 	}
 	if len(deniedRunner.upgradeTargets) != 0 {
 		t.Fatalf("runner Upgrade must not be called when os:admin grant is rejected")
@@ -432,13 +453,11 @@ func TestTemporalWorkflowControlPlaneUpgradeUsesTargetImageWithoutRenderAndRemin
 	credSvc.mu.Unlock()
 	precheckFailRunner := &recordingRunner{precheckQuorumErr: errors.New("insufficient etcd quorum margin: 2/2 voters")}
 	precheckActs := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "sgl_worker_scoped", HTTPClient: sigilsSrv.Client(), Runner: precheckFailRunner}
-	if _, err := precheckActs.ExecuteMachineStep(context.Background(), MachineStepInput{
-		OperationID:   "op-temporal-1",
-		Kind:          "UPGRADE_TALOS",
-		ClusterID:     "cluster-prod",
-		MachineID:     "cp-1",
-		AllMachineIDs: []string{"cp-1"},
-		TargetVersion: "v1.15.0",
+	if err := precheckActs.PrecheckEtcdQuorum(context.Background(), PrecheckQuorumInput{
+		ClusterID:         "cluster-prod",
+		MachineID:         "cp-1",
+		ManagementAddress: "10.42.0.11:50000",
+		ControlPlaneAddrs: []string{"10.42.0.11:50000"},
 	}); err == nil || !strings.Contains(err.Error(), "pre-upgrade etcd quorum check") {
 		t.Fatalf("expected pre-upgrade quorum check error, got: %v", err)
 	}
@@ -509,16 +528,25 @@ func TestTemporalMoveMachineResetsSourceVerifiesMaintenanceAndAppliesDestination
 	sigilsSrv := httptest.NewServer(mux)
 	defer sigilsSrv.Close()
 
-	// 1. If WaitMaintenanceReady fails, membership commit MUST NOT happen and ApplyConfiguration MUST NOT run.
+	// 1. If WaitMaintenanceReady fails, membership commit MUST NOT happen, ApplyConfiguration MUST NOT run,
+	// AND the workflow MUST report terminal FAILED back to Sigils!
+	var tsFail testsuite.WorkflowTestSuite
+	failEnv := tsFail.NewTestWorkflowEnvironment()
 	failRunner := &recordingRunner{waitMaintErr: errors.New("still serving old cluster mTLS")}
 	failActs := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "tok", HTTPClient: sigilsSrv.Client(), Runner: failRunner}
-	if _, err := failActs.ExecuteMachineStep(ctx, MachineStepInput{
+	failEnv.RegisterWorkflow(SigilsOperationWorkflow)
+	failEnv.RegisterActivity(failActs)
+	failEnv.ExecuteWorkflow(SigilsOperationWorkflow, OperationWorkflowInput{
 		OperationID: "op-move-1",
 		Kind:        "MOVE_MACHINE",
 		ClusterID:   "dest-cluster",
-		MachineID:   "m-move",
-	}); err == nil {
-		t.Fatalf("expected MOVE_MACHINE to fail when WaitMaintenanceReady fails")
+		MachineIDs:  []string{"m-move"},
+	})
+	if failEnv.GetWorkflowError() == nil {
+		t.Fatalf("expected MOVE_MACHINE workflow to fail when WaitMaintenanceReady fails")
+	}
+	if failRunner.resetCalls.Load() != 1 {
+		t.Fatalf("expected Reset called EXACTLY ONCE even when WaitMaintenanceReady retried and exhausted, got %d", failRunner.resetCalls.Load())
 	}
 	if currentCluster != "source-cluster" {
 		t.Fatalf("expected membership NOT committed on WaitMaintenanceReady failure, got %q", currentCluster)
@@ -526,21 +554,46 @@ func TestTemporalMoveMachineResetsSourceVerifiesMaintenanceAndAppliesDestination
 	if len(failRunner.appliedConfigs) != 0 {
 		t.Fatalf("destination config MUST NOT be applied when WaitMaintenanceReady fails")
 	}
+	opsSvc.mu.Lock()
+	var sawFailedReport bool
+	for _, rep := range opsSvc.reports {
+		if rep.GetOperationId() == "op-move-1" && rep.GetStatus() == "FAILED" {
+			sawFailedReport = true
+		}
+	}
+	opsSvc.reports = nil
+	opsSvc.mu.Unlock()
+	if !sawFailedReport {
+		t.Fatalf("expected failed Temporal workflow to report FAILED to Sigils OperationsService")
+	}
 
-	// 2. Full MOVE_MACHINE executes EtcdLeave(source, os:admin) -> Reset(source, os:admin) -> WaitMaintenanceReady -> commit -> ApplyConfiguration(dest, insecureMaintenance=true).
+	// 2. Full MOVE_MACHINE executes EtcdLeave(source, os:admin) -> Reset(source, os:admin) -> WaitMaintenanceReady -> commit -> ApplyConfiguration(dest, insecureMaintenance=true)
+	// and callback retry MUST NOT re-run Reset or ApplyConfiguration!
+	var tsOK testsuite.WorkflowTestSuite
+	okEnv := tsOK.NewTestWorkflowEnvironment()
+	opsSvc.failReports = 2
 	okRunner := &recordingRunner{}
 	okActs := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "tok", HTTPClient: sigilsSrv.Client(), Runner: okRunner}
-	res, err := okActs.ExecuteMachineStep(ctx, MachineStepInput{
+	okEnv.RegisterWorkflow(SigilsOperationWorkflow)
+	okEnv.RegisterActivity(okActs)
+	okEnv.ExecuteWorkflow(SigilsOperationWorkflow, OperationWorkflowInput{
 		OperationID: "op-move-1",
 		Kind:        "MOVE_MACHINE",
 		ClusterID:   "dest-cluster",
-		MachineID:   "m-move",
+		MachineIDs:  []string{"m-move"},
 	})
-	if err != nil {
-		t.Fatalf("MOVE_MACHINE failed: %v", err)
+	if err := okEnv.GetWorkflowError(); err != nil {
+		t.Fatalf("MOVE_MACHINE workflow failed: %v", err)
 	}
-	if res.AppliedConfigHash != "sha384:dest-hash" || currentCluster != "dest-cluster" {
-		t.Fatalf("expected committed destination move, res=%+v cluster=%q", res, currentCluster)
+	var out OperationWorkflowOutput
+	if err := okEnv.GetWorkflowResult(&out); err != nil {
+		t.Fatalf("GetWorkflowResult: %v", err)
+	}
+	if len(out.Steps) != 1 || out.Steps[0].AppliedConfigHash != "sha384:dest-hash" || currentCluster != "dest-cluster" {
+		t.Fatalf("expected committed destination move, out=%+v cluster=%q", out, currentCluster)
+	}
+	if okRunner.resetCalls.Load() != 1 {
+		t.Fatalf("expected Reset called EXACTLY ONCE across callback retries, got %d", okRunner.resetCalls.Load())
 	}
 	wantSeq := []string{
 		"etcd_leave:10.42.0.20:context: source-cluster roles=os:admin",
@@ -552,11 +605,12 @@ func TestTemporalMoveMachineResetsSourceVerifiesMaintenanceAndAppliesDestination
 		t.Fatalf("unexpected MOVE_MACHINE execution sequence:\n got: %v\nwant: %v", okRunner.events, wantSeq)
 	}
 	if len(okRunner.appliedConfigs) != 1 || !strings.Contains(string(okRunner.appliedConfigs[0]), "cluster: dest-cluster") {
-		t.Fatalf("expected destination cluster YAML applied, got %q", okRunner.appliedConfigs)
+		t.Fatalf("expected destination cluster YAML applied once, got %d (%q)", len(okRunner.appliedConfigs), okRunner.appliedConfigs)
 	}
 	if len(okRunner.applyInsecureFlags) != 1 || !okRunner.applyInsecureFlags[0] {
 		t.Fatalf("expected destination ApplyConfiguration to run in maintenance mode")
 	}
+	_ = ctx
 }
 
 func TestSharedActivitiesSafeUnderConcurrentWorkflows(t *testing.T) {
@@ -593,9 +647,8 @@ func TestSharedActivitiesSafeUnderConcurrentWorkflows(t *testing.T) {
 		}
 		go func(id string) {
 			defer wg.Done()
-			_, err := sharedActs.ExecuteMachineStep(ctx, MachineStepInput{
+			_, err := sharedActs.ExecuteApplyConfig(ctx, ApplyConfigInput{
 				OperationID: "op-conc",
-				Kind:        "APPLY_CONFIG",
 				ClusterID:   "c-1",
 				MachineID:   id,
 			})
@@ -613,8 +666,9 @@ func TestSharedActivitiesSafeUnderConcurrentWorkflows(t *testing.T) {
 
 type fakeTalosServer struct {
 	talosmachine.UnimplementedMachineServiceServer
-	mu          sync.Mutex
-	appliedData []byte
+	mu             sync.Mutex
+	appliedData    []byte
+	tryModeTimeout time.Duration
 }
 
 func (f *fakeTalosServer) Version(_ context.Context, _ *emptypb.Empty) (*talosmachine.VersionResponse, error) {
@@ -626,6 +680,9 @@ func (f *fakeTalosServer) Version(_ context.Context, _ *emptypb.Empty) (*talosma
 func (f *fakeTalosServer) ApplyConfiguration(_ context.Context, req *talosmachine.ApplyConfigurationRequest) (*talosmachine.ApplyConfigurationResponse, error) {
 	f.mu.Lock()
 	f.appliedData = append([]byte(nil), req.GetData()...)
+	if req.GetTryModeTimeout() != nil {
+		f.tryModeTimeout = req.GetTryModeTimeout().AsDuration()
+	}
 	f.mu.Unlock()
 	return &talosmachine.ApplyConfigurationResponse{
 		Messages: []*talosmachine.ApplyConfiguration{{ModeDetails: "applied"}},
@@ -719,14 +776,18 @@ func TestTalosNodeRunnerInMemoryAndAnonymousFDZeroTempFiles(t *testing.T) {
 		t.Fatalf("WaitMaintenanceReady failed against maintenance API: %v", err)
 	}
 	wantYAML := []byte("version: v1alpha1\nmachine:\n  type: worker\n")
-	if err := runner.ApplyConfiguration(ctx, maintLis.Addr().String(), wantYAML, nil, "AUTO", true, false); err != nil {
+	if err := runner.ApplyConfiguration(ctx, maintLis.Addr().String(), wantYAML, nil, "TRY", 180*time.Second, true, false); err != nil {
 		t.Fatalf("ApplyConfiguration failed: %v", err)
 	}
 	fakeSrv.mu.Lock()
 	gotYAML := string(fakeSrv.appliedData)
+	gotTryTimeout := fakeSrv.tryModeTimeout
 	fakeSrv.mu.Unlock()
 	if gotYAML != string(wantYAML) {
 		t.Fatalf("expected in-memory ApplyConfiguration payload %q, got %q", wantYAML, gotYAML)
+	}
+	if gotTryTimeout != 180*time.Second {
+		t.Fatalf("expected TryModeTimeout 180s propagated to Talos ApplyConfiguration, got %s", gotTryTimeout)
 	}
 
 	// 2. UpgradeKubernetes uses the Talos Go SDK in memory with zero external CLI binaries or temp files.
@@ -839,24 +900,23 @@ func TestActivitiesRequireRunnerAndProtectDryRunAndBridgeAuth(t *testing.T) {
 		ServiceToken:   "sgl_worker_scoped",
 		HTTPClient:     sigilsSrv.Client(),
 	}
-	if _, err := noRunnerActs.ExecuteMachineStep(ctx, MachineStepInput{
+	if _, err := noRunnerActs.ExecuteApplyConfig(ctx, ApplyConfigInput{
 		OperationID: "op-nil-runner",
-		Kind:        "APPLY_CONFIG",
 		ClusterID:   "c-1",
 		MachineID:   "m-1",
 	}); err == nil {
-		t.Fatalf("expected ExecuteMachineStep to fail when Runner is nil")
+		t.Fatalf("expected ExecuteApplyConfig to fail when Runner is nil")
 	}
-	if _, err := noRunnerActs.ExecuteK8sUpgrade(ctx, K8sUpgradeInput{
+	if _, err := noRunnerActs.ExecuteK8sUpgradeStep(ctx, K8sUpgradeInput{
 		OperationID:   "op-nil-k8s",
 		ClusterID:     "c-1",
 		MachineIDs:    []string{"cp-1"},
 		TargetVersion: "v1.33.1",
 	}); err == nil {
-		t.Fatalf("expected ExecuteK8sUpgrade to fail when Runner is nil")
+		t.Fatalf("expected ExecuteK8sUpgradeStep to fail when Runner is nil")
 	}
 
-	// 2. DryRun must NOT report an AppliedConfigHash or ObservedTalosVersion, and ExecuteK8sUpgrade targets CP address with os:admin.
+	// 2. DryRun must NOT report an AppliedConfigHash or ObservedTalosVersion, and ExecuteK8sUpgradeStep targets CP address with os:admin.
 	okRunner := &recordingRunner{}
 	dryActs := &Activities{
 		SigilsEndpoint: sigilsSrv.URL,
@@ -864,30 +924,28 @@ func TestActivitiesRequireRunnerAndProtectDryRunAndBridgeAuth(t *testing.T) {
 		HTTPClient:     sigilsSrv.Client(),
 		Runner:         okRunner,
 	}
-	res, err := dryActs.ExecuteMachineStep(ctx, MachineStepInput{
-		OperationID:   "op-dry",
-		Kind:          "APPLY_CONFIG",
-		ClusterID:     "c-1",
-		MachineID:     "m-1",
-		TargetVersion: "v1.14.9",
-		DryRun:        true,
+	res, err := dryActs.ExecuteApplyConfig(ctx, ApplyConfigInput{
+		OperationID: "op-dry",
+		ClusterID:   "c-1",
+		MachineID:   "m-1",
+		DryRun:      true,
 	})
 	if err != nil {
-		t.Fatalf("dry-run ExecuteMachineStep: %v", err)
+		t.Fatalf("dry-run ExecuteApplyConfig: %v", err)
 	}
 	if res.AppliedConfigHash != "" || res.ObservedVersion != "" {
 		t.Fatalf("dry-run must not report applied hash or observed version, got %+v", res)
 	}
-	if _, err := dryActs.ExecuteK8sUpgrade(ctx, K8sUpgradeInput{
+	if _, err := dryActs.ExecuteK8sUpgradeStep(ctx, K8sUpgradeInput{
 		OperationID:   "op-k8s-1",
 		ClusterID:     "c-1",
 		MachineIDs:    []string{"m-1", "cp-1"},
 		TargetVersion: "v1.33.1",
 	}); err != nil {
-		t.Fatalf("ExecuteK8sUpgrade: %v", err)
+		t.Fatalf("ExecuteK8sUpgradeStep: %v", err)
 	}
 	if !slices.Equal(okRunner.k8sAddrs, []string{"10.42.0.10"}) {
-		t.Fatalf("expected ExecuteK8sUpgrade to target controlplane 10.42.0.10, got %v", okRunner.k8sAddrs)
+		t.Fatalf("expected ExecuteK8sUpgradeStep to target controlplane 10.42.0.10, got %v", okRunner.k8sAddrs)
 	}
 
 	// 3. Bridge caller authentication interceptor rejects unauthenticated/wrong-token callers.
@@ -910,5 +968,90 @@ func TestActivitiesRequireRunnerAndProtectDryRunAndBridgeAuth(t *testing.T) {
 	badTokReq.Header().Set("Authorization", "Bearer wrong-token")
 	if _, err := bridgeCli.StartOperation(ctx, badTokReq); connect.CodeOf(err) != connect.CodeUnauthenticated {
 		t.Fatalf("expected CodeUnauthenticated for wrong bridge token, got %v", err)
+	}
+}
+
+func TestTemporalUpgradeRespectsFailureDomainOrderAndTryTimeoutPropagation(t *testing.T) {
+	// Scrambled inventory order: pair-02 worker first, then cp-1, then pair-01 workers.
+	machineSvc := &mockMachineSvc{
+		machines: map[string]*sigilsv1.Machine{
+			"w-p2-1": {Id: "w-p2-1", Name: "w-p2-1", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.42.2.1"},
+			"cp-1":   {Id: "cp-1", Name: "cp-1", ClusterId: "c-1", Role: "controlplane", ManagementAddress: "10.42.0.1"},
+			"w-p1-2": {Id: "w-p1-2", Name: "w-p1-2", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.42.1.2"},
+			"w-p1-1": {Id: "w-p1-1", Name: "w-p1-1", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.42.1.1"},
+		},
+	}
+	opsSvc := &mockOpsSvc{
+		ops: map[string]*sigilsv1.Operation{
+			"op-fd-upg": {
+				Id:            "op-fd-upg",
+				Kind:          "UPGRADE_TALOS",
+				TargetVersion: "v1.15.0",
+				ProgressJson: `{
+					"upgrade_targets": {
+						"cp-1":   {"installer_image":"factory.talos.dev/installer/base:v1.15.0","schematic_id":"base","failure_domain":"pair-01"},
+						"w-p2-1": {"installer_image":"factory.talos.dev/installer/base:v1.15.0","schematic_id":"base","failure_domain":"pair-02"},
+						"w-p1-1": {"installer_image":"factory.talos.dev/installer/base:v1.15.0","schematic_id":"base","failure_domain":"pair-01"},
+						"w-p1-2": {"installer_image":"factory.talos.dev/installer/base:v1.15.0","schematic_id":"base","failure_domain":"pair-01"}
+					},
+					"upgrade_waves": [
+						{"domain": "pair-01", "machine_ids": ["w-p1-1", "w-p1-2"]},
+						{"domain": "pair-02", "machine_ids": ["w-p2-1"]}
+					]
+				}`,
+			},
+		},
+	}
+	mux := http.NewServeMux()
+	mux.Handle(sigilsv1connect.NewMachineServiceHandler(machineSvc))
+	mux.Handle(sigilsv1connect.NewConfigServiceHandler(&mockConfigSvc{}))
+	mux.Handle(sigilsv1connect.NewCredentialServiceHandler(&mockCredSvc{}))
+	mux.Handle(sigilsv1connect.NewOperationsServiceHandler(opsSvc))
+	sigilsSrv := httptest.NewServer(mux)
+	defer sigilsSrv.Close()
+
+	// 1. Failure-domain rolling upgrade ordering: cp-1 -> pair-01 (w-p1-1, w-p1-2) -> pair-02 (w-p2-1).
+	var ts testsuite.WorkflowTestSuite
+	env := ts.NewTestWorkflowEnvironment()
+	runner := &recordingRunner{}
+	acts := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "tok", HTTPClient: sigilsSrv.Client(), Runner: runner}
+	env.RegisterWorkflow(SigilsOperationWorkflow)
+	env.RegisterActivity(acts)
+	env.ExecuteWorkflow(SigilsOperationWorkflow, OperationWorkflowInput{
+		OperationID:       "op-fd-upg",
+		Kind:              "UPGRADE_TALOS",
+		ClusterID:         "c-1",
+		MachineIDs:        []string{"w-p2-1", "cp-1", "w-p1-2", "w-p1-1"},
+		FailureDomainKind: "cab-pair",
+		TargetVersion:     "v1.15.0",
+	})
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("failure-domain upgrade workflow failed: %v", err)
+	}
+	wantOrder := []string{"10.42.0.1", "10.42.1.1", "10.42.1.2", "10.42.2.1"}
+	if !slices.Equal(runner.upgradeTargets, wantOrder) {
+		t.Fatalf("expected CP then pair-01 then pair-02 upgrade order %v, got %v", wantOrder, runner.upgradeTargets)
+	}
+
+	// 2. TRY rollback timeout propagation in APPLY_CONFIG workflow.
+	var tsApply testsuite.WorkflowTestSuite
+	applyEnv := tsApply.NewTestWorkflowEnvironment()
+	applyRunner := &recordingRunner{}
+	applyActs := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "tok", HTTPClient: sigilsSrv.Client(), Runner: applyRunner}
+	applyEnv.RegisterWorkflow(SigilsOperationWorkflow)
+	applyEnv.RegisterActivity(applyActs)
+	applyEnv.ExecuteWorkflow(SigilsOperationWorkflow, OperationWorkflowInput{
+		OperationID:       "op-try-1",
+		Kind:              "APPLY_CONFIG",
+		ClusterID:         "c-1",
+		MachineIDs:        []string{"w-p1-1"},
+		ApplyMode:         "TRY",
+		TryTimeoutSeconds: 180,
+	})
+	if err := applyEnv.GetWorkflowError(); err != nil {
+		t.Fatalf("TRY apply workflow failed: %v", err)
+	}
+	if len(applyRunner.applyTryTimeouts) != 1 || applyRunner.applyTryTimeouts[0] != 180*time.Second {
+		t.Fatalf("expected TRY timeout 180s propagated to NodeRunner, got %v", applyRunner.applyTryTimeouts)
 	}
 }
