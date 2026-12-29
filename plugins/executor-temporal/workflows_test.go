@@ -295,31 +295,42 @@ func TestRequiredTalosRolesMatchPinnedTalosV114RPCRoleTable(t *testing.T) {
 	//   /machine.MachineService/Upgrade                        -> Admin
 	//   /machine.MachineService/Kubeconfig                     -> Admin
 	//   /machine.MachineService/Version, ServiceList, Etcd*    -> Admin, Operator, Reader
-	upstreamAllowed := map[string]talosrole.Set{
-		"APPLY_CONFIG":         talosrole.MakeSet(talosrole.Admin),
-		"MOVE_MACHINE":         talosrole.MakeSet(talosrole.Admin),
-		"DECOMMISSION_MACHINE": talosrole.MakeSet(talosrole.Admin),
-		"UPGRADE_TALOS":        talosrole.MakeSet(talosrole.Admin),
-		"UPGRADE_KUBERNETES":   talosrole.MakeSet(talosrole.Admin),
-		"precheck_etcd_quorum": talosrole.MakeSet(talosrole.Admin, talosrole.Operator, talosrole.Reader),
-		"verify_upgrade":       talosrole.MakeSet(talosrole.Admin, talosrole.Operator, talosrole.Reader),
+	tests := []struct {
+		step       string
+		allowedSet talosrole.Set
+		wantExact  []string
+	}{
+		{step: "APPLY_CONFIG", allowedSet: talosrole.MakeSet(talosrole.Admin)},
+		{step: "MOVE_MACHINE", allowedSet: talosrole.MakeSet(talosrole.Admin)},
+		{step: "DECOMMISSION_MACHINE", allowedSet: talosrole.MakeSet(talosrole.Admin)},
+		{step: "UPGRADE_TALOS", allowedSet: talosrole.MakeSet(talosrole.Admin)},
+		{step: "UPGRADE_KUBERNETES", allowedSet: talosrole.MakeSet(talosrole.Admin)},
+		{
+			step:       "precheck_etcd_quorum",
+			allowedSet: talosrole.MakeSet(talosrole.Admin, talosrole.Operator, talosrole.Reader),
+			wantExact:  []string{"os:reader"},
+		},
+		{
+			step:       "verify_upgrade",
+			allowedSet: talosrole.MakeSet(talosrole.Admin, talosrole.Operator, talosrole.Reader),
+			wantExact:  []string{"os:reader"},
+		},
 	}
 
-	for step, allowedSet := range upstreamAllowed {
-		requested := requiredTalosRoles(step)
-		parsed, unknown := talosrole.Parse(requested)
-		if len(unknown) > 0 {
-			t.Fatalf("step %s returned unknown Talos roles: %v", step, unknown)
-		}
-		if !allowedSet.IncludesAny(parsed) {
-			t.Fatalf("step %s requested roles %v which are NOT authorized by pinned Talos v1.14.9 RPC role table (allowed=%v)", step, requested, allowedSet.Strings())
-		}
-	}
-	if !slices.Equal(requiredTalosRoles("precheck_etcd_quorum"), []string{"os:reader"}) {
-		t.Fatalf("expected least-privilege os:reader for precheck_etcd_quorum, got %v", requiredTalosRoles("precheck_etcd_quorum"))
-	}
-	if !slices.Equal(requiredTalosRoles("verify_upgrade"), []string{"os:reader"}) {
-		t.Fatalf("expected least-privilege os:reader for verify_upgrade, got %v", requiredTalosRoles("verify_upgrade"))
+	for _, tc := range tests {
+		t.Run(tc.step, func(t *testing.T) {
+			requested := requiredTalosRoles(tc.step)
+			parsed, unknown := talosrole.Parse(requested)
+			if len(unknown) > 0 {
+				t.Fatalf("unknown Talos roles: %v", unknown)
+			}
+			if !tc.allowedSet.IncludesAny(parsed) {
+				t.Fatalf("requested roles %v are NOT authorized by pinned Talos v1.14.9 RPC role table (allowed=%v)", requested, tc.allowedSet.Strings())
+			}
+			if len(tc.wantExact) > 0 && !slices.Equal(requested, tc.wantExact) {
+				t.Fatalf("requested roles = %v, want least-privilege %v", requested, tc.wantExact)
+			}
+		})
 	}
 }
 
@@ -472,17 +483,46 @@ func TestValidateEtcdQuorumRejectsTwoVoterClusterBeforeDisruption(t *testing.T) 
 		return &talosmachine.EtcdMemberStatus{MemberId: id, Leader: leader}
 	}
 	voters2 := []*talosmachine.EtcdMember{{Id: 1, Hostname: "cp-1"}, {Id: 2, Hostname: "cp-2"}}
-	statuses2 := []*talosmachine.EtcdMemberStatus{status(1, 1), status(2, 1)}
-	if err := validateEtcdQuorum(voters2, statuses2, status(1, 1), nil, true); err == nil || !strings.Contains(err.Error(), "insufficient etcd quorum margin") {
-		t.Fatalf("expected 2-voter etcd cluster to fail disruption margin check, got: %v", err)
+	voters3 := []*talosmachine.EtcdMember{{Id: 1, Hostname: "cp-1"}, {Id: 2, Hostname: "cp-2"}, {Id: 3, Hostname: "cp-3"}}
+
+	tests := []struct {
+		name       string
+		members    []*talosmachine.EtcdMember
+		statuses   []*talosmachine.EtcdMemberStatus
+		wantErrSub string
+	}{
+		{
+			name:       "2-voter cluster fails disruption margin check",
+			members:    voters2,
+			statuses:   []*talosmachine.EtcdMemberStatus{status(1, 1), status(2, 1)},
+			wantErrSub: "insufficient etcd quorum margin",
+		},
+		{
+			name:       "degraded 2/3 cluster fails disruption margin check",
+			members:    voters3,
+			statuses:   []*talosmachine.EtcdMemberStatus{status(1, 1), status(2, 1)},
+			wantErrSub: "insufficient etcd quorum margin",
+		},
+		{
+			name:     "healthy 3/3 cluster passes disruption margin check",
+			members:  voters3,
+			statuses: []*talosmachine.EtcdMemberStatus{status(1, 1), status(2, 1), status(3, 1)},
+		},
 	}
 
-	voters3 := []*talosmachine.EtcdMember{{Id: 1, Hostname: "cp-1"}, {Id: 2, Hostname: "cp-2"}, {Id: 3, Hostname: "cp-3"}}
-	if err := validateEtcdQuorum(voters3, []*talosmachine.EtcdMemberStatus{status(1, 1), status(2, 1)}, status(1, 1), nil, true); err == nil || !strings.Contains(err.Error(), "insufficient etcd quorum margin") {
-		t.Fatalf("expected degraded 2/3 etcd cluster to fail disruption margin check, got: %v", err)
-	}
-	if err := validateEtcdQuorum(voters3, []*talosmachine.EtcdMemberStatus{status(1, 1), status(2, 1), status(3, 1)}, status(1, 1), nil, true); err != nil {
-		t.Fatalf("expected healthy 3/3 etcd cluster to pass disruption margin check, got: %v", err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateEtcdQuorum(tc.members, tc.statuses, status(1, 1), nil, true)
+			if tc.wantErrSub == "" {
+				if err != nil {
+					t.Fatalf("expected nil error, got: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("validateEtcdQuorum err=%v, want substring %q", err, tc.wantErrSub)
+			}
+		})
 	}
 }
 
@@ -950,26 +990,36 @@ func TestActivitiesRequireRunnerAndProtectDryRunAndBridgeAuth(t *testing.T) {
 	}
 
 	// 3. Bridge caller authentication interceptor rejects unauthenticated/wrong-token callers.
-	bridgeMux := http.NewServeMux()
-	bridgeMux.Handle(pluginv1connect.NewExecutorPluginServiceHandler(
-		NewTemporalBridgeHandler(nil, TaskQueue),
-		connect.WithInterceptors(&bridgeAuthInterceptor{expectedToken: "bridge-secret-token"}),
-	))
-	bridgeSrv := httptest.NewServer(bridgeMux)
-	defer bridgeSrv.Close()
+	t.Run("bridge auth interceptor rejects missing or invalid bearer token", func(t *testing.T) {
+		bridgeMux := http.NewServeMux()
+		bridgeMux.Handle(pluginv1connect.NewExecutorPluginServiceHandler(
+			NewTemporalBridgeHandler(nil, TaskQueue),
+			connect.WithInterceptors(&bridgeAuthInterceptor{expectedToken: "bridge-secret-token"}),
+		))
+		bridgeSrv := httptest.NewServer(bridgeMux)
+		defer bridgeSrv.Close()
 
-	bridgeCli := pluginv1connect.NewExecutorPluginServiceClient(bridgeSrv.Client(), bridgeSrv.URL)
-	if _, err := bridgeCli.StartOperation(ctx, connect.NewRequest(&pluginv1.StartOperationRequest{
-		OperationId: "op-unauth",
-		Kind:        "APPLY_CONFIG",
-	})); connect.CodeOf(err) != connect.CodeUnauthenticated {
-		t.Fatalf("expected CodeUnauthenticated for missing bridge token, got %v", err)
-	}
-	badTokReq := connect.NewRequest(&pluginv1.StartOperationRequest{OperationId: "op-badtok", Kind: "APPLY_CONFIG"})
-	badTokReq.Header().Set("Authorization", "Bearer wrong-token")
-	if _, err := bridgeCli.StartOperation(ctx, badTokReq); connect.CodeOf(err) != connect.CodeUnauthenticated {
-		t.Fatalf("expected CodeUnauthenticated for wrong bridge token, got %v", err)
-	}
+		bridgeCli := pluginv1connect.NewExecutorPluginServiceClient(bridgeSrv.Client(), bridgeSrv.URL)
+		authCases := []struct {
+			name    string
+			opID    string
+			authHdr string
+		}{
+			{name: "missing bearer token", opID: "op-unauth"},
+			{name: "wrong bearer token", opID: "op-badtok", authHdr: "Bearer wrong-token"},
+		}
+		for _, tc := range authCases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := connect.NewRequest(&pluginv1.StartOperationRequest{OperationId: tc.opID, Kind: "APPLY_CONFIG"})
+				if tc.authHdr != "" {
+					req.Header().Set("Authorization", tc.authHdr)
+				}
+				if _, err := bridgeCli.StartOperation(ctx, req); connect.CodeOf(err) != connect.CodeUnauthenticated {
+					t.Fatalf("StartOperation code=%v (err=%v), want CodeUnauthenticated", connect.CodeOf(err), err)
+				}
+			})
+		}
+	})
 }
 
 func TestTemporalUpgradeRespectsFailureDomainOrderAndTryTimeoutPropagation(t *testing.T) {
@@ -1212,34 +1262,64 @@ func TestResolveUpgradePlanSeparatesIdenticallyNamedFailureDomainsByNodeID(t *te
 		Runner:         &recordingRunner{},
 	}
 
-	for _, opID := range []string{"op-waves", "op-fallback"} {
-		plan, err := acts.ResolveUpgradePlan(ctx, ResolveUpgradePlanInput{
-			OperationID:       opID,
-			ClusterID:         "c-1",
-			MachineIDs:        []string{"w-dc1", "w-dc2"},
-			FailureDomainKind: "cab-pair",
-			TargetVersion:     "v1.15.0",
+	tests := []struct {
+		name string
+		opID string
+	}{
+		{name: "explicit upgrade_waves with distinct domain_ids", opID: "op-waves"},
+		{name: "fallback upgrade_targets grouping by failure_domain_id", opID: "op-fallback"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := acts.ResolveUpgradePlan(ctx, ResolveUpgradePlanInput{
+				OperationID:       tc.opID,
+				ClusterID:         "c-1",
+				MachineIDs:        []string{"w-dc1", "w-dc2"},
+				FailureDomainKind: "cab-pair",
+				TargetVersion:     "v1.15.0",
+			})
+			if err != nil {
+				t.Fatalf("ResolveUpgradePlan: %v", err)
+			}
+			if len(plan.WorkerWaves) != 2 {
+				t.Fatalf("expected 2 distinct waves for identically named domains across sites, got %d (%+v)", len(plan.WorkerWaves), plan.WorkerWaves)
+			}
+			if plan.WorkerWaves[0].DomainID == plan.WorkerWaves[1].DomainID {
+				t.Fatalf("expected distinct wave DomainIDs, got %q == %q", plan.WorkerWaves[0].DomainID, plan.WorkerWaves[1].DomainID)
+			}
 		})
-		if err != nil {
-			t.Fatalf("%s ResolveUpgradePlan: %v", opID, err)
-		}
-		if len(plan.WorkerWaves) != 2 {
-			t.Fatalf("%s expected 2 distinct waves for identically named domains across sites, got %d (%+v)", opID, len(plan.WorkerWaves), plan.WorkerWaves)
-		}
-		if plan.WorkerWaves[0].DomainID == plan.WorkerWaves[1].DomainID {
-			t.Fatalf("%s expected distinct wave DomainIDs, got %q == %q", opID, plan.WorkerWaves[0].DomainID, plan.WorkerWaves[1].DomainID)
-		}
 	}
 }
 
 func TestMapDescribeWorkflowErrorDistinguishesNotFoundFromTransientErrors(t *testing.T) {
-	if got := connect.CodeOf(mapDescribeWorkflowError(serviceerror.NewNotFound("workflow not found"))); got != connect.CodeNotFound {
-		t.Fatalf("expected CodeNotFound for Temporal serviceerror.NotFound, got %v", got)
+	tests := []struct {
+		name     string
+		err      error
+		wantCode connect.Code
+	}{
+		{
+			name:     "Temporal NotFound maps to CodeNotFound",
+			err:      serviceerror.NewNotFound("workflow not found"),
+			wantCode: connect.CodeNotFound,
+		},
+		{
+			name:     "polling timeout maps to CodeDeadlineExceeded",
+			err:      context.DeadlineExceeded,
+			wantCode: connect.CodeDeadlineExceeded,
+		},
+		{
+			name:     "Temporal Unavailable maps to CodeUnavailable",
+			err:      serviceerror.NewUnavailable("temporal cluster overloaded"),
+			wantCode: connect.CodeUnavailable,
+		},
 	}
-	if got := connect.CodeOf(mapDescribeWorkflowError(context.DeadlineExceeded)); got != connect.CodeDeadlineExceeded {
-		t.Fatalf("expected CodeDeadlineExceeded for polling timeout, got %v", got)
-	}
-	if got := connect.CodeOf(mapDescribeWorkflowError(serviceerror.NewUnavailable("temporal cluster overloaded"))); got != connect.CodeUnavailable {
-		t.Fatalf("expected CodeUnavailable for transient Temporal error, got %v", got)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := connect.CodeOf(mapDescribeWorkflowError(tc.err)); got != tc.wantCode {
+				t.Fatalf("mapDescribeWorkflowError code = %v, want %v", got, tc.wantCode)
+			}
+		})
 	}
 }
