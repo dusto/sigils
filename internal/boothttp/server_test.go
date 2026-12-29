@@ -80,85 +80,101 @@ func TestBootHTTPIdentifiersPoolTokenCIDRAndPending503(t *testing.T) {
 		t.Fatalf("NewHandler: %v", err)
 	}
 
-	// 1. Reject caller outside CIDR allowlist -> 403.
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/machineconfig?mac=aa:bb:cc:dd:ee:02", nil)
-	req.RemoteAddr = "192.168.1.5:12345"
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 outside CIDR allowlist, got %d", rec.Code)
+	tests := []struct {
+		name             string
+		target           string
+		remoteAddr       string
+		wantCode         int
+		wantHeaderKey    string
+		wantHeaderPrefix string
+		checkAfter       func(t *testing.T)
+	}{
+		{
+			name:       "rejects caller outside CIDR allowlist",
+			target:     "/machineconfig?mac=aa:bb:cc:dd:ee:02",
+			remoteAddr: "192.168.1.5:12345",
+			wantCode:   http.StatusForbidden,
+		},
+		{
+			name:       "missing lookup params returns 400",
+			target:     "/machineconfig",
+			remoteAddr: "10.0.0.5:12345",
+			wantCode:   http.StatusBadRequest,
+		},
+		{
+			name:             "lookup by MAC returns YAML and sha384 hash",
+			target:           "/machineconfig?mac=AA:BB:CC:DD:EE:02",
+			remoteAddr:       "10.0.0.5:12345",
+			wantCode:         http.StatusOK,
+			wantHeaderKey:    "X-Sigils-Config-Hash",
+			wantHeaderPrefix: "sha384:",
+		},
+		{
+			name:       "lookup by instance_id succeeds",
+			target:     "/machineconfig?instance_id=i-abc123",
+			remoteAddr: "10.0.0.5:12345",
+			wantCode:   http.StatusOK,
+		},
+		{
+			name:             "pending enrichment returns 503 with Retry-After",
+			target:           "/machineconfig?serial=SN-999",
+			remoteAddr:       "10.0.0.5:12345",
+			wantCode:         http.StatusServiceUnavailable,
+			wantHeaderKey:    "Retry-After",
+			wantHeaderPrefix: "5",
+		},
+		{
+			name:       "pool lookup with invalid token returns 401",
+			target:     "/machineconfig?pool=gpu-workers&token=bad",
+			remoteAddr: "10.0.0.5:12345",
+			wantCode:   http.StatusUnauthorized,
+		},
+		{
+			name:       "pool lookup with valid token succeeds",
+			target:     "/machineconfig?pool=gpu-workers&token=pool-secret-token",
+			remoteAddr: "10.0.0.5:12345",
+			wantCode:   http.StatusOK,
+		},
+		{
+			name:       "unknown host auto-discovers and returns 404",
+			target:     "/machineconfig?mac=de:ad:be:ef:00:01",
+			remoteAddr: "10.0.0.5:12345",
+			wantCode:   http.StatusNotFound,
+			checkAfter: func(t *testing.T) {
+				t.Helper()
+				disc, err := st.FindMachineByIdentifier(ctx, "mac", "de:ad:be:ef:00:01")
+				if err != nil || disc.ProvisioningState != "discovered" {
+					t.Fatalf("expected auto-discovered machine, got %+v err=%v", disc, err)
+				}
+			},
+		},
+		{
+			name:     "healthz returns 200",
+			target:   "/healthz",
+			wantCode: http.StatusOK,
+		},
 	}
 
-	// 2. Missing lookup params -> 400 (no panic!).
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
-	req.RemoteAddr = "10.0.0.5:12345"
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on missing params, got %d", rec.Code)
-	}
-
-	// 3. Lookup by MAC without UUID -> 200 YAML + X-Sigils-Config-Hash.
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/machineconfig?mac=AA:BB:CC:DD:EE:02", nil)
-	req.RemoteAddr = "10.0.0.5:12345"
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("X-Sigils-Config-Hash"), "sha384:") {
-		t.Fatalf("expected 200 + sha384 hash, got code=%d hash=%q body=%s", rec.Code, rec.Header().Get("X-Sigils-Config-Hash"), rec.Body.String())
-	}
-
-	// 4. Lookup by instance_id -> 200.
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/machineconfig?instance_id=i-abc123", nil)
-	req.RemoteAddr = "10.0.0.5:12345"
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for instance_id lookup, got %d", rec.Code)
-	}
-
-	// 5. Pending enrichment -> 503 + Retry-After: 5.
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/machineconfig?serial=SN-999", nil)
-	req.RemoteAddr = "10.0.0.5:12345"
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "5" {
-		t.Fatalf("expected 503 + Retry-After: 5, got %d / %q", rec.Code, rec.Header().Get("Retry-After"))
-	}
-
-	// 6. MachinePool lookup with valid/invalid token.
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/machineconfig?pool=gpu-workers&token=bad", nil)
-	req.RemoteAddr = "10.0.0.5:12345"
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for bad pool token, got %d", rec.Code)
-	}
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/machineconfig?pool=gpu-workers&token=pool-secret-token", nil)
-	req.RemoteAddr = "10.0.0.5:12345"
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for valid pool token, got %d: %s", rec.Code, rec.Body.String())
-	}
-
-	// 7. Unknown host auto-discovery returns 404 and persists discovered machine.
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/machineconfig?mac=de:ad:be:ef:00:01", nil)
-	req.RemoteAddr = "10.0.0.5:12345"
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 for unknown host, got %d", rec.Code)
-	}
-	disc, err := st.FindMachineByIdentifier(ctx, "mac", "de:ad:be:ef:00:01")
-	if err != nil || disc.ProvisioningState != "discovered" {
-		t.Fatalf("expected auto-discovered machine, got %+v err=%v", disc, err)
-	}
-
-	// 8. Healthz.
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 /healthz, got %d", rec.Code)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			if tc.remoteAddr != "" {
+				req.RemoteAddr = tc.remoteAddr
+			}
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantCode, rec.Body.String())
+			}
+			if tc.wantHeaderKey != "" {
+				gotHdr := rec.Header().Get(tc.wantHeaderKey)
+				if !strings.HasPrefix(gotHdr, tc.wantHeaderPrefix) {
+					t.Fatalf("header %s = %q, want prefix %q", tc.wantHeaderKey, gotHdr, tc.wantHeaderPrefix)
+				}
+			}
+			if tc.checkAfter != nil {
+				tc.checkAfter(t)
+			}
+		})
 	}
 }

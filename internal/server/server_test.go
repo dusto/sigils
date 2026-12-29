@@ -27,21 +27,37 @@ func TestServerFailClosedTLSSelection(t *testing.T) {
 	talosEng := talos.NewEngine(st, km)
 	svcs := api.NewServices(api.Dependencies{Store: st, KeyManager: km, CELEngine: celEng, TalosEngine: talosEng})
 
-	// 1. Default empty config (no TLS, H2C=false) must fail closed.
-	if _, err := New(Config{}, st, svcs, talosEng); err == nil {
-		t.Fatalf("expected server.New to reject missing TLS when H2C is false")
+	tests := []struct {
+		name    string
+		cfg     Config
+		wantErr bool
+	}{
+		{
+			name:    "default empty config without TLS or H2C fails closed",
+			cfg:     Config{},
+			wantErr: true,
+		},
+		{
+			name: "partial TLS without key fails closed even when H2C is true",
+			cfg: Config{
+				TLS: &sigilscrypto.TLSOptions{CertFile: "/tmp/cert.pem"},
+				H2C: true,
+			},
+			wantErr: true,
+		},
+		{
+			name:    "explicit H2C without partial TLS succeeds",
+			cfg:     Config{H2C: true},
+			wantErr: false,
+		},
 	}
 
-	// 2. Partial TLS (cert without key) must fail closed even if H2C=true.
-	if _, err := New(Config{
-		TLS: &sigilscrypto.TLSOptions{CertFile: "/tmp/cert.pem"},
-		H2C: true,
-	}, st, svcs, talosEng); err == nil {
-		t.Fatalf("expected server.New to reject partial TLS configuration")
-	}
-
-	// 3. Explicit H2C without partial TLS succeeds (documented mesh/bootstrap mode).
-	if _, err := New(Config{H2C: true}, st, svcs, talosEng); err != nil {
-		t.Fatalf("expected explicit H2C mode to succeed: %v", err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := New(tc.cfg, st, svcs, talosEng)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("server.New err=%v, wantErr=%v", err, tc.wantErr)
+			}
+		})
 	}
 }
