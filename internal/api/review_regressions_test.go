@@ -790,7 +790,7 @@ func TestRenderBootstrapConfigRevalidatesRoleInsideTransactionOnConcurrentChange
 func TestGetOperationRecoversCrashedLocalExecutorUnknownStatus(t *testing.T) {
 	ctx := context.Background()
 	exec := &spyExecutor{status: "UNKNOWN"}
-	st, _, srv, _ := newTestControlPlane(t, exec)
+	st, _, srv, svcs := newTestControlPlane(t, exec)
 
 	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
 	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
@@ -816,7 +816,6 @@ func TestGetOperationRecoversCrashedLocalExecutorUnknownStatus(t *testing.T) {
 	}
 	mID := mResp.Msg.GetMachine().GetId()
 
-	// Persist a crashed local-executor RUNNING operation and machine stuck in applying.
 	m, _ := st.GetMachine(ctx, mID)
 	m.SyncStatus = "applying"
 	if err := st.UpdateMachine(ctx, m); err != nil {
@@ -833,16 +832,83 @@ func TestGetOperationRecoversCrashedLocalExecutorUnknownStatus(t *testing.T) {
 		t.Fatalf("CreateOperation: %v", err)
 	}
 
+	// 1. Fresh heartbeat (within lease window): sibling server polling UNKNOWN MUST NOT fail the live local op!
+	gotFresh, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: op.ID}))
+	if err != nil {
+		t.Fatalf("GetOperation fresh: %v", err)
+	}
+	if gotFresh.Msg.GetOperation().GetStatus() != "RUNNING" {
+		t.Fatalf("fresh local-* operation within lease must remain RUNNING on UNKNOWN poll, got %q", gotFresh.Msg.GetOperation().GetStatus())
+	}
+
+	// 2. Once lease expires, polling UNKNOWN recovers local-* op to FAILED and releases machine to apply_failed.
+	svcs.Operations.SetLocalOpLeaseTimeout(30 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+
 	got, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: op.ID}))
 	if err != nil {
-		t.Fatalf("GetOperation: %v", err)
+		t.Fatalf("GetOperation expired: %v", err)
 	}
 	if got.Msg.GetOperation().GetStatus() != "FAILED" {
-		t.Fatalf("expected crashed local-* operation returning UNKNOWN to transition to FAILED, got %q", got.Msg.GetOperation().GetStatus())
+		t.Fatalf("expected expired local-* operation returning UNKNOWN to transition to FAILED, got %q", got.Msg.GetOperation().GetStatus())
 	}
 	afterM, _ := st.GetMachine(ctx, mID)
 	if afterM.SyncStatus != "apply_failed" {
 		t.Fatalf("expected machine released from applying to apply_failed, got %q", afterM.SyncStatus)
+	}
+
+	// 3. Interrupted operation with empty ExternalExecutionID (PENDING) also recovers once lease expires.
+	m, _ = st.GetMachine(ctx, mID)
+	m.SyncStatus = "applying"
+	_ = st.UpdateMachine(ctx, m)
+	unattachedOp := &store.Operation{
+		Kind:       "APPLY_CONFIG",
+		ClusterID:  cResp.Msg.GetCluster().GetId(),
+		MachineIDs: []string{mID},
+		Status:     "PENDING",
+	}
+	if err := st.CreateOperation(ctx, unattachedOp); err != nil {
+		t.Fatalf("CreateOperation unattached: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	gotUnattached, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: unattachedOp.ID}))
+	if err != nil {
+		t.Fatalf("GetOperation unattached: %v", err)
+	}
+	if gotUnattached.Msg.GetOperation().GetStatus() != "FAILED" {
+		t.Fatalf("expected expired unattached PENDING op to recover to FAILED, got %q", gotUnattached.Msg.GetOperation().GetStatus())
+	}
+	afterUnattached, _ := st.GetMachine(ctx, mID)
+	if afterUnattached.SyncStatus != "apply_failed" {
+		t.Fatalf("expected machine released to apply_failed after unattached op recovery, got %q", afterUnattached.SyncStatus)
+	}
+
+	// 4. Recovering an orphaned dry-run operation MUST leave a separate live apply's "applying" status untouched!
+	m, _ = st.GetMachine(ctx, mID)
+	m.SyncStatus = "applying"
+	_ = st.UpdateMachine(ctx, m)
+	dryOp := &store.Operation{
+		Kind:                "APPLY_CONFIG",
+		ClusterID:           cResp.Msg.GetCluster().GetId(),
+		MachineIDs:          []string{mID},
+		Status:              "RUNNING",
+		ExternalExecutionID: "local-op-dryrun",
+		Progress:            map[string]any{"dry_run": true},
+	}
+	if err := st.CreateOperation(ctx, dryOp); err != nil {
+		t.Fatalf("CreateOperation dryOp: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	gotDry, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: dryOp.ID}))
+	if err != nil {
+		t.Fatalf("GetOperation dryOp: %v", err)
+	}
+	if gotDry.Msg.GetOperation().GetStatus() != "FAILED" {
+		t.Fatalf("expected expired orphaned dry-run op to mark FAILED, got %q", gotDry.Msg.GetOperation().GetStatus())
+	}
+	afterDry, _ := st.GetMachine(ctx, mID)
+	if afterDry.SyncStatus != "applying" {
+		t.Fatalf("recovering orphaned dry-run mutated live applying machine to %q (must stay applying)", afterDry.SyncStatus)
 	}
 }
 

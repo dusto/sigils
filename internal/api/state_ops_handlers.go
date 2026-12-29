@@ -212,17 +212,20 @@ func (b *OperationBroker) Publish(ev *sigilsv1.OperationEvent, opTerminal bool) 
 // policy lookups reuse the held connection instead of stalling a saturated pool.
 type OpAccessFunc func(ctx context.Context, s store.Store, op *store.Operation, action string) error
 
+const defaultLocalOpLeaseTimeout = 10 * time.Minute
+
 // OperationsHandler implements sigilsv1connect.OperationsServiceHandler.
 type OperationsHandler struct {
-	store            store.Store
-	engine           *talos.Engine
-	executor         plugin.Executor
-	remoteExecutor   bool
-	executorIssuer   string
-	executorSubject  string
-	broker           *OperationBroker
-	callbackEndpoint string
-	opAccess         OpAccessFunc
+	store               store.Store
+	engine              *talos.Engine
+	executor            plugin.Executor
+	remoteExecutor      bool
+	executorIssuer      string
+	executorSubject     string
+	broker              *OperationBroker
+	callbackEndpoint    string
+	opAccess            OpAccessFunc
+	localOpLeaseTimeout time.Duration
 }
 
 // NewOperationsHandler constructs or executes NewOperationsHandler.
@@ -231,11 +234,20 @@ func NewOperationsHandler(s store.Store, engine *talos.Engine, exec plugin.Execu
 		broker = NewOperationBroker()
 	}
 	return &OperationsHandler{
-		store:            s,
-		engine:           engine,
-		executor:         exec,
-		broker:           broker,
-		callbackEndpoint: callbackEndpoint,
+		store:               s,
+		engine:              engine,
+		executor:            exec,
+		broker:              broker,
+		callbackEndpoint:    callbackEndpoint,
+		localOpLeaseTimeout: defaultLocalOpLeaseTimeout,
+	}
+}
+
+// SetLocalOpLeaseTimeout configures the lease expiration threshold before an UNKNOWN local
+// or unattached PENDING operation is considered orphaned during status polling.
+func (h *OperationsHandler) SetLocalOpLeaseTimeout(d time.Duration) {
+	if d > 0 {
+		h.localOpLeaseTimeout = d
 	}
 }
 
@@ -323,6 +335,15 @@ func (h *OperationsHandler) dispatch(ctx context.Context, op *store.Operation, e
 				if !isTerminalStatus(cur.Status) {
 					cur.Status = "FAILED"
 					cur.ErrorMessage = err.Error()
+					dryRun, _ := cur.Progress["dry_run"].(bool)
+					if !dryRun {
+						for _, mID := range cur.MachineIDs {
+							if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" {
+								m.SyncStatus = "apply_failed"
+								_ = tx.UpdateMachine(ctx, m)
+							}
+						}
+					}
 					return tx.UpdateOperation(ctx, cur)
 				}
 				return nil
@@ -1076,29 +1097,64 @@ func finalizeClusterUpgradeVersion(ctx context.Context, tx store.Store, op *stor
 }
 
 // reconcileExecutorStatus polls the configured executor for non-terminal operations so
-// failed, timed-out, or terminated remote workflows (e.g. Temporal) are never left
-// stuck in RUNNING indefinitely when callbacks fail or workers crash.
+// failed, timed-out, or terminated remote workflows (e.g. Temporal), expired orphaned
+// local operations, and interrupted unattached PENDING operations never stay stuck forever.
 func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *store.Operation) *store.Operation {
-	if op == nil || isTerminalStatus(op.Status) || h.executor == nil || op.ExternalExecutionID == "" {
+	if op == nil || isTerminalStatus(op.Status) {
 		return op
 	}
-	pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	st, err := h.executor.GetOperationStatus(pollCtx, &pluginv1.GetOperationStatusRequest{
-		OperationId:         op.ID,
-		ExternalExecutionId: op.ExternalExecutionID,
-	})
-	if err != nil || st == nil {
+	isUnattachedOrLocal := op.ExternalExecutionID == "" || strings.HasPrefix(op.ExternalExecutionID, "local-")
+	if h.executor == nil && op.ExternalExecutionID != "" {
 		return op
 	}
-	term := normalizeExecutorStatus(st.GetStatus())
-	localLost := false
-	if term == "" && strings.EqualFold(strings.TrimSpace(st.GetStatus()), "UNKNOWN") && strings.HasPrefix(op.ExternalExecutionID, "local-") {
-		// An in-process local executor tracks active runs strictly in memory; UNKNOWN for a
-		// persisted "local-*" execution means the process crashed/restarted and will never resume it.
+
+	var (
+		st                *pluginv1.OperationStatus
+		term              string
+		lostReason        string
+		requireLeaseCheck bool
+	)
+	if h.executor != nil {
+		pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		var err error
+		st, err = h.executor.GetOperationStatus(pollCtx, &pluginv1.GetOperationStatusRequest{
+			OperationId:         op.ID,
+			ExternalExecutionId: op.ExternalExecutionID,
+		})
+		if err == nil && st != nil {
+			term = normalizeExecutorStatus(st.GetStatus())
+			if term == "" && strings.EqualFold(strings.TrimSpace(st.GetStatus()), "UNKNOWN") && isUnattachedOrLocal {
+				// Respect lease expiration so another server's live local operation (with a fresh
+				// heartbeat) is never falsely failed when queried by a sibling server.
+				if h.localOpLeaseTimeout > 0 && time.Since(op.UpdatedAt) < h.localOpLeaseTimeout {
+					return op
+				}
+				term = "FAILED"
+				requireLeaseCheck = true
+				if op.ExternalExecutionID == "" {
+					lostReason = "operation dispatch interrupted before execution attachment"
+				} else {
+					lostReason = "local executor lost in-flight execution (process restarted)"
+				}
+			}
+		} else if op.ExternalExecutionID == "" {
+			if h.localOpLeaseTimeout > 0 && time.Since(op.UpdatedAt) < h.localOpLeaseTimeout {
+				return op
+			}
+			term = "FAILED"
+			requireLeaseCheck = true
+			lostReason = "operation dispatch interrupted before execution attachment"
+		}
+	} else if op.ExternalExecutionID == "" {
+		if h.localOpLeaseTimeout > 0 && time.Since(op.UpdatedAt) < h.localOpLeaseTimeout {
+			return op
+		}
 		term = "FAILED"
-		localLost = true
+		requireLeaseCheck = true
+		lostReason = "operation dispatch interrupted before execution attachment"
 	}
+
 	if !isTerminalStatus(term) {
 		return op
 	}
@@ -1114,32 +1170,51 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 			updated = cur
 			return nil
 		}
+		if requireLeaseCheck {
+			if cur.ExternalExecutionID != "" && !strings.HasPrefix(cur.ExternalExecutionID, "local-") {
+				updated = cur
+				return nil
+			}
+			if h.localOpLeaseTimeout > 0 && time.Since(cur.UpdatedAt) < h.localOpLeaseTimeout {
+				updated = cur
+				return nil
+			}
+		}
 		// Never blindly promote SUCCEEDED if tracked machines never reported completion.
 		if term == "SUCCEEDED" && hasIncompleteTrackedMachines(cur, machineStatesMap(cur)) {
 			updated = cur
 			return nil
 		}
 		cur.Status = term
-		detail := strings.TrimSpace(st.GetErrorDetail())
+		detail := ""
+		if st != nil {
+			detail = strings.TrimSpace(st.GetErrorDetail())
+		}
 		switch {
 		case detail != "":
 			cur.ErrorMessage = detail
-		case localLost && cur.ErrorMessage == "":
-			cur.ErrorMessage = "local executor lost in-flight execution (process restarted)"
+		case lostReason != "" && cur.ErrorMessage == "":
+			cur.ErrorMessage = lostReason
 		case term == "FAILED" && cur.ErrorMessage == "":
-			cur.ErrorMessage = "executor reported terminal failure (" + st.GetStatus() + ")"
+			if st != nil {
+				cur.ErrorMessage = "executor reported terminal failure (" + st.GetStatus() + ")"
+			} else {
+				cur.ErrorMessage = "executor reported terminal failure"
+			}
 		case term == "CANCELLED" && cur.ErrorMessage == "":
-			cur.ErrorMessage = "executor reported cancellation (" + st.GetStatus() + ")"
+			if st != nil {
+				cur.ErrorMessage = "executor reported cancellation (" + st.GetStatus() + ")"
+			} else {
+				cur.ErrorMessage = "executor reported cancellation"
+			}
 		}
 		dryRun, _ := cur.Progress["dry_run"].(bool)
-		if term == "FAILED" {
-			releaseStatus := "apply_failed"
-			if dryRun {
-				releaseStatus = "out_of_sync"
-			}
+		// Dry-run operations never own machine sync_status; recovering an orphaned dry run
+		// MUST leave machine state untouched so a separate live apply is never disturbed.
+		if term == "FAILED" && !dryRun {
 			for _, mID := range cur.MachineIDs {
 				if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" {
-					m.SyncStatus = releaseStatus
+					m.SyncStatus = "apply_failed"
 					_ = tx.UpdateMachine(ctx, m)
 				}
 			}
