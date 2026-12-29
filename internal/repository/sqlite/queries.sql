@@ -83,10 +83,10 @@ DELETE FROM machine_pools WHERE id = ?;
 INSERT INTO machines (
     id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role,
     management_address, facts_json, auto_labels_json, manual_labels_json, managed_by,
-    owner_ref, cluster_locked, provisioning_state, sync_status, desired_config_hash,
+    owner_ref, cluster_locked, provisioning_state, sync_status, applying_owner, desired_config_hash,
     applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id,
     last_enriched_at, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetMachine :one
 SELECT * FROM machines WHERE id = ?;
@@ -106,7 +106,7 @@ SELECT * FROM machines ORDER BY name;
 UPDATE machines SET
     name = ?, fqdn = ?, provider_type = ?, topology_node_id = ?, pool_id = ?, cluster_id = ?, role = ?,
     management_address = ?, facts_json = ?, auto_labels_json = ?, manual_labels_json = ?, managed_by = ?,
-    owner_ref = ?, cluster_locked = ?, provisioning_state = ?, sync_status = ?, desired_config_hash = ?,
+    owner_ref = ?, cluster_locked = ?, provisioning_state = ?, sync_status = ?, applying_owner = ?, desired_config_hash = ?,
     applied_config_hash = ?, observed_talos_version = ?, observed_k8s_version = ?, observed_schematic_id = ?,
     last_enriched_at = ?, updated_at = ?
 WHERE id = ?;

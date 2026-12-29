@@ -138,7 +138,7 @@ func (q *Queries) DeleteTopologyNode(ctx context.Context, id string) (int64, err
 }
 
 const findMachineByIdentifier = `-- name: FindMachineByIdentifier :one
-SELECT m.id, m.name, m.fqdn, m.provider_type, m.topology_node_id, m.pool_id, m.cluster_id, m.role, m.management_address, m.facts_json, m.auto_labels_json, m.manual_labels_json, m.managed_by, m.owner_ref, m.cluster_locked, m.provisioning_state, m.sync_status, m.desired_config_hash, m.applied_config_hash, m.observed_talos_version, m.observed_k8s_version, m.observed_schematic_id, m.last_enriched_at, m.created_at, m.updated_at FROM machines m
+SELECT m.id, m.name, m.fqdn, m.provider_type, m.topology_node_id, m.pool_id, m.cluster_id, m.role, m.management_address, m.facts_json, m.auto_labels_json, m.manual_labels_json, m.managed_by, m.owner_ref, m.cluster_locked, m.provisioning_state, m.sync_status, m.applying_owner, m.desired_config_hash, m.applied_config_hash, m.observed_talos_version, m.observed_k8s_version, m.observed_schematic_id, m.last_enriched_at, m.created_at, m.updated_at FROM machines m
 JOIN machine_identifiers mi ON mi.machine_id = m.id
 WHERE mi.kind = $1 AND mi.value = $2
 `
@@ -169,6 +169,7 @@ func (q *Queries) FindMachineByIdentifier(ctx context.Context, arg FindMachineBy
 		&i.ClusterLocked,
 		&i.ProvisioningState,
 		&i.SyncStatus,
+		&i.ApplyingOwner,
 		&i.DesiredConfigHash,
 		&i.AppliedConfigHash,
 		&i.ObservedTalosVersion,
@@ -348,7 +349,7 @@ func (q *Queries) GetLabelRule(ctx context.Context, id string) (LabelRule, error
 }
 
 const getMachine = `-- name: GetMachine :one
-SELECT id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role, management_address, facts_json, auto_labels_json, manual_labels_json, managed_by, owner_ref, cluster_locked, provisioning_state, sync_status, desired_config_hash, applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id, last_enriched_at, created_at, updated_at FROM machines WHERE id = $1
+SELECT id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role, management_address, facts_json, auto_labels_json, manual_labels_json, managed_by, owner_ref, cluster_locked, provisioning_state, sync_status, applying_owner, desired_config_hash, applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id, last_enriched_at, created_at, updated_at FROM machines WHERE id = $1
 `
 
 func (q *Queries) GetMachine(ctx context.Context, id string) (Machine, error) {
@@ -372,6 +373,7 @@ func (q *Queries) GetMachine(ctx context.Context, id string) (Machine, error) {
 		&i.ClusterLocked,
 		&i.ProvisioningState,
 		&i.SyncStatus,
+		&i.ApplyingOwner,
 		&i.DesiredConfigHash,
 		&i.AppliedConfigHash,
 		&i.ObservedTalosVersion,
@@ -385,7 +387,7 @@ func (q *Queries) GetMachine(ctx context.Context, id string) (Machine, error) {
 }
 
 const getMachineByName = `-- name: GetMachineByName :one
-SELECT id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role, management_address, facts_json, auto_labels_json, manual_labels_json, managed_by, owner_ref, cluster_locked, provisioning_state, sync_status, desired_config_hash, applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id, last_enriched_at, created_at, updated_at FROM machines WHERE name = $1
+SELECT id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role, management_address, facts_json, auto_labels_json, manual_labels_json, managed_by, owner_ref, cluster_locked, provisioning_state, sync_status, applying_owner, desired_config_hash, applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id, last_enriched_at, created_at, updated_at FROM machines WHERE name = $1
 `
 
 func (q *Queries) GetMachineByName(ctx context.Context, name string) (Machine, error) {
@@ -409,6 +411,7 @@ func (q *Queries) GetMachineByName(ctx context.Context, name string) (Machine, e
 		&i.ClusterLocked,
 		&i.ProvisioningState,
 		&i.SyncStatus,
+		&i.ApplyingOwner,
 		&i.DesiredConfigHash,
 		&i.AppliedConfigHash,
 		&i.ObservedTalosVersion,
@@ -763,10 +766,10 @@ const insertMachine = `-- name: InsertMachine :exec
 INSERT INTO machines (
     id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role,
     management_address, facts_json, auto_labels_json, manual_labels_json, managed_by,
-    owner_ref, cluster_locked, provisioning_state, sync_status, desired_config_hash,
+    owner_ref, cluster_locked, provisioning_state, sync_status, applying_owner, desired_config_hash,
     applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id,
     last_enriched_at, created_at, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
 `
 
 type InsertMachineParams struct {
@@ -787,6 +790,7 @@ type InsertMachineParams struct {
 	ClusterLocked        bool
 	ProvisioningState    string
 	SyncStatus           string
+	ApplyingOwner        string
 	DesiredConfigHash    string
 	AppliedConfigHash    string
 	ObservedTalosVersion string
@@ -816,6 +820,7 @@ func (q *Queries) InsertMachine(ctx context.Context, arg InsertMachineParams) er
 		arg.ClusterLocked,
 		arg.ProvisioningState,
 		arg.SyncStatus,
+		arg.ApplyingOwner,
 		arg.DesiredConfigHash,
 		arg.AppliedConfigHash,
 		arg.ObservedTalosVersion,
@@ -1371,7 +1376,7 @@ func (q *Queries) ListMachineTopologyLinks(ctx context.Context, machineID string
 }
 
 const listMachines = `-- name: ListMachines :many
-SELECT id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role, management_address, facts_json, auto_labels_json, manual_labels_json, managed_by, owner_ref, cluster_locked, provisioning_state, sync_status, desired_config_hash, applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id, last_enriched_at, created_at, updated_at FROM machines ORDER BY name
+SELECT id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role, management_address, facts_json, auto_labels_json, manual_labels_json, managed_by, owner_ref, cluster_locked, provisioning_state, sync_status, applying_owner, desired_config_hash, applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id, last_enriched_at, created_at, updated_at FROM machines ORDER BY name
 `
 
 func (q *Queries) ListMachines(ctx context.Context) ([]Machine, error) {
@@ -1401,6 +1406,7 @@ func (q *Queries) ListMachines(ctx context.Context) ([]Machine, error) {
 			&i.ClusterLocked,
 			&i.ProvisioningState,
 			&i.SyncStatus,
+			&i.ApplyingOwner,
 			&i.DesiredConfigHash,
 			&i.AppliedConfigHash,
 			&i.ObservedTalosVersion,
@@ -1833,10 +1839,10 @@ const updateMachine = `-- name: UpdateMachine :execrows
 UPDATE machines SET
     name = $1, fqdn = $2, provider_type = $3, topology_node_id = $4, pool_id = $5, cluster_id = $6, role = $7,
     management_address = $8, facts_json = $9, auto_labels_json = $10, manual_labels_json = $11, managed_by = $12,
-    owner_ref = $13, cluster_locked = $14, provisioning_state = $15, sync_status = $16, desired_config_hash = $17,
-    applied_config_hash = $18, observed_talos_version = $19, observed_k8s_version = $20, observed_schematic_id = $21,
-    last_enriched_at = $22, updated_at = $23
-WHERE id = $24
+    owner_ref = $13, cluster_locked = $14, provisioning_state = $15, sync_status = $16, applying_owner = $17, desired_config_hash = $18,
+    applied_config_hash = $19, observed_talos_version = $20, observed_k8s_version = $21, observed_schematic_id = $22,
+    last_enriched_at = $23, updated_at = $24
+WHERE id = $25
 `
 
 type UpdateMachineParams struct {
@@ -1856,6 +1862,7 @@ type UpdateMachineParams struct {
 	ClusterLocked        bool
 	ProvisioningState    string
 	SyncStatus           string
+	ApplyingOwner        string
 	DesiredConfigHash    string
 	AppliedConfigHash    string
 	ObservedTalosVersion string
@@ -1884,6 +1891,7 @@ func (q *Queries) UpdateMachine(ctx context.Context, arg UpdateMachineParams) (i
 		arg.ClusterLocked,
 		arg.ProvisioningState,
 		arg.SyncStatus,
+		arg.ApplyingOwner,
 		arg.DesiredConfigHash,
 		arg.AppliedConfigHash,
 		arg.ObservedTalosVersion,

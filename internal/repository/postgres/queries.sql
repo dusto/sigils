@@ -83,10 +83,10 @@ DELETE FROM machine_pools WHERE id = $1;
 INSERT INTO machines (
     id, name, fqdn, provider_type, topology_node_id, pool_id, cluster_id, role,
     management_address, facts_json, auto_labels_json, manual_labels_json, managed_by,
-    owner_ref, cluster_locked, provisioning_state, sync_status, desired_config_hash,
+    owner_ref, cluster_locked, provisioning_state, sync_status, applying_owner, desired_config_hash,
     applied_config_hash, observed_talos_version, observed_k8s_version, observed_schematic_id,
     last_enriched_at, created_at, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25);
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26);
 
 -- name: GetMachine :one
 SELECT * FROM machines WHERE id = $1;
@@ -106,10 +106,10 @@ SELECT * FROM machines ORDER BY name;
 UPDATE machines SET
     name = $1, fqdn = $2, provider_type = $3, topology_node_id = $4, pool_id = $5, cluster_id = $6, role = $7,
     management_address = $8, facts_json = $9, auto_labels_json = $10, manual_labels_json = $11, managed_by = $12,
-    owner_ref = $13, cluster_locked = $14, provisioning_state = $15, sync_status = $16, desired_config_hash = $17,
-    applied_config_hash = $18, observed_talos_version = $19, observed_k8s_version = $20, observed_schematic_id = $21,
-    last_enriched_at = $22, updated_at = $23
-WHERE id = $24;
+    owner_ref = $13, cluster_locked = $14, provisioning_state = $15, sync_status = $16, applying_owner = $17, desired_config_hash = $18,
+    applied_config_hash = $19, observed_talos_version = $20, observed_k8s_version = $21, observed_schematic_id = $22,
+    last_enriched_at = $23, updated_at = $24
+WHERE id = $25;
 
 -- name: DeleteMachine :execrows
 DELETE FROM machines WHERE id = $1;

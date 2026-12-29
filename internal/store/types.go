@@ -164,6 +164,7 @@ type Machine struct {
 	ClusterLocked        bool                  `json:"cluster_locked"`
 	ProvisioningState    string                `json:"provisioning_state"`
 	SyncStatus           string                `json:"sync_status"`
+	ApplyingOwner        string                `json:"applying_owner,omitempty"`
 	DesiredConfigHash    string                `json:"desired_config_hash"`
 	AppliedConfigHash    string                `json:"applied_config_hash"`
 	ObservedTalosVersion string                `json:"observed_talos_version"`
@@ -174,6 +175,22 @@ type Machine struct {
 	SecondaryLinks       []MachineTopologyLink `json:"secondary_links,omitempty"`
 	CreatedAt            time.Time             `json:"created_at"`
 	UpdatedAt            time.Time             `json:"updated_at"`
+}
+
+// ApplyOwnerOperation formats the durable Machine.ApplyingOwner token for an Operation claim.
+func ApplyOwnerOperation(opID string) string {
+	if opID == "" {
+		return ""
+	}
+	return "op:" + opID
+}
+
+// ApplyOwnerReconcile formats the durable Machine.ApplyingOwner token for a ReconcileController claim.
+func ApplyOwnerReconcile(claimID string) string {
+	if claimID == "" {
+		return ""
+	}
+	return "reconcile:" + claimID
 }
 
 // LabelRule is a CEL expression that derives Machine.AutoLabels from facts/identifiers/topology.

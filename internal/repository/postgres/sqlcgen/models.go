@@ -90,6 +90,7 @@ type Machine struct {
 	ClusterLocked        bool
 	ProvisioningState    string
 	SyncStatus           string
+	ApplyingOwner        string
 	DesiredConfigHash    string
 	AppliedConfigHash    string
 	ObservedTalosVersion string

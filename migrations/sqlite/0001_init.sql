@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS machines (
     cluster_locked INTEGER NOT NULL DEFAULT 0,
     provisioning_state TEXT NOT NULL DEFAULT 'discovered',
     sync_status TEXT NOT NULL DEFAULT 'pending_bootstrap',
+    applying_owner TEXT NOT NULL DEFAULT '',
     desired_config_hash TEXT NOT NULL DEFAULT '',
     applied_config_hash TEXT NOT NULL DEFAULT '',
     observed_talos_version TEXT NOT NULL DEFAULT '',
