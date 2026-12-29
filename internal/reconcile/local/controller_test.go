@@ -1220,3 +1220,93 @@ func TestExpiredNonDryRunOperationRecoveryDoesNotCauseDuplicateAutoApply(t *test
 		t.Fatalf("expected final machine in_sync with cleared owner, got status=%q owner=%q", finalM.SyncStatus, finalM.ApplyingOwner)
 	}
 }
+
+type claimOnTxStore struct {
+	store.Store
+	targetMachineID string
+	claimOwner      string
+	injected        atomic.Bool
+}
+
+func (s *claimOnTxStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
+	if s.injected.CompareAndSwap(false, true) {
+		m, err := s.GetMachine(ctx, s.targetMachineID)
+		if err != nil {
+			return err
+		}
+		m.SyncStatus = "applying"
+		m.ApplyingOwner = s.claimOwner
+		if err := s.UpdateMachine(ctx, m); err != nil {
+			return err
+		}
+	}
+	return s.Store.WithTx(ctx, fn)
+}
+
+func TestReconcileInSyncPathDoesNotOverwriteConcurrentApplyClaim(t *testing.T) {
+	ctx := context.Background()
+	rawStore, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "insync-race.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = rawStore.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	eng := talos.NewEngine(rawStore, km)
+
+	bundle, _ := talos.GenerateSecretsBundle("v1.14.9")
+	enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, bundle)
+	c := &store.Cluster{
+		Name:              "prod",
+		Endpoint:          "https://prod.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		ReconcilePolicy:   "auto",
+		SecretsBundleEnc:  enc,
+		SecretsNonce:      nonce,
+		SecretsKeyID:      keyID,
+	}
+	_ = rawStore.CreateCluster(ctx, c)
+	m := &store.Machine{
+		Name:              "insync-race-node",
+		ClusterID:         &c.ID,
+		Role:              "worker",
+		ManagementAddress: "10.0.85.1",
+		ProvisioningState: "enriched",
+		SyncStatus:        "out_of_sync",
+	}
+	_ = rawStore.CreateMachine(ctx, m)
+
+	// Pre-populate AppliedConfigHash == rendered DesiredConfigHash so ReconcileMachineOnce
+	// takes the matching-hash fast path while a concurrent ApplyMachineConfig claims "applying".
+	rendered, err := eng.RenderMachineConfig(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("RenderMachineConfig: %v", err)
+	}
+	m.AppliedConfigHash = rendered.DesiredConfigHash
+	m.DesiredConfigHash = rendered.DesiredConfigHash
+	if err := rawStore.UpdateMachine(ctx, m); err != nil {
+		t.Fatalf("UpdateMachine: %v", err)
+	}
+
+	wrapped := &claimOnTxStore{
+		Store:           rawStore,
+		targetMachineID: m.ID,
+		claimOwner:      store.ApplyOwnerOperation("op-concurrent-live"),
+	}
+	wrappedEng := talos.NewEngine(wrapped, km)
+	fake := &fakeNodeClient{}
+	exec := NewExecutor(wrapped, km, nil, wrappedEng, fake, nil)
+	ctrl := NewReconcileController(wrapped, wrappedEng, fake, exec)
+
+	gotStatus, err := ctrl.ReconcileMachineOnce(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("ReconcileMachineOnce: %v", err)
+	}
+	if gotStatus != "applying" {
+		t.Fatalf("in-sync path overwrote concurrent applying status: got %q want applying", gotStatus)
+	}
+	after, _ := rawStore.GetMachine(ctx, m.ID)
+	if after.SyncStatus != "applying" || after.ApplyingOwner != store.ApplyOwnerOperation("op-concurrent-live") {
+		t.Fatalf("in-sync path clobbered concurrent apply claim! status=%q owner=%q", after.SyncStatus, after.ApplyingOwner)
+	}
+}

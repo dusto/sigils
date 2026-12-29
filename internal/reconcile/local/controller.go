@@ -354,6 +354,9 @@ func (c *ReconcileController) updateSyncFields(
 		if fresh.ClusterID == nil || *fresh.ClusterID != expectedClusterID {
 			return nil
 		}
+		if fresh.SyncStatus == "applying" || fresh.ApplyingOwner != "" {
+			return nil
+		}
 		if expectedMgmtAddr != "" && managementAddr != expectedMgmtAddr {
 			return nil
 		}
@@ -414,7 +417,7 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 	provState := m.ProvisioningState
 	mgmtAddr := strings.TrimSpace(m.ManagementAddress)
 
-	if initialStatus == "applying" {
+	if initialStatus == "applying" || m.ApplyingOwner != "" {
 		return initialStatus, nil
 	}
 
@@ -427,7 +430,8 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		return "", err
 	}
 
-	// Already in sync: conditionally record desired hash + in_sync without clobbering concurrent changes.
+	// Already in sync: conditionally record desired hash + in_sync without clobbering
+	// concurrent inventory updates OR a concurrently acquired active "applying" claim.
 	if initialAppliedHash == res.DesiredConfigHash && res.DesiredConfigHash != "" {
 		var curStatus string
 		err := c.store.WithTx(ctx, func(tx store.Store) error {
@@ -438,6 +442,9 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 			}
 			curStatus = fresh.SyncStatus
 			if fresh.ClusterID == nil || *fresh.ClusterID != clusterID {
+				return nil
+			}
+			if fresh.SyncStatus == "applying" || fresh.ApplyingOwner != "" {
 				return nil
 			}
 			if fresh.AppliedConfigHash != res.DesiredConfigHash {
@@ -554,7 +561,7 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		if strings.TrimSpace(fresh.ManagementAddress) != mgmtAddr {
 			return nil
 		}
-		if fresh.SyncStatus != initialStatus {
+		if fresh.SyncStatus != initialStatus || fresh.ApplyingOwner != "" {
 			return nil
 		}
 		fresh.DesiredConfigHash = res.DesiredConfigHash
