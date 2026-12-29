@@ -1149,6 +1149,162 @@ func TestCancelledRemoteOperationReleasesApplyingOwnerForRetry(t *testing.T) {
 	}
 }
 
+func TestCancellationRestoresBootstrapStatesAndPropagatesReleaseErrors(t *testing.T) {
+	ctx := context.Background()
+	exec := &spyExecutor{status: "RUNNING"}
+	st, km, srv, svcs := newTestControlPlane(t, exec)
+	svcs.Operations.SetRemoteExecutor(true)
+
+	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+	configs := sigilsv1connect.NewConfigServiceClient(srv.Client(), srv.URL)
+	ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+	cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "cancel-boot",
+		Endpoint:          "https://cancel-boot.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		WorkerSelector:    map[string]string{"env": "boot"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	cID := cResp.Msg.GetCluster().GetId()
+
+	// Case 1: pending_bootstrap -> cancelled -> MUST restore pending_bootstrap so RenderBootstrapConfig(mark_bootstrap_applied=true) still works!
+	mPendResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+		Name:              "pend-node",
+		ManagementAddress: "10.9.2.1",
+		ManualLabels:      map[string]string{"env": "boot"},
+	}))
+	if err != nil {
+		t.Fatalf("CreateMachine pend: %v", err)
+	}
+	mPendID := mPendResp.Msg.GetMachine().GetId()
+
+	opPend, err := ops.ApplyMachineConfig(ctx, connect.NewRequest(&sigilsv1.ApplyMachineConfigRequest{
+		MachineId: mPendID,
+		ApplyMode: "AUTO",
+	}))
+	if err != nil {
+		t.Fatalf("ApplyMachineConfig pending_bootstrap: %v", err)
+	}
+	if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+		OperationId: opPend.Msg.GetOperation().GetId(),
+		Status:      "CANCELLED",
+		Step:        "cancelled",
+	})); err != nil {
+		t.Fatalf("ReportOperationProgress CANCELLED pending: %v", err)
+	}
+	afterPend, _ := st.GetMachine(ctx, mPendID)
+	if afterPend.SyncStatus != "pending_bootstrap" || afterPend.ApplyingOwner != "" {
+		t.Fatalf("expected pending_bootstrap restored on cancel, got status=%q owner=%q", afterPend.SyncStatus, afterPend.ApplyingOwner)
+	}
+	// Subsequent bootstrap confirmation must transition pending_bootstrap -> bootstrap_applied!
+	if _, err := configs.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{
+		ClusterId:            cID,
+		Role:                 "worker",
+		MachineId:            mPendID,
+		MarkBootstrapApplied: true,
+	})); err != nil {
+		t.Fatalf("RenderBootstrapConfig after cancel: %v", err)
+	}
+	afterConfirm, _ := st.GetMachine(ctx, mPendID)
+	if afterConfirm.SyncStatus != "bootstrap_applied" {
+		t.Fatalf("expected bootstrap_applied after confirmation post-cancel, got %q", afterConfirm.SyncStatus)
+	}
+
+	// Case 2: bootstrap_applied -> cancelled via polling -> MUST restore bootstrap_applied so Stage-2 auto-provisioning continues!
+	opBoot, err := ops.ApplyMachineConfig(ctx, connect.NewRequest(&sigilsv1.ApplyMachineConfigRequest{
+		MachineId: mPendID,
+		ApplyMode: "AUTO",
+	}))
+	if err != nil {
+		t.Fatalf("ApplyMachineConfig bootstrap_applied: %v", err)
+	}
+	exec.status = "WORKFLOW_EXECUTION_STATUS_CANCELED"
+	if _, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{
+		Id: opBoot.Msg.GetOperation().GetId(),
+	})); err != nil {
+		t.Fatalf("GetOperation polled CANCELLED: %v", err)
+	}
+	afterBootCancel, _ := st.GetMachine(ctx, mPendID)
+	if afterBootCancel.SyncStatus != "bootstrap_applied" || afterBootCancel.ApplyingOwner != "" {
+		t.Fatalf("expected bootstrap_applied restored on polled cancel, got status=%q owner=%q", afterBootCancel.SyncStatus, afterBootCancel.ApplyingOwner)
+	}
+
+	// Case 3: DB write error during machine release MUST fail and roll back cancellation rather than stranding the machine claimed!
+	exec.status = "RUNNING"
+	opErr, err := ops.ApplyMachineConfig(ctx, connect.NewRequest(&sigilsv1.ApplyMachineConfigRequest{
+		MachineId: mPendID,
+		ApplyMode: "AUTO",
+	}))
+	if err != nil {
+		t.Fatalf("ApplyMachineConfig for rollback test: %v", err)
+	}
+	failStore := &failMachineUpdateStore{Store: st}
+	failStore.failUpdate.Store(true)
+	celEng, _ := inventory.NewCELEngine()
+	failSvcs := api.NewServices(api.Dependencies{
+		Store:      failStore,
+		KeyManager: km,
+		CELEngine:  celEng,
+		Executor:   exec,
+	})
+	failSrv := httptest.NewServer(api.NewMux(failSvcs))
+	defer failSrv.Close()
+	failOps := sigilsv1connect.NewOperationsServiceClient(failSrv.Client(), failSrv.URL)
+
+	if _, err := failOps.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+		OperationId: opErr.Msg.GetOperation().GetId(),
+		Status:      "CANCELLED",
+		Step:        "cancelled",
+	})); err == nil {
+		t.Fatalf("expected ReportOperationProgress CANCELLED to fail when machine release UpdateMachine fails")
+	}
+	// Transaction must have rolled back: operation is STILL non-terminal so retry can succeed once DB recovers!
+	opStillActive, _ := st.GetOperation(ctx, opErr.Msg.GetOperation().GetId())
+	if opStillActive.Status == "CANCELLED" {
+		t.Fatalf("cancellation committed despite machine release failure, stranding machine claimed!")
+	}
+	failStore.failUpdate.Store(false)
+	if _, err := failOps.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+		OperationId: opErr.Msg.GetOperation().GetId(),
+		Status:      "CANCELLED",
+		Step:        "cancelled",
+	})); err != nil {
+		t.Fatalf("retry ReportOperationProgress CANCELLED after transient DB error failed: %v", err)
+	}
+	afterRetry, _ := st.GetMachine(ctx, mPendID)
+	if afterRetry.SyncStatus != "bootstrap_applied" || afterRetry.ApplyingOwner != "" {
+		t.Fatalf("expected machine cleanly released to bootstrap_applied after retry, got status=%q owner=%q", afterRetry.SyncStatus, afterRetry.ApplyingOwner)
+	}
+}
+
+type failMachineUpdateStore struct {
+	store.Store
+	failUpdate atomic.Bool
+}
+
+type failMachineUpdateTx struct {
+	store.Store
+	fail *atomic.Bool
+}
+
+func (f *failMachineUpdateTx) UpdateMachine(ctx context.Context, m *store.Machine) error {
+	if f.fail.Load() {
+		return context.DeadlineExceeded
+	}
+	return f.Store.UpdateMachine(ctx, m)
+}
+
+func (s *failMachineUpdateStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
+	return s.Store.WithTx(ctx, func(tx store.Store) error {
+		return fn(&failMachineUpdateTx{Store: tx, fail: &s.failUpdate})
+	})
+}
+
 func TestUpgradeTalosGroupsIdenticallyNamedFailureDomainsAcrossSitesSeparately(t *testing.T) {
 	ctx := context.Background()
 	_, _, srv, _ := newTestControlPlane(t, nil)

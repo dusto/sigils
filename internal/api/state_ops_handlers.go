@@ -348,7 +348,9 @@ func (h *OperationsHandler) dispatchPersisted(ctx context.Context, op *store.Ope
 				if !isTerminalStatus(cur.Status) {
 					cur.Status = "FAILED"
 					cur.ErrorMessage = err.Error()
-					releaseOwnedMachinesOnTerminalOp(ctx, tx, cur, "FAILED")
+					if relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, cur, "FAILED"); relErr != nil {
+						return relErr
+					}
 					return tx.UpdateOperation(ctx, cur)
 				}
 				return nil
@@ -416,6 +418,7 @@ func (h *OperationsHandler) ApplyMachineConfig(ctx context.Context, req *connect
 			if fresh.SyncStatus == "applying" {
 				return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %q is already applying", fresh.Name))
 			}
+			recordPreviousSyncStatus(op, fresh.ID, fresh.SyncStatus)
 			fresh.DesiredConfigHash = res.DesiredConfigHash
 			fresh.SyncStatus = "applying"
 			fresh.ApplyingOwner = store.ApplyOwnerOperation(op.ID)
@@ -914,7 +917,11 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 
 			// Never persist applied state or observed versions on dry runs.
 			if !dryRun {
-				if m, err := tx.GetMachine(ctx, machineID); err == nil {
+				m, mErr := tx.GetMachine(ctx, machineID)
+				if mErr != nil && !errors.Is(mErr, store.ErrNotFound) {
+					return mErr
+				}
+				if mErr == nil {
 					if req.Msg.GetAppliedConfigHash() != "" {
 						m.AppliedConfigHash = req.Msg.GetAppliedConfigHash()
 					}
@@ -939,10 +946,13 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 							m.ApplyingOwner = ""
 						case "CANCELLED":
 							if m.SyncStatus == "applying" {
-								m.SyncStatus = cancelReleaseSyncStatus(m)
+								m.SyncStatus = cancelReleaseSyncStatus(op, m)
 							}
 							m.ApplyingOwner = ""
 						case "RUNNING":
+							if m.SyncStatus != "applying" {
+								recordPreviousSyncStatus(op, machineID, m.SyncStatus)
+							}
 							m.SyncStatus = "applying"
 							m.ApplyingOwner = opOwner
 						}
@@ -964,7 +974,9 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 				op.Status = reportedStatus
 			}
 			if op.Status == "FAILED" || op.Status == "CANCELLED" {
-				releaseOwnedMachinesOnTerminalOp(ctx, tx, op, op.Status)
+				if relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, op, op.Status); relErr != nil {
+					return relErr
+				}
 			}
 		}
 
@@ -1259,7 +1271,9 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 		// recorded in Machine.ApplyingOwner may release a machine's "applying" claim on
 		// FAILED or CANCELLED completion.
 		if term == "FAILED" || term == "CANCELLED" {
-			releaseOwnedMachinesOnTerminalOp(ctx, tx, cur, term)
+			if relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, cur, term); relErr != nil {
+				return relErr
+			}
 		}
 		// Run the same transactional cluster-version finalization as ReportOperationProgress
 		// so polling-driven completion never leaves clusters.talos_version / kubernetes_version stale.
@@ -1402,35 +1416,79 @@ func (h *OperationsHandler) WatchOperation(ctx context.Context, req *connect.Req
 	}
 }
 
-func cancelReleaseSyncStatus(m *store.Machine) string {
+func recordPreviousSyncStatus(op *store.Operation, machineID, prevStatus string) {
+	if op == nil || machineID == "" || prevStatus == "applying" {
+		return
+	}
+	if prevStatus == "" {
+		prevStatus = "pending_bootstrap"
+	}
+	if op.Progress == nil {
+		op.Progress = map[string]any{}
+	}
+	prevMap, ok := op.Progress["previous_sync_status"].(map[string]any)
+	if !ok || prevMap == nil {
+		prevMap = map[string]any{}
+		op.Progress["previous_sync_status"] = prevMap
+	}
+	if _, exists := prevMap[machineID]; !exists {
+		prevMap[machineID] = prevStatus
+	}
+}
+
+func previousSyncStatus(op *store.Operation, machineID string) string {
+	if op == nil || op.Progress == nil || machineID == "" {
+		return ""
+	}
+	if prevMap, ok := op.Progress["previous_sync_status"].(map[string]any); ok {
+		if s, ok := prevMap[machineID].(string); ok && s != "" && s != "applying" {
+			return s
+		}
+	}
+	return ""
+}
+
+func cancelReleaseSyncStatus(op *store.Operation, m *store.Machine) string {
+	if prev := previousSyncStatus(op, m.ID); prev != "" {
+		return prev
+	}
 	if m.AppliedConfigHash != "" && m.DesiredConfigHash != "" && m.AppliedConfigHash == m.DesiredConfigHash {
 		return "in_sync"
 	}
 	return "out_of_sync"
 }
 
-func releaseOwnedMachinesOnTerminalOp(ctx context.Context, tx store.Store, op *store.Operation, terminalStatus string) {
+func releaseOwnedMachinesOnTerminalOp(ctx context.Context, tx store.Store, op *store.Operation, terminalStatus string) error {
 	if op == nil || (terminalStatus != "FAILED" && terminalStatus != "CANCELLED") {
-		return
+		return nil
 	}
 	dryRun, _ := op.Progress["dry_run"].(bool)
 	if dryRun {
-		return
+		return nil
 	}
 	opOwner := store.ApplyOwnerOperation(op.ID)
 	for _, mID := range op.MachineIDs {
 		m, mErr := tx.GetMachine(ctx, mID)
-		if mErr != nil || m.SyncStatus != "applying" || m.ApplyingOwner != opOwner {
+		if mErr != nil {
+			if errors.Is(mErr, store.ErrNotFound) {
+				continue
+			}
+			return mErr
+		}
+		if m.SyncStatus != "applying" || m.ApplyingOwner != opOwner {
 			continue
 		}
 		if terminalStatus == "FAILED" {
 			m.SyncStatus = "apply_failed"
 		} else {
-			m.SyncStatus = cancelReleaseSyncStatus(m)
+			m.SyncStatus = cancelReleaseSyncStatus(op, m)
 		}
 		m.ApplyingOwner = ""
-		_ = tx.UpdateMachine(ctx, m)
+		if uErr := tx.UpdateMachine(ctx, m); uErr != nil {
+			return uErr
+		}
 	}
+	return nil
 }
 
 func isConfirmedMissingExecutionErr(err error) bool {
