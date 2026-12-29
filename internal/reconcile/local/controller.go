@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dusto/sigils/internal/inventory"
@@ -14,51 +15,74 @@ import (
 	"github.com/dusto/sigils/internal/talos"
 )
 
+const defaultStaleApplyingTimeout = 10 * time.Minute
+
 // FailureDomainWave groups worker machines belonging to a single TopologyNode failure domain.
 type FailureDomainWave struct {
+	DomainID   string
 	DomainName string
 	Machines   []*store.Machine
 }
 
-// partitionByFailureDomain groups machines by ancestor TopologyNode of failureDomainKind (sorted deterministically).
+// partitionByFailureDomain groups machines by ancestor TopologyNode identity (n.ID) of
+// failureDomainKind (sorted deterministically by full path label then node ID), so
+// identically named domains under different sites/parents never enter the same wave.
 func partitionByFailureDomain(ctx context.Context, s store.Store, machines []*store.Machine, failureDomainKind string) []FailureDomainWave {
 	groups := make(map[string][]*store.Machine)
+	labels := make(map[string]string)
 	for _, m := range machines {
-		domain := "default"
+		domainID := "default"
+		domainLabel := "default"
 		if failureDomainKind != "" && m.TopologyNodeID != nil && *m.TopologyNodeID != "" {
 			if anc, err := inventory.Ancestors(ctx, s, *m.TopologyNodeID); err == nil {
+				var pathParts []string
 				for _, n := range anc {
+					pathParts = append(pathParts, n.Kind+":"+n.Name)
 					if n.Kind == failureDomainKind {
-						domain = n.Name
+						domainID = n.ID
+						domainLabel = strings.Join(pathParts, "/")
 						break
 					}
 				}
 			}
 		}
-		groups[domain] = append(groups[domain], m)
+		groups[domainID] = append(groups[domainID], m)
+		if _, ok := labels[domainID]; !ok {
+			labels[domainID] = domainLabel
+		}
 	}
 	keys := make([]string, 0, len(groups))
 	for k := range groups {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	sort.Slice(keys, func(i, j int) bool {
+		li, lj := labels[keys[i]], labels[keys[j]]
+		if li != lj {
+			return li < lj
+		}
+		return keys[i] < keys[j]
+	})
 
 	waves := make([]FailureDomainWave, 0, len(keys))
 	for _, k := range keys {
 		ms := groups[k]
 		sort.Slice(ms, func(i, j int) bool { return ms[i].Name < ms[j].Name })
-		waves = append(waves, FailureDomainWave{DomainName: k, Machines: ms})
+		waves = append(waves, FailureDomainWave{DomainID: k, DomainName: labels[k], Machines: ms})
 	}
 	return waves
 }
 
 // ReconcileController enforces cluster/machine reconcile_policy and sync_status state machine (S-0008 R2).
 type ReconcileController struct {
-	store      store.Store
-	engine     *talos.Engine
-	nodeClient NodeClient
-	executor   *Executor
-	logger     *slog.Logger
+	store                store.Store
+	engine               *talos.Engine
+	nodeClient           NodeClient
+	executor             *Executor
+	logger               *slog.Logger
+	staleApplyingTimeout time.Duration
+
+	mu       sync.Mutex
+	inFlight map[string]struct{}
 }
 
 // NewReconcileController constructs NewReconcileController.
@@ -71,11 +95,13 @@ func NewReconcileController(s store.Store, engine *talos.Engine, nodeClient Node
 		}
 	}
 	return &ReconcileController{
-		store:      s,
-		engine:     engine,
-		nodeClient: nodeClient,
-		executor:   exec,
-		logger:     slog.Default(),
+		store:                s,
+		engine:               engine,
+		nodeClient:           nodeClient,
+		executor:             exec,
+		logger:               slog.Default(),
+		staleApplyingTimeout: defaultStaleApplyingTimeout,
+		inFlight:             make(map[string]struct{}),
 	}
 }
 
@@ -86,8 +112,103 @@ func (c *ReconcileController) SetLogger(l *slog.Logger) {
 	}
 }
 
+// SetStaleApplyingTimeout configures how long an orphaned "applying" machine waits before
+// periodic sweeps recover it (startup recovery via Run recovers orphaned rows immediately).
+func (c *ReconcileController) SetStaleApplyingTimeout(d time.Duration) {
+	if d > 0 {
+		c.staleApplyingTimeout = d
+	}
+}
+
+func (c *ReconcileController) markInFlight(machineID string) {
+	c.mu.Lock()
+	c.inFlight[machineID] = struct{}{}
+	c.mu.Unlock()
+}
+
+func (c *ReconcileController) clearInFlight(machineID string) {
+	c.mu.Lock()
+	delete(c.inFlight, machineID)
+	c.mu.Unlock()
+}
+
+func (c *ReconcileController) isInFlight(machineID string) bool {
+	c.mu.Lock()
+	_, ok := c.inFlight[machineID]
+	c.mu.Unlock()
+	return ok
+}
+
+// RecoverStaleApplying transitions orphaned machines stuck in "applying" (e.g. after a
+// controller crash or restart) back to a reconcilable state. Machines currently in-flight
+// in this controller or referenced by any non-terminal (PENDING/RUNNING) operation are
+// never disturbed. When ignoreAge is false, only rows older than staleApplyingTimeout are
+// recovered.
+func (c *ReconcileController) RecoverStaleApplying(ctx context.Context, ignoreAge bool) error {
+	applying, err := c.store.ListMachines(ctx, store.MachineFilter{SyncStatus: "applying"})
+	if err != nil || len(applying) == 0 {
+		return err
+	}
+	ops, err := c.store.ListOperations(ctx, "")
+	if err != nil {
+		return err
+	}
+	activeOpMachines := make(map[string]struct{})
+	anyOpMachines := make(map[string]struct{})
+	for _, op := range ops {
+		for _, mid := range op.MachineIDs {
+			anyOpMachines[mid] = struct{}{}
+			if op.Status == "PENDING" || op.Status == "RUNNING" {
+				activeOpMachines[mid] = struct{}{}
+			}
+		}
+	}
+	now := time.Now().UTC()
+	for _, m := range applying {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if c.isInFlight(m.ID) {
+			continue
+		}
+		if _, active := activeOpMachines[m.ID]; active {
+			continue
+		}
+		if !ignoreAge && c.staleApplyingTimeout > 0 && now.Sub(m.UpdatedAt) < c.staleApplyingTimeout {
+			continue
+		}
+		clusterID := ""
+		if m.ClusterID != nil {
+			clusterID = *m.ClusterID
+		}
+		if clusterID == "" {
+			continue
+		}
+		recoverStatus := "out_of_sync"
+		if m.AppliedConfigHash == "" {
+			if _, hasOp := anyOpMachines[m.ID]; !hasOp {
+				if cluster, cErr := c.store.GetCluster(ctx, clusterID); cErr == nil {
+					pol := cluster.ReconcilePolicy
+					if pol == "" || pol == "auto_post_bootstrap" {
+						recoverStatus = "bootstrap_applied"
+					}
+				}
+			}
+		}
+		if _, _, recovered, uErr := c.updateSyncFields(ctx, m.ID, clusterID, "", []string{"applying"}, "", nil, recoverStatus); uErr != nil {
+			c.logger.Warn("failed to recover stale applying machine", "machine_id", m.ID, "machine_name", m.Name, "error", uErr)
+		} else if recovered {
+			c.logger.Warn("recovered orphaned applying machine", "machine_id", m.ID, "machine_name", m.Name, "new_status", recoverStatus)
+		}
+	}
+	return nil
+}
+
 // ReconcileAllOnce evaluates every cluster-assigned machine once according to its cluster's reconcile_policy.
 func (c *ReconcileController) ReconcileAllOnce(ctx context.Context) error {
+	if err := c.RecoverStaleApplying(ctx, false); err != nil && ctx.Err() == nil {
+		c.logger.Warn("stale applying recovery check failed", "error", err)
+	}
 	machines, err := c.store.ListMachines(ctx, store.MachineFilter{})
 	if err != nil {
 		return err
@@ -115,6 +236,9 @@ func (c *ReconcileController) Run(ctx context.Context, interval time.Duration) e
 		interval = 30 * time.Second
 	}
 	c.logger.Info("starting automatic reconciliation controller", "interval", interval.String())
+	if err := c.RecoverStaleApplying(ctx, true); err != nil && ctx.Err() == nil {
+		c.logger.Warn("startup stale applying recovery failed", "error", err)
+	}
 	if err := c.ReconcileAllOnce(ctx); err != nil && ctx.Err() == nil {
 		c.logger.Warn("initial reconciliation sweep failed", "error", err)
 	}
@@ -135,16 +259,25 @@ func (c *ReconcileController) Run(ctx context.Context, interval time.Duration) e
 // updateSyncFields performs a conditional, field-specific update inside WithTx so the
 // reconciler ONLY mutates DesiredConfigHash, AppliedConfigHash, and SyncStatus on the
 // latest persisted machine row and NEVER overwrites concurrent inventory/enrichment updates.
+// If expectedMgmtAddr is non-empty, the update also requires the persisted management_address
+// to still match expectedMgmtAddr (preventing DryRun/Apply address drift).
 func (c *ReconcileController) updateSyncFields(
 	ctx context.Context,
 	machineID string,
 	expectedClusterID string,
+	expectedMgmtAddr string,
 	allowedCurrentStatuses []string,
 	desiredHash string,
 	appliedHash *string,
 	newStatus string,
 ) (curStatus string, managementAddr string, updated bool, err error) {
 	err = c.store.WithTx(ctx, func(tx store.Store) error {
+		// Reset closure outputs on every attempt so a retried serializable transaction
+		// (e.g. PostgreSQL 40001) never leaks updated=true from an aborted earlier attempt.
+		curStatus = ""
+		managementAddr = ""
+		updated = false
+
 		fresh, gErr := tx.GetMachine(ctx, machineID)
 		if gErr != nil {
 			return gErr
@@ -152,6 +285,9 @@ func (c *ReconcileController) updateSyncFields(
 		curStatus = fresh.SyncStatus
 		managementAddr = strings.TrimSpace(fresh.ManagementAddress)
 		if fresh.ClusterID == nil || *fresh.ClusterID != expectedClusterID {
+			return nil
+		}
+		if expectedMgmtAddr != "" && managementAddr != expectedMgmtAddr {
 			return nil
 		}
 		if len(allowedCurrentStatuses) > 0 && !slices.Contains(allowedCurrentStatuses, fresh.SyncStatus) {
@@ -181,6 +317,9 @@ func (c *ReconcileController) updateSyncFields(
 		updated = true
 		return nil
 	})
+	if err != nil {
+		updated = false
+	}
 	return curStatus, managementAddr, updated, err
 }
 
@@ -188,9 +327,11 @@ func (c *ReconcileController) updateSyncFields(
 // and applies changes according to its cluster's reconcile_policy:
 //   - pending_bootstrap is always preserved (never clobbered to out_of_sync before bootstrap occurs)
 //   - manual: marks out_of_sync, does not apply
-//   - auto_post_bootstrap: auto-applies Stage-2 when sync_status is bootstrap_applied (or retries
-//     transient apply_failed while AppliedConfigHash is empty) and enriched; Day-2 stays manual
-//   - auto_no_reboot: runs DryRun first; auto-applies only if RebootRequired == false
+//   - auto_post_bootstrap: auto-applies Stage-2 ONLY when sync_status is bootstrap_applied and
+//     enriched (restoring bootstrap_applied on transient Stage-2 failures so retries continue
+//     without treating unrelated apply_failed states as eligible); Day-2 stays manual
+//   - auto_no_reboot: runs DryRun first; auto-applies only if RebootRequired == false and
+//     management_address did not change concurrently
 //   - auto: applies automatically
 func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineID string) (string, error) {
 	m, err := c.store.GetMachine(ctx, machineID)
@@ -223,6 +364,7 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 	if initialAppliedHash == res.DesiredConfigHash && res.DesiredConfigHash != "" {
 		var curStatus string
 		err := c.store.WithTx(ctx, func(tx store.Store) error {
+			curStatus = ""
 			fresh, gErr := tx.GetMachine(ctx, m.ID)
 			if gErr != nil {
 				return gErr
@@ -249,7 +391,7 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 	// Never overwrite pending_bootstrap to out_of_sync before bootstrap has occurred;
 	// only refresh DesiredConfigHash conditionally.
 	if initialStatus == "" || initialStatus == "pending_bootstrap" {
-		curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{"", "pending_bootstrap"}, res.DesiredConfigHash, nil, "")
+		curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, "", []string{"", "pending_bootstrap"}, res.DesiredConfigHash, nil, "")
 		return curStatus, uErr
 	}
 
@@ -262,29 +404,34 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 	shouldApply := false
 	switch policy {
 	case "manual":
-		curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
+		curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, "", []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
 		return curStatus, uErr
 
 	case "auto_post_bootstrap":
-		// Stage-2 post-bootstrap provisioning covers bootstrap_applied AND automatic retries
-		// after transient apply_failed when no Stage-2 config has ever been applied yet.
-		inPostBootstrap := initialStatus == "bootstrap_applied" || (initialStatus == "apply_failed" && initialAppliedHash == "")
-		if inPostBootstrap {
+		// Stage-2 post-bootstrap provisioning ONLY applies to machines explicitly in
+		// bootstrap_applied. Unrelated apply_failed machines (e.g. failed UpgradeTalos on an
+		// unbootstrapped machine) are NEVER auto-applied.
+		switch initialStatus {
+		case "bootstrap_applied":
 			if provState == "enriched" && hasAddr {
 				shouldApply = true
 			} else {
-				// Preserve bootstrap_applied / apply_failed while waiting for enrichment or management_address.
-				curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "")
+				// Preserve bootstrap_applied while waiting for enrichment or management_address.
+				curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, "", []string{initialStatus}, res.DesiredConfigHash, nil, "")
 				return curStatus, uErr
 			}
-		} else {
-			curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
+		case "apply_failed":
+			// Preserve apply_failed without triggering an unsolicited AUTO apply.
+			curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, "", []string{initialStatus}, res.DesiredConfigHash, nil, "")
+			return curStatus, uErr
+		default:
+			curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, "", []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
 			return curStatus, uErr
 		}
 
 	case "auto_no_reboot":
 		if !hasAddr {
-			curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
+			curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, "", []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
 			return curStatus, uErr
 		}
 		tcYAML, err := c.executor.mintEphemeralTalosConfig(ctx, cluster.ID, mgmtAddr)
@@ -297,18 +444,21 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 			TalosConfigYAML: tcYAML,
 		})
 		if err != nil {
-			curStatus, _, _, _ := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "apply_failed")
+			if ctx.Err() != nil {
+				return initialStatus, ctx.Err()
+			}
+			curStatus, _, _, _ := c.updateSyncFields(ctx, m.ID, clusterID, "", []string{initialStatus}, res.DesiredConfigHash, nil, "apply_failed")
 			return curStatus, err
 		}
 		if outcome.RebootRequired {
-			curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
+			curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, "", []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
 			return curStatus, uErr
 		}
 		shouldApply = true
 
 	case "auto":
 		if !hasAddr {
-			curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
+			curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, "", []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
 			return curStatus, uErr
 		}
 		shouldApply = true
@@ -318,20 +468,43 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		return initialStatus, nil
 	}
 
-	curStatus, freshAddr, claimed, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "applying")
+	// Claim "applying" only if the machine is still in initialStatus AND its management_address
+	// still matches the mgmtAddr we evaluated/dry-ran against.
+	curStatus, _, claimed, uErr := c.updateSyncFields(ctx, m.ID, clusterID, mgmtAddr, []string{initialStatus}, res.DesiredConfigHash, nil, "applying")
 	if uErr != nil {
 		return curStatus, uErr
 	}
 	if !claimed {
 		return curStatus, nil
 	}
-	if freshAddr != "" {
-		mgmtAddr = freshAddr
+
+	c.markInFlight(m.ID)
+	defer c.clearInFlight(m.ID)
+
+	// Helper to transition out of "applying" using a detached bounded context so cancellation
+	// or controller shutdown never leaves a machine permanently stuck in "applying".
+	releaseApplying := func(nextStatus string, appliedHash *string) (string, error) {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		st, _, _, err := c.updateSyncFields(cleanupCtx, m.ID, clusterID, "", []string{"applying"}, res.DesiredConfigHash, appliedHash, nextStatus)
+		return st, err
+	}
+
+	failTargetStatus := func() string {
+		if ctx.Err() != nil {
+			return initialStatus
+		}
+		if policy == "auto_post_bootstrap" && initialStatus == "bootstrap_applied" {
+			// Restore bootstrap_applied on transient Stage-2 failures so subsequent sweeps
+			// retry automatically while keeping apply_failed strictly non-auto-applied.
+			return "bootstrap_applied"
+		}
+		return "apply_failed"
 	}
 
 	tcYAML, err := c.executor.mintEphemeralTalosConfig(ctx, cluster.ID, mgmtAddr)
 	if err != nil {
-		failStatus, _, _, _ := c.updateSyncFields(ctx, m.ID, clusterID, []string{"applying"}, res.DesiredConfigHash, nil, "apply_failed")
+		failStatus, _ := releaseApplying(failTargetStatus(), nil)
 		return failStatus, err
 	}
 	mode := "AUTO"
@@ -342,10 +515,9 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		Mode:            mode,
 		TalosConfigYAML: tcYAML,
 	}); err != nil {
-		failStatus, _, _, _ := c.updateSyncFields(ctx, m.ID, clusterID, []string{"applying"}, res.DesiredConfigHash, nil, "apply_failed")
+		failStatus, _ := releaseApplying(failTargetStatus(), nil)
 		return failStatus, fmt.Errorf("reconcile apply %s: %w", m.Name, err)
 	}
 	appliedHash := res.DesiredConfigHash
-	finalStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{"applying"}, res.DesiredConfigHash, &appliedHash, "in_sync")
-	return finalStatus, uErr
+	return releaseApplying("in_sync", &appliedHash)
 }
