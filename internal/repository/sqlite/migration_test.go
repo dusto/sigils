@@ -81,3 +81,36 @@ func TestSQLiteUpgradeFrom0001To0002PreservesExistingMachines(t *testing.T) {
 		t.Fatalf("expected updated applying_owner persisted, got status=%q owner=%q", updated.SyncStatus, updated.ApplyingOwner)
 	}
 }
+
+func TestSQLiteMigration0002IsIdempotentWhenColumnAlreadyExists(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "interim.db")
+
+	// Simulate an interim DB created at version 1 that already includes machines.applying_owner.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	ddl0001, _ := fs.ReadFile(migrations.SQLiteFS, "sqlite/0001_init.sql")
+	ddl0002, _ := fs.ReadFile(migrations.SQLiteFS, "sqlite/0002_machine_applying_owner.sql")
+	if _, err := rawDB.ExecContext(ctx, string(ddl0001)); err != nil {
+		t.Fatalf("exec 0001: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, string(ddl0002)); err != nil {
+		t.Fatalf("exec 0002 pre-seed: %v", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?)`, now); err != nil {
+		t.Fatalf("record migration 1: %v", err)
+	}
+	_ = rawDB.Close()
+
+	st, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open on interim DB with pre-existing applying_owner failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+}

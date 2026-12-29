@@ -147,9 +147,20 @@ func applyMigrations(ctx context.Context, db *sql.DB) error {
 		if err != nil {
 			return fmt.Errorf("begin migration %d tx: %w", ver, err)
 		}
-		if _, err := tx.ExecContext(ctx, string(ddl)); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("exec migration %s: %w", entry.Name(), err)
+		skipDDL := false
+		if ver == 2 {
+			hasCol, colErr := sqliteTableHasColumn(ctx, tx, "machines", "applying_owner")
+			if colErr != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("check machines.applying_owner before migration %d: %w", ver, colErr)
+			}
+			skipDDL = hasCol
+		}
+		if !skipDDL {
+			if _, err := tx.ExecContext(ctx, string(ddl)); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("exec migration %s: %w", entry.Name(), err)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, ver, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			_ = tx.Rollback()
@@ -160,6 +171,31 @@ func applyMigrations(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+func sqliteTableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			colType string
+			notNull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // WriteDB exposes the write pool for metrics registration.
