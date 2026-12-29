@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -131,12 +132,66 @@ func (c *ReconcileController) Run(ctx context.Context, interval time.Duration) e
 	}
 }
 
+// updateSyncFields performs a conditional, field-specific update inside WithTx so the
+// reconciler ONLY mutates DesiredConfigHash, AppliedConfigHash, and SyncStatus on the
+// latest persisted machine row and NEVER overwrites concurrent inventory/enrichment updates.
+func (c *ReconcileController) updateSyncFields(
+	ctx context.Context,
+	machineID string,
+	expectedClusterID string,
+	allowedCurrentStatuses []string,
+	desiredHash string,
+	appliedHash *string,
+	newStatus string,
+) (curStatus string, managementAddr string, updated bool, err error) {
+	err = c.store.WithTx(ctx, func(tx store.Store) error {
+		fresh, gErr := tx.GetMachine(ctx, machineID)
+		if gErr != nil {
+			return gErr
+		}
+		curStatus = fresh.SyncStatus
+		managementAddr = strings.TrimSpace(fresh.ManagementAddress)
+		if fresh.ClusterID == nil || *fresh.ClusterID != expectedClusterID {
+			return nil
+		}
+		if len(allowedCurrentStatuses) > 0 && !slices.Contains(allowedCurrentStatuses, fresh.SyncStatus) {
+			return nil
+		}
+		changed := false
+		if desiredHash != "" && fresh.DesiredConfigHash != desiredHash {
+			fresh.DesiredConfigHash = desiredHash
+			changed = true
+		}
+		if appliedHash != nil && fresh.AppliedConfigHash != *appliedHash {
+			fresh.AppliedConfigHash = *appliedHash
+			changed = true
+		}
+		if newStatus != "" && fresh.SyncStatus != newStatus {
+			fresh.SyncStatus = newStatus
+			changed = true
+		}
+		if !changed {
+			updated = true
+			return nil
+		}
+		if uErr := tx.UpdateMachine(ctx, fresh); uErr != nil {
+			return uErr
+		}
+		curStatus = fresh.SyncStatus
+		updated = true
+		return nil
+	})
+	return curStatus, managementAddr, updated, err
+}
+
 // ReconcileMachineOnce evaluates a single machine's desired_config_hash vs applied_config_hash
 // and applies changes according to its cluster's reconcile_policy:
-// - manual: marks out_of_sync, does not apply
-// - auto_post_bootstrap: auto-applies Stage-2 when sync_status == "bootstrap_applied" and enriched; Day-2 stays manual
-// - auto_no_reboot: runs DryRun first; auto-applies only if RebootRequired == false
-// - auto: applies automatically
+//   - pending_bootstrap is always preserved (never clobbered to out_of_sync before bootstrap occurs)
+//   - manual: marks out_of_sync, does not apply
+//   - auto_post_bootstrap: auto-applies Stage-2 when sync_status is bootstrap_applied (or retries
+//     transient apply_failed while AppliedConfigHash is empty) and enriched; Day-2 stays manual
+//   - auto_no_reboot: runs DryRun first; auto-applies only if RebootRequired == false
+//   - auto: applies automatically
 func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineID string) (string, error) {
 	m, err := c.store.GetMachine(ctx, machineID)
 	if err != nil {
@@ -145,7 +200,17 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 	if m.ClusterID == nil || *m.ClusterID == "" {
 		return m.SyncStatus, nil
 	}
-	cluster, err := c.store.GetCluster(ctx, *m.ClusterID)
+	clusterID := *m.ClusterID
+	initialStatus := m.SyncStatus
+	initialAppliedHash := m.AppliedConfigHash
+	provState := m.ProvisioningState
+	mgmtAddr := strings.TrimSpace(m.ManagementAddress)
+
+	if initialStatus == "applying" {
+		return initialStatus, nil
+	}
+
+	cluster, err := c.store.GetCluster(ctx, clusterID)
 	if err != nil {
 		return "", err
 	}
@@ -153,11 +218,39 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 	if err != nil {
 		return "", err
 	}
-	m.DesiredConfigHash = res.DesiredConfigHash
-	if m.AppliedConfigHash == res.DesiredConfigHash && res.DesiredConfigHash != "" {
-		m.SyncStatus = "in_sync"
-		_ = c.store.UpdateMachine(ctx, m)
-		return m.SyncStatus, nil
+
+	// Already in sync: conditionally record desired hash + in_sync without clobbering concurrent changes.
+	if initialAppliedHash == res.DesiredConfigHash && res.DesiredConfigHash != "" {
+		var curStatus string
+		err := c.store.WithTx(ctx, func(tx store.Store) error {
+			fresh, gErr := tx.GetMachine(ctx, m.ID)
+			if gErr != nil {
+				return gErr
+			}
+			curStatus = fresh.SyncStatus
+			if fresh.ClusterID == nil || *fresh.ClusterID != clusterID {
+				return nil
+			}
+			if fresh.AppliedConfigHash != res.DesiredConfigHash {
+				return nil
+			}
+			if fresh.DesiredConfigHash == res.DesiredConfigHash && fresh.SyncStatus == "in_sync" {
+				curStatus = "in_sync"
+				return nil
+			}
+			fresh.DesiredConfigHash = res.DesiredConfigHash
+			fresh.SyncStatus = "in_sync"
+			curStatus = "in_sync"
+			return tx.UpdateMachine(ctx, fresh)
+		})
+		return curStatus, err
+	}
+
+	// Never overwrite pending_bootstrap to out_of_sync before bootstrap has occurred;
+	// only refresh DesiredConfigHash conditionally.
+	if initialStatus == "" || initialStatus == "pending_bootstrap" {
+		curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{"", "pending_bootstrap"}, res.DesiredConfigHash, nil, "")
+		return curStatus, uErr
 	}
 
 	policy := cluster.ReconcilePolicy
@@ -165,92 +258,94 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		policy = "auto_post_bootstrap"
 	}
 
-	hasAddr := strings.TrimSpace(m.ManagementAddress) != ""
+	hasAddr := mgmtAddr != ""
 	shouldApply := false
 	switch policy {
 	case "manual":
-		m.SyncStatus = "out_of_sync"
-		_ = c.store.UpdateMachine(ctx, m)
-		return m.SyncStatus, nil
+		curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
+		return curStatus, uErr
 
 	case "auto_post_bootstrap":
-		if m.SyncStatus == "bootstrap_applied" {
-			if m.ProvisioningState == "enriched" && hasAddr {
+		// Stage-2 post-bootstrap provisioning covers bootstrap_applied AND automatic retries
+		// after transient apply_failed when no Stage-2 config has ever been applied yet.
+		inPostBootstrap := initialStatus == "bootstrap_applied" || (initialStatus == "apply_failed" && initialAppliedHash == "")
+		if inPostBootstrap {
+			if provState == "enriched" && hasAddr {
 				shouldApply = true
 			} else {
-				// Preserve bootstrap_applied while waiting for enrichment or management_address.
-				_ = c.store.UpdateMachine(ctx, m)
-				return m.SyncStatus, nil
+				// Preserve bootstrap_applied / apply_failed while waiting for enrichment or management_address.
+				curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "")
+				return curStatus, uErr
 			}
 		} else {
-			m.SyncStatus = "out_of_sync"
-			_ = c.store.UpdateMachine(ctx, m)
-			return m.SyncStatus, nil
+			curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
+			return curStatus, uErr
 		}
 
 	case "auto_no_reboot":
 		if !hasAddr {
-			m.SyncStatus = "out_of_sync"
-			_ = c.store.UpdateMachine(ctx, m)
-			return m.SyncStatus, nil
+			curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
+			return curStatus, uErr
 		}
-		tcYAML, err := c.executor.mintEphemeralTalosConfig(ctx, cluster.ID, m.ManagementAddress)
+		tcYAML, err := c.executor.mintEphemeralTalosConfig(ctx, cluster.ID, mgmtAddr)
 		if err != nil {
 			return "", err
 		}
-		outcome, err := c.nodeClient.ApplyConfiguration(ctx, m.ManagementAddress, res.YAML, ApplyOptions{
+		outcome, err := c.nodeClient.ApplyConfiguration(ctx, mgmtAddr, res.YAML, ApplyOptions{
 			DryRun:          true,
 			Mode:            "NO_REBOOT",
 			TalosConfigYAML: tcYAML,
 		})
 		if err != nil {
-			m.SyncStatus = "apply_failed"
-			_ = c.store.UpdateMachine(ctx, m)
-			return m.SyncStatus, err
+			curStatus, _, _, _ := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "apply_failed")
+			return curStatus, err
 		}
 		if outcome.RebootRequired {
-			m.SyncStatus = "out_of_sync"
-			_ = c.store.UpdateMachine(ctx, m)
-			return m.SyncStatus, nil
+			curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
+			return curStatus, uErr
 		}
 		shouldApply = true
 
 	case "auto":
 		if !hasAddr {
-			m.SyncStatus = "out_of_sync"
-			_ = c.store.UpdateMachine(ctx, m)
-			return m.SyncStatus, nil
+			curStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "out_of_sync")
+			return curStatus, uErr
 		}
 		shouldApply = true
 	}
 
 	if !shouldApply {
-		return m.SyncStatus, nil
+		return initialStatus, nil
 	}
 
-	m.SyncStatus = "applying"
-	_ = c.store.UpdateMachine(ctx, m)
+	curStatus, freshAddr, claimed, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{initialStatus}, res.DesiredConfigHash, nil, "applying")
+	if uErr != nil {
+		return curStatus, uErr
+	}
+	if !claimed {
+		return curStatus, nil
+	}
+	if freshAddr != "" {
+		mgmtAddr = freshAddr
+	}
 
-	tcYAML, err := c.executor.mintEphemeralTalosConfig(ctx, cluster.ID, m.ManagementAddress)
+	tcYAML, err := c.executor.mintEphemeralTalosConfig(ctx, cluster.ID, mgmtAddr)
 	if err != nil {
-		m.SyncStatus = "apply_failed"
-		_ = c.store.UpdateMachine(ctx, m)
-		return m.SyncStatus, err
+		failStatus, _, _, _ := c.updateSyncFields(ctx, m.ID, clusterID, []string{"applying"}, res.DesiredConfigHash, nil, "apply_failed")
+		return failStatus, err
 	}
 	mode := "AUTO"
 	if policy == "auto_no_reboot" {
 		mode = "NO_REBOOT"
 	}
-	if _, err := c.nodeClient.ApplyConfiguration(ctx, m.ManagementAddress, res.YAML, ApplyOptions{
+	if _, err := c.nodeClient.ApplyConfiguration(ctx, mgmtAddr, res.YAML, ApplyOptions{
 		Mode:            mode,
 		TalosConfigYAML: tcYAML,
 	}); err != nil {
-		m.SyncStatus = "apply_failed"
-		_ = c.store.UpdateMachine(ctx, m)
-		return m.SyncStatus, fmt.Errorf("reconcile apply %s: %w", m.Name, err)
+		failStatus, _, _, _ := c.updateSyncFields(ctx, m.ID, clusterID, []string{"applying"}, res.DesiredConfigHash, nil, "apply_failed")
+		return failStatus, fmt.Errorf("reconcile apply %s: %w", m.Name, err)
 	}
-	m.AppliedConfigHash = res.DesiredConfigHash
-	m.SyncStatus = "in_sync"
-	_ = c.store.UpdateMachine(ctx, m)
-	return m.SyncStatus, nil
+	appliedHash := res.DesiredConfigHash
+	finalStatus, _, _, uErr := c.updateSyncFields(ctx, m.ID, clusterID, []string{"applying"}, res.DesiredConfigHash, &appliedHash, "in_sync")
+	return finalStatus, uErr
 }

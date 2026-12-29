@@ -339,6 +339,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 					return fmt.Errorf("init remote executor: %w", err)
 				}
 				svcs.Operations.SetExecutor(remoteExec)
+				svcs.Operations.SetRemoteExecutor(true)
 				svcs.Operations.SetExecutorIdentity(execIssuer, execSubject)
 			} else {
 				localExec := local.NewExecutor(st, km, nil, talosEng, nil, func(ctx context.Context, ev *local.ProgressUpdate) error {
