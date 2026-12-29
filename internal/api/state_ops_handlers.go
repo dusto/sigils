@@ -920,6 +920,13 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 
 			// Never persist applied state or observed versions on dry runs.
 			if !dryRun {
+				// For remote executors executing MOVE_MACHINE, commit destination cluster membership
+				// inside Sigils core ONLY after the worker proves the node entered Maintenance Mode.
+				if op.Kind == "MOVE_MACHINE" && req.Msg.GetStep() == "maintenance_ready" && reportedStatus == "RUNNING" {
+					if err := commitMoveMembership(ctx, tx, op, machineID, h.opAccess); err != nil {
+						return err
+					}
+				}
 				m, mErr := tx.GetMachine(ctx, machineID)
 				if mErr != nil && !errors.Is(mErr, store.ErrNotFound) {
 					return mErr
@@ -1520,4 +1527,56 @@ func isConfirmedMissingExecutionErr(err error) bool {
 
 func isTerminalStatus(status string) bool {
 	return status == "SUCCEEDED" || status == "FAILED" || status == "CANCELLED"
+}
+
+func commitMoveMembership(ctx context.Context, tx store.Store, op *store.Operation, machineID string, opAccess OpAccessFunc) error {
+	moveMeta, _ := op.Progress["move"].(map[string]any)
+	if moveMeta == nil {
+		return nil
+	}
+	if committed, _ := moveMeta["membership_committed"].(bool); committed {
+		return nil
+	}
+	cur, err := tx.GetMachine(ctx, machineID)
+	if err != nil {
+		return err
+	}
+	forceMove, _ := moveMeta["force"].(bool)
+	if rawLabels, ok := moveMeta["updated_manual_labels"].(map[string]any); ok && len(rawLabels) > 0 {
+		if cur.ManualLabels == nil {
+			cur.ManualLabels = map[string]string{}
+		}
+		for k, val := range rawLabels {
+			if s, ok := val.(string); ok {
+				cur.ManualLabels[k] = s
+			}
+		}
+		if err := tx.UpdateMachine(ctx, cur); err != nil {
+			return err
+		}
+		if err := inventory.ReconcileMachineMembership(ctx, tx, cur, forceMove); err != nil {
+			return err
+		}
+		if updated, gErr := tx.GetMachine(ctx, machineID); gErr == nil && updated.ClusterID != nil && *updated.ClusterID != "" && opAccess != nil {
+			if err := opAccess(ctx, tx, &store.Operation{ID: op.ID, Kind: op.Kind, ClusterID: *updated.ClusterID, Progress: op.Progress}, "report:maintenance_ready"); err != nil {
+				return err
+			}
+		}
+	} else if targetClusterID, _ := moveMeta["target_cluster_id"].(string); targetClusterID != "" {
+		if opAccess != nil {
+			if err := opAccess(ctx, tx, &store.Operation{ID: op.ID, Kind: op.Kind, ClusterID: targetClusterID, Progress: op.Progress}, "report:maintenance_ready"); err != nil {
+				return err
+			}
+		}
+		cur.ClusterID = &targetClusterID
+		if targetRole, _ := moveMeta["target_role"].(string); targetRole != "" {
+			cur.Role = targetRole
+		}
+		if err := tx.UpdateMachine(ctx, cur); err != nil {
+			return err
+		}
+	}
+	moveMeta["membership_committed"] = true
+	op.Progress["move"] = moveMeta
+	return nil
 }
