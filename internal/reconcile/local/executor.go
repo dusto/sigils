@@ -140,13 +140,15 @@ func failOrphanedOperation(ctx context.Context, s store.Store, opID string, minA
 				cur.ErrorMessage = "local executor lost in-flight execution (process restarted)"
 			}
 		}
-		// Dry-run operations never own machine sync_status; leave machine state untouched
-		// so recovering an orphaned dry run cannot disturb a separate live apply.
+		// Dry-run operations never own machine sync_status, and only the operation durably
+		// recorded in Machine.ApplyingOwner may release a machine's "applying" claim.
 		dryRun, _ := cur.Progress["dry_run"].(bool)
 		if !dryRun {
+			opOwner := store.ApplyOwnerOperation(cur.ID)
 			for _, mID := range cur.MachineIDs {
-				if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" {
+				if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" && m.ApplyingOwner == opOwner {
 					m.SyncStatus = "apply_failed"
+					m.ApplyingOwner = ""
 					_ = tx.UpdateMachine(ctx, m)
 				}
 			}

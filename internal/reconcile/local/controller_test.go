@@ -839,6 +839,8 @@ func TestCrashedLocalExecutorOperationAndApplyingMachineRecover(t *testing.T) {
 		ExternalExecutionID: "local-op-crashed-1",
 	}
 	_ = st.CreateOperation(ctx, op1)
+	m1.ApplyingOwner = store.ApplyOwnerOperation(op1.ID)
+	_ = st.UpdateMachine(ctx, m1)
 
 	fake := &fakeNodeClient{}
 	restartedExec := NewExecutor(st, km, nil, eng, fake, nil)
@@ -854,8 +856,8 @@ func TestCrashedLocalExecutorOperationAndApplyingMachineRecover(t *testing.T) {
 		t.Fatalf("expected crashed local-* operation to recover to FAILED, got %q", gotOp1.Status)
 	}
 	gotM1, _ := st.GetMachine(ctx, m1.ID)
-	if gotM1.SyncStatus != "apply_failed" {
-		t.Fatalf("expected machine released from applying to apply_failed, got %q", gotM1.SyncStatus)
+	if gotM1.SyncStatus != "apply_failed" || gotM1.ApplyingOwner != "" {
+		t.Fatalf("expected machine released from applying to apply_failed with empty owner, got status=%q owner=%q", gotM1.SyncStatus, gotM1.ApplyingOwner)
 	}
 
 	// Case 2: Second server startup calling RecoverOrphanedOperations MUST respect lease expiry
@@ -877,6 +879,8 @@ func TestCrashedLocalExecutorOperationAndApplyingMachineRecover(t *testing.T) {
 		ExternalExecutionID: "local-op-crashed-2",
 	}
 	_ = st.CreateOperation(ctx, op2)
+	m2.ApplyingOwner = store.ApplyOwnerOperation(op2.ID)
+	_ = st.UpdateMachine(ctx, m2)
 
 	// Fresh lease (default 10m): sibling server startup MUST NOT mark op2 FAILED!
 	if err := restartedExec.RecoverOrphanedOperations(ctx); err != nil {
@@ -902,8 +906,8 @@ func TestCrashedLocalExecutorOperationAndApplyingMachineRecover(t *testing.T) {
 		t.Fatalf("expected RecoverOrphanedOperations to mark expired local-* op FAILED, got %q", gotOp2.Status)
 	}
 	gotM2, _ := st.GetMachine(ctx, m2.ID)
-	if gotM2.SyncStatus != "apply_failed" {
-		t.Fatalf("expected RecoverOrphanedOperations to release applying machine to apply_failed, got %q", gotM2.SyncStatus)
+	if gotM2.SyncStatus != "apply_failed" || gotM2.ApplyingOwner != "" {
+		t.Fatalf("expected RecoverOrphanedOperations to release applying machine to apply_failed, got status=%q owner=%q", gotM2.SyncStatus, gotM2.ApplyingOwner)
 	}
 
 	// Case 3: Interrupted operation with empty ExternalExecutionID (PENDING) and machine applying
@@ -924,6 +928,8 @@ func TestCrashedLocalExecutorOperationAndApplyingMachineRecover(t *testing.T) {
 		Status:     "PENDING",
 	}
 	_ = st.CreateOperation(ctx, op3)
+	m3.ApplyingOwner = store.ApplyOwnerOperation(op3.ID)
+	_ = st.UpdateMachine(ctx, m3)
 
 	time.Sleep(50 * time.Millisecond)
 	if err := ctrl.RecoverStaleApplying(ctx); err != nil {
@@ -934,8 +940,8 @@ func TestCrashedLocalExecutorOperationAndApplyingMachineRecover(t *testing.T) {
 		t.Fatalf("expected expired unattached PENDING op to recover to FAILED, got %q", gotOp3.Status)
 	}
 	gotM3, _ := st.GetMachine(ctx, m3.ID)
-	if gotM3.SyncStatus != "apply_failed" {
-		t.Fatalf("expected machine released from applying after unattached op recovery, got %q", gotM3.SyncStatus)
+	if gotM3.SyncStatus != "apply_failed" || gotM3.ApplyingOwner != "" {
+		t.Fatalf("expected machine released from applying after unattached op recovery, got status=%q owner=%q", gotM3.SyncStatus, gotM3.ApplyingOwner)
 	}
 
 	// Case 4: Recovering an orphaned dry-run operation MUST leave a separate live apply's
@@ -947,6 +953,7 @@ func TestCrashedLocalExecutorOperationAndApplyingMachineRecover(t *testing.T) {
 		ManagementAddress: "10.0.81.4",
 		ProvisioningState: "enriched",
 		SyncStatus:        "applying",
+		ApplyingOwner:     store.ApplyOwnerReconcile("live-claim-4"),
 	}
 	_ = st.CreateMachine(ctx, m4)
 	opDry := &store.Operation{
@@ -1106,5 +1113,110 @@ func TestEarlierDryRunDoesNotPreventStage2CrashRecovery(t *testing.T) {
 	after, _ := st.GetMachine(ctx, m.ID)
 	if after.SyncStatus != "in_sync" || after.AppliedConfigHash == "" {
 		t.Fatalf("earlier dry run blocked automatic Stage-2 crash recovery: status=%q hash=%q", after.SyncStatus, after.AppliedConfigHash)
+	}
+}
+
+func TestExpiredNonDryRunOperationRecoveryDoesNotCauseDuplicateAutoApply(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "durable-owner.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	eng := talos.NewEngine(st, km)
+
+	bundle, _ := talos.GenerateSecretsBundle("v1.14.9")
+	enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, bundle)
+	c := &store.Cluster{
+		Name:              "prod",
+		Endpoint:          "https://prod.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		ReconcilePolicy:   "auto",
+		SecretsBundleEnc:  enc,
+		SecretsNonce:      nonce,
+		SecretsKeyID:      keyID,
+	}
+	_ = st.CreateCluster(ctx, c)
+	m := &store.Machine{
+		Name:              "owned-node",
+		ClusterID:         &c.ID,
+		Role:              "worker",
+		ManagementAddress: "10.0.84.1",
+		ProvisioningState: "enriched",
+		SyncStatus:        "out_of_sync",
+	}
+	_ = st.CreateMachine(ctx, m)
+
+	// Older non-dry-run operation referencing m that will expire while a newer apply owns m.
+	oldOp := &store.Operation{
+		Kind:                "APPLY_CONFIG",
+		ClusterID:           c.ID,
+		MachineIDs:          []string{m.ID},
+		Status:              "RUNNING",
+		ExternalExecutionID: "local-old-expired-op",
+	}
+	_ = st.CreateOperation(ctx, oldOp)
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	client1 := &blockingApplyClient{
+		fakeNodeClient: &fakeNodeClient{},
+		started:        started,
+		onCall: func(_ context.Context, _ string, _ ApplyOptions) error {
+			<-release
+			return nil
+		},
+	}
+	client2 := &blockingApplyClient{fakeNodeClient: &fakeNodeClient{}}
+
+	exec1 := NewExecutor(st, km, nil, eng, client1, nil)
+	ctrl1 := NewReconcileController(st, eng, client1, exec1)
+	ctrl1.SetStaleApplyingTimeout(60 * time.Millisecond)
+
+	exec2 := NewExecutor(st, km, nil, eng, client2, nil)
+	exec2.SetStaleOpTimeout(30 * time.Millisecond)
+	ctrl2 := NewReconcileController(st, eng, client2, exec2)
+	ctrl2.SetStaleApplyingTimeout(30 * time.Millisecond)
+
+	// Start a live apply on controller 1 (claims ApplyingOwner = "reconcile:<uuid>").
+	done1 := make(chan error, 1)
+	go func() {
+		_, rErr := ctrl1.ReconcileMachineOnce(ctx, m.ID)
+		done1 <- rErr
+	}()
+	<-started
+
+	// Wait for oldOp to expire, then run recovery + full auto sweep on controller 2 WHILE
+	// controller 1 is still actively applying!
+	time.Sleep(50 * time.Millisecond)
+	if err := exec2.RecoverOrphanedOperations(ctx); err != nil {
+		t.Fatalf("exec2.RecoverOrphanedOperations: %v", err)
+	}
+	if err := ctrl2.ReconcileAllOnce(ctx); err != nil {
+		t.Fatalf("ctrl2.ReconcileAllOnce: %v", err)
+	}
+
+	gotOldOp, _ := st.GetOperation(ctx, oldOp.ID)
+	if gotOldOp.Status != "FAILED" {
+		t.Fatalf("expected expired oldOp marked FAILED, got %q", gotOldOp.Status)
+	}
+	midM, _ := st.GetMachine(ctx, m.ID)
+	if midM.SyncStatus != "applying" {
+		t.Fatalf("expired older op recovery cleared newer live apply claim! status=%q owner=%q", midM.SyncStatus, midM.ApplyingOwner)
+	}
+
+	close(release)
+	if err := <-done1; err != nil {
+		t.Fatalf("ctrl1.ReconcileMachineOnce: %v", err)
+	}
+	if client1.appliedCnt.Load() != 1 || client2.appliedCnt.Load() != 0 {
+		t.Fatalf("expired operation recovery triggered duplicate auto push: ctrl1=%d ctrl2=%d",
+			client1.appliedCnt.Load(), client2.appliedCnt.Load())
+	}
+	finalM, _ := st.GetMachine(ctx, m.ID)
+	if finalM.SyncStatus != "in_sync" || finalM.ApplyingOwner != "" {
+		t.Fatalf("expected final machine in_sync with cleared owner, got status=%q owner=%q", finalM.SyncStatus, finalM.ApplyingOwner)
 	}
 }

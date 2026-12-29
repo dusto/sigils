@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	pluginv1 "github.com/dusto/sigils/gen/proto/sigils/plugin/v1"
 	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/store"
@@ -151,6 +153,7 @@ func (c *ReconcileController) RecoverStaleApplying(ctx context.Context) error {
 		return err
 	}
 	now := time.Now().UTC()
+	activeOpIDs := make(map[string]struct{})
 	activeOpMachines := make(map[string]struct{})
 	for _, op := range ops {
 		if ctx.Err() != nil {
@@ -162,7 +165,7 @@ func (c *ReconcileController) RecoverStaleApplying(ctx context.Context) error {
 		dryRun, _ := op.Progress["dry_run"].(bool)
 		// If a persisted in-process "local-*" operation OR an interrupted unattached operation
 		// (empty ExternalExecutionID) is UNKNOWN to our local executor and its lease has expired,
-		// mark it FAILED and release non-dry-run "applying" machines so they never strand.
+		// mark it FAILED and release ONLY machines durably owned by that operation.
 		if isLocalOrUnattachedOp(op) {
 			isUnknown := c.executor == nil
 			if c.executor != nil {
@@ -176,6 +179,7 @@ func (c *ReconcileController) RecoverStaleApplying(ctx context.Context) error {
 				if fErr := failOrphanedOperation(ctx, c.store, op.ID, c.staleApplyingTimeout); fErr != nil {
 					c.logger.Warn("failed to recover orphaned operation", "operation_id", op.ID, "error", fErr)
 					if !dryRun {
+						activeOpIDs[op.ID] = struct{}{}
 						for _, mid := range op.MachineIDs {
 							activeOpMachines[mid] = struct{}{}
 						}
@@ -187,6 +191,7 @@ func (c *ReconcileController) RecoverStaleApplying(ctx context.Context) error {
 			}
 		}
 		if !dryRun {
+			activeOpIDs[op.ID] = struct{}{}
 			for _, mid := range op.MachineIDs {
 				activeOpMachines[mid] = struct{}{}
 			}
@@ -204,8 +209,14 @@ func (c *ReconcileController) RecoverStaleApplying(ctx context.Context) error {
 		if c.isInFlight(m.ID) {
 			continue
 		}
-		if _, active := activeOpMachines[m.ID]; active {
-			continue
+		if ownerOpID, isOpOwner := strings.CutPrefix(m.ApplyingOwner, "op:"); isOpOwner {
+			if _, active := activeOpIDs[ownerOpID]; active {
+				continue
+			}
+		} else if m.ApplyingOwner == "" {
+			if _, active := activeOpMachines[m.ID]; active {
+				continue
+			}
 		}
 		if c.staleApplyingTimeout > 0 && now.Sub(m.UpdatedAt) < c.staleApplyingTimeout {
 			continue
@@ -218,7 +229,11 @@ func (c *ReconcileController) RecoverStaleApplying(ctx context.Context) error {
 			continue
 		}
 		recoverStatus := "out_of_sync"
-		if m.AppliedConfigHash == "" {
+		if strings.HasPrefix(m.ApplyingOwner, "op:") {
+			// A machine owned by a now-terminal or missing operation recovers to apply_failed
+			// rather than bootstrap_applied so it never triggers an unsolicited Stage-2 AUTO apply.
+			recoverStatus = "apply_failed"
+		} else if m.AppliedConfigHash == "" {
 			if cluster, cErr := c.store.GetCluster(ctx, clusterID); cErr == nil {
 				pol := cluster.ReconcilePolicy
 				if pol == "" || pol == "auto_post_bootstrap" {
@@ -226,6 +241,7 @@ func (c *ReconcileController) RecoverStaleApplying(ctx context.Context) error {
 				}
 			}
 		}
+		expectedOwner := m.ApplyingOwner
 		var recovered bool
 		uErr := c.store.WithTx(ctx, func(tx store.Store) error {
 			recovered = false
@@ -233,7 +249,7 @@ func (c *ReconcileController) RecoverStaleApplying(ctx context.Context) error {
 			if gErr != nil {
 				return gErr
 			}
-			if fresh.ClusterID == nil || *fresh.ClusterID != clusterID || fresh.SyncStatus != "applying" {
+			if fresh.ClusterID == nil || *fresh.ClusterID != clusterID || fresh.SyncStatus != "applying" || fresh.ApplyingOwner != expectedOwner {
 				return nil
 			}
 			// Re-verify lease expiry inside the transaction so a concurrent controller's
@@ -242,6 +258,7 @@ func (c *ReconcileController) RecoverStaleApplying(ctx context.Context) error {
 				return nil
 			}
 			fresh.SyncStatus = recoverStatus
+			fresh.ApplyingOwner = ""
 			if err := tx.UpdateMachine(ctx, fresh); err != nil {
 				return err
 			}
@@ -518,9 +535,38 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		return initialStatus, nil
 	}
 
-	// Claim "applying" only if the machine is still in initialStatus AND its management_address
-	// still matches the mgmtAddr we evaluated/dry-ran against.
-	curStatus, _, claimed, uErr := c.updateSyncFields(ctx, m.ID, clusterID, mgmtAddr, []string{initialStatus}, res.DesiredConfigHash, nil, "applying")
+	// Claim "applying" with a unique durable ApplyingOwner token only if the machine is still
+	// in initialStatus AND its management_address still matches the mgmtAddr we evaluated/dry-ran.
+	claimOwner := store.ApplyOwnerReconcile(uuid.NewString())
+	var claimed bool
+	var curStatus string
+	uErr := c.store.WithTx(ctx, func(tx store.Store) error {
+		curStatus = ""
+		claimed = false
+		fresh, gErr := tx.GetMachine(ctx, m.ID)
+		if gErr != nil {
+			return gErr
+		}
+		curStatus = fresh.SyncStatus
+		if fresh.ClusterID == nil || *fresh.ClusterID != clusterID {
+			return nil
+		}
+		if strings.TrimSpace(fresh.ManagementAddress) != mgmtAddr {
+			return nil
+		}
+		if fresh.SyncStatus != initialStatus {
+			return nil
+		}
+		fresh.DesiredConfigHash = res.DesiredConfigHash
+		fresh.SyncStatus = "applying"
+		fresh.ApplyingOwner = claimOwner
+		if err := tx.UpdateMachine(ctx, fresh); err != nil {
+			return err
+		}
+		curStatus = fresh.SyncStatus
+		claimed = true
+		return nil
+	})
 	if uErr != nil {
 		return curStatus, uErr
 	}
@@ -531,8 +577,8 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 	c.markInFlight(m.ID)
 	defer c.clearInFlight(m.ID)
 
-	// Periodically refresh UpdatedAt while this controller actively holds the "applying"
-	// claim so another controller will never treat a slow live apply as stale.
+	// Periodically refresh UpdatedAt while this controller actively holds its durable
+	// ApplyingOwner claim so another controller never treats a slow live apply as stale.
 	leaseCtx, stopLease := context.WithCancel(context.Background())
 	leaseDone := make(chan struct{})
 	go func() {
@@ -553,7 +599,7 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 					if gErr != nil {
 						return gErr
 					}
-					if fresh.ClusterID == nil || *fresh.ClusterID != clusterID || fresh.SyncStatus != "applying" {
+					if fresh.ClusterID == nil || *fresh.ClusterID != clusterID || fresh.SyncStatus != "applying" || fresh.ApplyingOwner != claimOwner {
 						return nil
 					}
 					return tx.UpdateMachine(leaseCtx, fresh)
@@ -566,14 +612,37 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		<-leaseDone
 	}
 
-	// Helper to transition out of "applying" using a detached bounded context so cancellation
-	// or controller shutdown never leaves a machine permanently stuck in "applying".
+	// Helper to transition out of "applying" using a detached bounded context ONLY if this
+	// controller still holds claimOwner, so cancellation never leaves a machine stuck and
+	// a stale controller can never clobber a newer claim.
 	releaseApplying := func(nextStatus string, appliedHash *string) (string, error) {
 		haltLease()
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		st, _, _, err := c.updateSyncFields(cleanupCtx, m.ID, clusterID, "", []string{"applying"}, res.DesiredConfigHash, appliedHash, nextStatus)
-		return st, err
+		var outStatus string
+		err := c.store.WithTx(cleanupCtx, func(tx store.Store) error {
+			outStatus = ""
+			fresh, gErr := tx.GetMachine(cleanupCtx, m.ID)
+			if gErr != nil {
+				return gErr
+			}
+			outStatus = fresh.SyncStatus
+			if fresh.ClusterID == nil || *fresh.ClusterID != clusterID || fresh.SyncStatus != "applying" || fresh.ApplyingOwner != claimOwner {
+				return nil
+			}
+			fresh.DesiredConfigHash = res.DesiredConfigHash
+			if appliedHash != nil {
+				fresh.AppliedConfigHash = *appliedHash
+			}
+			fresh.SyncStatus = nextStatus
+			fresh.ApplyingOwner = ""
+			if err := tx.UpdateMachine(cleanupCtx, fresh); err != nil {
+				return err
+			}
+			outStatus = fresh.SyncStatus
+			return nil
+		})
+		return outStatus, err
 	}
 
 	failTargetStatus := func() string {
@@ -605,10 +674,8 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		return failStatus, fmt.Errorf("reconcile apply %s: %w", m.Name, err)
 	}
 
-	// Finalize successful apply atomically: only mark in_sync + AppliedConfigHash if the
-	// machine's management_address still matches the endpoint we actually applied to. If the
-	// address changed concurrently during the apply, preserve the new address and leave the
-	// machine out_of_sync / bootstrap_applied so the next sweep configures the new endpoint.
+	// Finalize successful apply atomically: only mark in_sync + AppliedConfigHash if we still
+	// hold claimOwner AND management_address still matches the endpoint we applied to.
 	haltLease()
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -620,10 +687,11 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 			return gErr
 		}
 		finalStatus = fresh.SyncStatus
-		if fresh.ClusterID == nil || *fresh.ClusterID != clusterID || fresh.SyncStatus != "applying" {
+		if fresh.ClusterID == nil || *fresh.ClusterID != clusterID || fresh.SyncStatus != "applying" || fresh.ApplyingOwner != claimOwner {
 			return nil
 		}
 		fresh.DesiredConfigHash = res.DesiredConfigHash
+		fresh.ApplyingOwner = ""
 		if strings.TrimSpace(fresh.ManagementAddress) == mgmtAddr {
 			fresh.AppliedConfigHash = res.DesiredConfigHash
 			fresh.SyncStatus = "in_sync"
