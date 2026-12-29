@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pluginv1 "github.com/dusto/sigils/gen/proto/sigils/plugin/v1"
@@ -297,10 +298,14 @@ func initOpProgress(machineIDs []string, dryRun bool) map[string]any {
 	}
 }
 
-func (h *OperationsHandler) dispatch(ctx context.Context, op *store.Operation, execReq *pluginv1.StartOperationRequest) (*store.Operation, error) {
+func (h *OperationsHandler) prepareOperation(op *store.Operation, execReq *pluginv1.StartOperationRequest) {
+	if op.ID == "" {
+		op.ID = uuid.NewString()
+	}
 	if op.Progress == nil {
-		op.Progress = initOpProgress(op.MachineIDs, execReq.GetDryRun())
-	} else {
+		op.Progress = map[string]any{}
+	}
+	if execReq != nil {
 		if _, ok := op.Progress["dry_run"]; !ok {
 			op.Progress["dry_run"] = execReq.GetDryRun()
 		}
@@ -318,9 +323,17 @@ func (h *OperationsHandler) dispatch(ctx context.Context, op *store.Operation, e
 			"subject": h.executorSubject,
 		}
 	}
+}
+
+func (h *OperationsHandler) dispatch(ctx context.Context, op *store.Operation, execReq *pluginv1.StartOperationRequest) (*store.Operation, error) {
+	h.prepareOperation(op, execReq)
 	if err := h.store.CreateOperation(ctx, op); err != nil {
 		return nil, toConnectErr(err)
 	}
+	return h.dispatchPersisted(ctx, op, execReq)
+}
+
+func (h *OperationsHandler) dispatchPersisted(ctx context.Context, op *store.Operation, execReq *pluginv1.StartOperationRequest) (*store.Operation, error) {
 	if h.executor != nil {
 		// Pass ONLY IDs and operational intent — NEVER secrets.Bundle or CA keys (S-0008 R3).
 		execReq.OperationId = op.ID
@@ -337,9 +350,13 @@ func (h *OperationsHandler) dispatch(ctx context.Context, op *store.Operation, e
 					cur.ErrorMessage = err.Error()
 					dryRun, _ := cur.Progress["dry_run"].(bool)
 					if !dryRun {
+						// Only release machines durably owned by this operation so a failed
+						// unrelated dispatch (e.g. UpgradeTalos) never clears another live apply.
+						opOwner := store.ApplyOwnerOperation(cur.ID)
 						for _, mID := range cur.MachineIDs {
-							if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" {
+							if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" && m.ApplyingOwner == opOwner {
 								m.SyncStatus = "apply_failed"
+								m.ApplyingOwner = ""
 								_ = tx.UpdateMachine(ctx, m)
 							}
 						}
@@ -374,17 +391,13 @@ func (h *OperationsHandler) ApplyMachineConfig(ctx context.Context, req *connect
 	if err != nil {
 		return nil, toConnectErr(err)
 	}
-	if !req.Msg.GetDryRun() {
-		m.DesiredConfigHash = res.DesiredConfigHash
-		m.SyncStatus = "applying"
-		_ = h.store.UpdateMachine(ctx, m)
-	}
 
 	mode := req.Msg.GetApplyMode()
 	if mode == "" {
 		mode = "AUTO"
 	}
 	op := &store.Operation{
+		ID:                uuid.NewString(),
 		Kind:              "APPLY_CONFIG",
 		ClusterID:         *m.ClusterID,
 		MachineIDs:        []string{m.ID},
@@ -392,7 +405,7 @@ func (h *OperationsHandler) ApplyMachineConfig(ctx context.Context, req *connect
 		ApplyMode:         mode,
 		Status:            "PENDING",
 	}
-	op, err = h.dispatch(ctx, op, &pluginv1.StartOperationRequest{
+	execReq := &pluginv1.StartOperationRequest{
 		Kind:                    "APPLY_CONFIG",
 		ClusterId:               *m.ClusterID,
 		MachineIds:              []string{m.ID},
@@ -401,7 +414,34 @@ func (h *OperationsHandler) ApplyMachineConfig(ctx context.Context, req *connect
 		TryTimeoutSeconds:       req.Msg.GetTryTimeoutSeconds(),
 		InsecureMaintenanceMode: req.Msg.GetInsecureMaintenanceMode(),
 		DryRun:                  req.Msg.GetDryRun(),
-	})
+	}
+	h.prepareOperation(op, execReq)
+
+	if !req.Msg.GetDryRun() {
+		// Atomically claim machine ownership and persist the Operation in one transaction so
+		// only this operation can release the claim and concurrent applies are rejected.
+		if err := h.store.WithTx(ctx, func(tx store.Store) error {
+			fresh, gErr := tx.GetMachine(ctx, m.ID)
+			if gErr != nil {
+				return gErr
+			}
+			if fresh.SyncStatus == "applying" {
+				return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %q is already applying", fresh.Name))
+			}
+			fresh.DesiredConfigHash = res.DesiredConfigHash
+			fresh.SyncStatus = "applying"
+			fresh.ApplyingOwner = store.ApplyOwnerOperation(op.ID)
+			if uErr := tx.UpdateMachine(ctx, fresh); uErr != nil {
+				return uErr
+			}
+			return tx.CreateOperation(ctx, op)
+		}); err != nil {
+			return nil, toConnectErr(err)
+		}
+		op, err = h.dispatchPersisted(ctx, op, execReq)
+	} else {
+		op, err = h.dispatch(ctx, op, execReq)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -899,13 +939,20 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 					if req.Msg.GetObservedSchematicId() != "" {
 						m.ObservedSchematicID = req.Msg.GetObservedSchematicId()
 					}
-					switch reportedStatus {
-					case "SUCCEEDED":
-						m.SyncStatus = "in_sync"
-					case "FAILED":
-						m.SyncStatus = "apply_failed"
-					case "RUNNING":
-						m.SyncStatus = "applying"
+					opOwner := store.ApplyOwnerOperation(op.ID)
+					otherOwnerActive := m.SyncStatus == "applying" && m.ApplyingOwner != "" && m.ApplyingOwner != opOwner
+					if !otherOwnerActive {
+						switch reportedStatus {
+						case "SUCCEEDED":
+							m.SyncStatus = "in_sync"
+							m.ApplyingOwner = ""
+						case "FAILED":
+							m.SyncStatus = "apply_failed"
+							m.ApplyingOwner = ""
+						case "RUNNING":
+							m.SyncStatus = "applying"
+							m.ApplyingOwner = opOwner
+						}
 					}
 					if err := tx.UpdateMachine(ctx, m); err != nil {
 						return err
@@ -1138,7 +1185,10 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 					lostReason = "local executor lost in-flight execution (process restarted)"
 				}
 			}
-		} else if op.ExternalExecutionID == "" {
+		} else if op.ExternalExecutionID == "" && isConfirmedMissingExecutionErr(err) {
+			// Only fail an unattached operation when the executor affirmatively confirms the
+			// execution does not exist (NotFound); transient timeouts/unavailable errors MUST
+			// leave live remote operations running so completion callbacks remain valid.
 			if h.localOpLeaseTimeout > 0 && time.Since(op.UpdatedAt) < h.localOpLeaseTimeout {
 				return op
 			}
@@ -1209,12 +1259,14 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 			}
 		}
 		dryRun, _ := cur.Progress["dry_run"].(bool)
-		// Dry-run operations never own machine sync_status; recovering an orphaned dry run
-		// MUST leave machine state untouched so a separate live apply is never disturbed.
+		// Dry-run operations never own machine sync_status, and only the operation durably
+		// recorded in Machine.ApplyingOwner may release a machine's "applying" claim.
 		if term == "FAILED" && !dryRun {
+			opOwner := store.ApplyOwnerOperation(cur.ID)
 			for _, mID := range cur.MachineIDs {
-				if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" {
+				if m, mErr := tx.GetMachine(ctx, mID); mErr == nil && m.SyncStatus == "applying" && m.ApplyingOwner == opOwner {
 					m.SyncStatus = "apply_failed"
+					m.ApplyingOwner = ""
 					_ = tx.UpdateMachine(ctx, m)
 				}
 			}
@@ -1358,6 +1410,13 @@ func (h *OperationsHandler) WatchOperation(ctx context.Context, req *connect.Req
 			}
 		}
 	}
+}
+
+func isConfirmedMissingExecutionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return connect.CodeOf(err) == connect.CodeNotFound || errors.Is(err, store.ErrNotFound)
 }
 
 func isTerminalStatus(status string) bool {

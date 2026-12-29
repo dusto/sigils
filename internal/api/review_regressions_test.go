@@ -26,12 +26,17 @@ import (
 
 type spyExecutor struct {
 	startCalls atomic.Int32
+	startErr   error
 	status     string
+	statusErr  error
 	errDetail  string
 }
 
 func (e *spyExecutor) StartOperation(_ context.Context, req *pluginv1.StartOperationRequest) (*pluginv1.StartOperationResponse, error) {
 	e.startCalls.Add(1)
+	if e.startErr != nil {
+		return nil, e.startErr
+	}
 	return &pluginv1.StartOperationResponse{
 		ExternalExecutionId: "exec-" + req.GetOperationId(),
 		ExternalRunId:       "run-1",
@@ -39,6 +44,9 @@ func (e *spyExecutor) StartOperation(_ context.Context, req *pluginv1.StartOpera
 }
 
 func (e *spyExecutor) GetOperationStatus(_ context.Context, req *pluginv1.GetOperationStatusRequest) (*pluginv1.OperationStatus, error) {
+	if e.statusErr != nil {
+		return nil, e.statusErr
+	}
 	st := e.status
 	if st == "" {
 		st = "RUNNING"
@@ -816,11 +824,6 @@ func TestGetOperationRecoversCrashedLocalExecutorUnknownStatus(t *testing.T) {
 	}
 	mID := mResp.Msg.GetMachine().GetId()
 
-	m, _ := st.GetMachine(ctx, mID)
-	m.SyncStatus = "applying"
-	if err := st.UpdateMachine(ctx, m); err != nil {
-		t.Fatalf("UpdateMachine applying: %v", err)
-	}
 	op := &store.Operation{
 		Kind:                "APPLY_CONFIG",
 		ClusterID:           cResp.Msg.GetCluster().GetId(),
@@ -830,6 +833,12 @@ func TestGetOperationRecoversCrashedLocalExecutorUnknownStatus(t *testing.T) {
 	}
 	if err := st.CreateOperation(ctx, op); err != nil {
 		t.Fatalf("CreateOperation: %v", err)
+	}
+	m, _ := st.GetMachine(ctx, mID)
+	m.SyncStatus = "applying"
+	m.ApplyingOwner = store.ApplyOwnerOperation(op.ID)
+	if err := st.UpdateMachine(ctx, m); err != nil {
+		t.Fatalf("UpdateMachine applying: %v", err)
 	}
 
 	// 1. Fresh heartbeat (within lease window): sibling server polling UNKNOWN MUST NOT fail the live local op!
@@ -853,14 +862,11 @@ func TestGetOperationRecoversCrashedLocalExecutorUnknownStatus(t *testing.T) {
 		t.Fatalf("expected expired local-* operation returning UNKNOWN to transition to FAILED, got %q", got.Msg.GetOperation().GetStatus())
 	}
 	afterM, _ := st.GetMachine(ctx, mID)
-	if afterM.SyncStatus != "apply_failed" {
-		t.Fatalf("expected machine released from applying to apply_failed, got %q", afterM.SyncStatus)
+	if afterM.SyncStatus != "apply_failed" || afterM.ApplyingOwner != "" {
+		t.Fatalf("expected machine released from applying to apply_failed with empty owner, got status=%q owner=%q", afterM.SyncStatus, afterM.ApplyingOwner)
 	}
 
 	// 3. Interrupted operation with empty ExternalExecutionID (PENDING) also recovers once lease expires.
-	m, _ = st.GetMachine(ctx, mID)
-	m.SyncStatus = "applying"
-	_ = st.UpdateMachine(ctx, m)
 	unattachedOp := &store.Operation{
 		Kind:       "APPLY_CONFIG",
 		ClusterID:  cResp.Msg.GetCluster().GetId(),
@@ -870,6 +876,10 @@ func TestGetOperationRecoversCrashedLocalExecutorUnknownStatus(t *testing.T) {
 	if err := st.CreateOperation(ctx, unattachedOp); err != nil {
 		t.Fatalf("CreateOperation unattached: %v", err)
 	}
+	m, _ = st.GetMachine(ctx, mID)
+	m.SyncStatus = "applying"
+	m.ApplyingOwner = store.ApplyOwnerOperation(unattachedOp.ID)
+	_ = st.UpdateMachine(ctx, m)
 	time.Sleep(50 * time.Millisecond)
 	gotUnattached, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: unattachedOp.ID}))
 	if err != nil {
@@ -879,13 +889,14 @@ func TestGetOperationRecoversCrashedLocalExecutorUnknownStatus(t *testing.T) {
 		t.Fatalf("expected expired unattached PENDING op to recover to FAILED, got %q", gotUnattached.Msg.GetOperation().GetStatus())
 	}
 	afterUnattached, _ := st.GetMachine(ctx, mID)
-	if afterUnattached.SyncStatus != "apply_failed" {
-		t.Fatalf("expected machine released to apply_failed after unattached op recovery, got %q", afterUnattached.SyncStatus)
+	if afterUnattached.SyncStatus != "apply_failed" || afterUnattached.ApplyingOwner != "" {
+		t.Fatalf("expected machine released to apply_failed after unattached op recovery, got status=%q owner=%q", afterUnattached.SyncStatus, afterUnattached.ApplyingOwner)
 	}
 
 	// 4. Recovering an orphaned dry-run operation MUST leave a separate live apply's "applying" status untouched!
 	m, _ = st.GetMachine(ctx, mID)
 	m.SyncStatus = "applying"
+	m.ApplyingOwner = store.ApplyOwnerReconcile("live-reconcile-claim")
 	_ = st.UpdateMachine(ctx, m)
 	dryOp := &store.Operation{
 		Kind:                "APPLY_CONFIG",
@@ -907,8 +918,129 @@ func TestGetOperationRecoversCrashedLocalExecutorUnknownStatus(t *testing.T) {
 		t.Fatalf("expected expired orphaned dry-run op to mark FAILED, got %q", gotDry.Msg.GetOperation().GetStatus())
 	}
 	afterDry, _ := st.GetMachine(ctx, mID)
-	if afterDry.SyncStatus != "applying" {
-		t.Fatalf("recovering orphaned dry-run mutated live applying machine to %q (must stay applying)", afterDry.SyncStatus)
+	if afterDry.SyncStatus != "applying" || afterDry.ApplyingOwner != store.ApplyOwnerReconcile("live-reconcile-claim") {
+		t.Fatalf("recovering orphaned dry-run mutated live applying machine: status=%q owner=%q", afterDry.SyncStatus, afterDry.ApplyingOwner)
+	}
+
+	// 5. Recovering an expired NON-dry-run operation OR failing an unrelated UpgradeTalos dispatch
+	// MUST NOT clear a machine currently owned by a newer live apply!
+	oldNonDryOp := &store.Operation{
+		Kind:                "APPLY_CONFIG",
+		ClusterID:           cResp.Msg.GetCluster().GetId(),
+		MachineIDs:          []string{mID},
+		Status:              "RUNNING",
+		ExternalExecutionID: "local-op-old-nondry",
+	}
+	if err := st.CreateOperation(ctx, oldNonDryOp); err != nil {
+		t.Fatalf("CreateOperation oldNonDryOp: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	gotOld, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: oldNonDryOp.ID}))
+	if err != nil {
+		t.Fatalf("GetOperation oldNonDryOp: %v", err)
+	}
+	if gotOld.Msg.GetOperation().GetStatus() != "FAILED" {
+		t.Fatalf("expected expired older non-dry-run op marked FAILED, got %q", gotOld.Msg.GetOperation().GetStatus())
+	}
+	afterOld, _ := st.GetMachine(ctx, mID)
+	if afterOld.SyncStatus != "applying" || afterOld.ApplyingOwner != store.ApplyOwnerReconcile("live-reconcile-claim") {
+		t.Fatalf("expired older non-dry-run op stole newer apply claim! status=%q owner=%q", afterOld.SyncStatus, afterOld.ApplyingOwner)
+	}
+
+	// Failing an unrelated UpgradeTalos StartOperation dispatch MUST NOT clear the live apply claim!
+	exec.startErr = connect.NewError(connect.CodeUnavailable, context.DeadlineExceeded)
+	if _, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
+		ClusterId:          cResp.Msg.GetCluster().GetId(),
+		TargetTalosVersion: "v1.15.0",
+	})); err == nil {
+		t.Fatalf("expected UpgradeTalos to fail when StartOperation errors")
+	}
+	exec.startErr = nil
+	afterUpgFail, _ := st.GetMachine(ctx, mID)
+	if afterUpgFail.SyncStatus != "applying" || afterUpgFail.ApplyingOwner != store.ApplyOwnerReconcile("live-reconcile-claim") {
+		t.Fatalf("failed unrelated UpgradeTalos dispatch cleared live apply claim! status=%q owner=%q", afterUpgFail.SyncStatus, afterUpgFail.ApplyingOwner)
+	}
+}
+
+func TestTransientRemotePollingErrorDoesNotFailUnattachedLiveUpgrade(t *testing.T) {
+	ctx := context.Background()
+	exec := &spyExecutor{statusErr: connect.NewError(connect.CodeDeadlineExceeded, context.DeadlineExceeded)}
+	st, _, srv, svcs := newTestControlPlane(t, exec)
+	svcs.Operations.SetRemoteExecutor(true)
+	svcs.Operations.SetLocalOpLeaseTimeout(30 * time.Millisecond)
+
+	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+	cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "remote-transient",
+		Endpoint:          "https://remote-transient.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.32.0",
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	cID := cResp.Msg.GetCluster().GetId()
+
+	// Simulate an upgrade interrupted after CreateOperation before AttachOperationExecution
+	// while the remote workflow actually started and is running.
+	liveOp := &store.Operation{
+		Kind:          "UPGRADE_KUBERNETES",
+		ClusterID:     cID,
+		TargetVersion: "v1.33.0",
+		Status:        "PENDING",
+		Progress: map[string]any{
+			"dry_run":          false,
+			"previous_version": "v1.32.0",
+		},
+	}
+	if err := st.CreateOperation(ctx, liveOp); err != nil {
+		t.Fatalf("CreateOperation liveOp: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	// 1. Transient polling timeout after lease expiry MUST NOT mark the live upgrade FAILED!
+	gotTimeout, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: liveOp.ID}))
+	if err != nil {
+		t.Fatalf("GetOperation during transient timeout: %v", err)
+	}
+	if gotTimeout.Msg.GetOperation().GetStatus() != "PENDING" {
+		t.Fatalf("transient remote polling timeout permanently failed live upgrade: got %q", gotTimeout.Msg.GetOperation().GetStatus())
+	}
+
+	// 2. Subsequent successful completion callback MUST be accepted and finalize cluster version!
+	if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+		OperationId:        liveOp.ID,
+		Status:             "SUCCEEDED",
+		Step:               "upgrade_k8s",
+		ObservedK8SVersion: "v1.33.0",
+	})); err != nil {
+		t.Fatalf("completion callback after transient polling timeout was rejected: %v", err)
+	}
+	gotCluster, _ := clusters.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: cID}))
+	if gotCluster.Msg.GetCluster().GetKubernetesVersion() != "v1.33.0" {
+		t.Fatalf("expected cluster kubernetes_version v1.33.0 after callback, got %q", gotCluster.Msg.GetCluster().GetKubernetesVersion())
+	}
+
+	// 3. Conversely, a CONFIRMED missing execution (CodeNotFound) after lease expiry DOES recover to FAILED.
+	missingOp := &store.Operation{
+		Kind:          "UPGRADE_KUBERNETES",
+		ClusterID:     cID,
+		TargetVersion: "v1.34.0",
+		Status:        "PENDING",
+	}
+	if err := st.CreateOperation(ctx, missingOp); err != nil {
+		t.Fatalf("CreateOperation missingOp: %v", err)
+	}
+	exec.statusErr = connect.NewError(connect.CodeNotFound, store.ErrNotFound)
+	time.Sleep(50 * time.Millisecond)
+	gotMissing, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: missingOp.ID}))
+	if err != nil {
+		t.Fatalf("GetOperation confirmed missing: %v", err)
+	}
+	if gotMissing.Msg.GetOperation().GetStatus() != "FAILED" {
+		t.Fatalf("expected confirmed NotFound unattached op to recover to FAILED, got %q", gotMissing.Msg.GetOperation().GetStatus())
 	}
 }
 
