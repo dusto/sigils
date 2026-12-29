@@ -332,45 +332,70 @@ func TestFlexibleAuthOIDCExtAuthzMTLSServiceTokensRBACCredentialsAndAudit(t *tes
 		t.Fatalf("UpsertClusterPolicy: %v", err)
 	}
 
-	// 3b. Escalated group (system:masters) on clusterID must STILL be denied.
-	if _, err := credClient.MintKubeconfig(ctx, wMintDenied); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied for unapproved group system:masters, got %v", err)
-	}
-
-	// 3c. Cross-cluster mint on clusterB must be denied.
-	wCrossCluster := connect.NewRequest(&sigilsv1.MintKubeconfigRequest{
-		ClusterId: clusterBID,
-		Groups:    []string{"sigils:drainer"},
-		Ttl:       durationpb.New(5 * time.Minute),
+	// 3b-3e. Executor-worker MintKubeconfig policy matrix.
+	t.Run("executor-worker MintKubeconfig policy matrix", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			clusterID    string
+			groups       []string
+			ttl          time.Duration
+			wantCode     connect.Code
+			wantContains string
+		}{
+			{
+				name:      "escalated group system:masters denied",
+				clusterID: clusterID,
+				groups:    []string{"system:masters"},
+				ttl:       5 * time.Minute,
+				wantCode:  connect.CodePermissionDenied,
+			},
+			{
+				name:      "cross-cluster mint on unauthorized cluster denied",
+				clusterID: clusterBID,
+				groups:    []string{"sigils:drainer"},
+				ttl:       5 * time.Minute,
+				wantCode:  connect.CodePermissionDenied,
+			},
+			{
+				name:      "TTL exceeding 5m executor cap denied",
+				clusterID: clusterID,
+				groups:    []string{"sigils:drainer"},
+				ttl:       6 * time.Minute,
+				wantCode:  connect.CodePermissionDenied,
+			},
+			{
+				name:         "approved group within 5m cap succeeds",
+				clusterID:    clusterID,
+				groups:       []string{"sigils:drainer"},
+				ttl:          5 * time.Minute,
+				wantContains: "ExecCredential",
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				req := connect.NewRequest(&sigilsv1.MintKubeconfigRequest{
+					ClusterId: tc.clusterID,
+					Groups:    tc.groups,
+					Ttl:       durationpb.New(tc.ttl),
+					Format:    sigilsv1.KubeconfigFormat_KUBECONFIG_FORMAT_EXEC_CREDENTIAL,
+				})
+				req.Header().Set("X-Test-Peer", "worker")
+				resp, err := credClient.MintKubeconfig(ctx, req)
+				if tc.wantCode != 0 {
+					if connect.CodeOf(err) != tc.wantCode {
+						t.Fatalf("MintKubeconfig code=%v (err=%v), want %v", connect.CodeOf(err), err, tc.wantCode)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("MintKubeconfig unexpected error: %v", err)
+				}
+				if tc.wantContains != "" && !strings.Contains(string(resp.Msg.GetData()), tc.wantContains) {
+					t.Fatalf("expected output to contain %q", tc.wantContains)
+				}
+			})
+		}
 	})
-	wCrossCluster.Header().Set("X-Test-Peer", "worker")
-	if _, err := credClient.MintKubeconfig(ctx, wCrossCluster); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied for cross-cluster executor mint, got %v", err)
-	}
-
-	// 3d. Exceeding 5m executor cap even though policy allows 600s must be denied.
-	wOverTTL := connect.NewRequest(&sigilsv1.MintKubeconfigRequest{
-		ClusterId: clusterID,
-		Groups:    []string{"sigils:drainer"},
-		Ttl:       durationpb.New(6 * time.Minute),
-	})
-	wOverTTL.Header().Set("X-Test-Peer", "worker")
-	if _, err := credClient.MintKubeconfig(ctx, wOverTTL); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied when executor-worker exceeds 5m cap, got %v", err)
-	}
-
-	// 3e. Approved group & 5m TTL on clusterID succeeds.
-	wMintReq := connect.NewRequest(&sigilsv1.MintKubeconfigRequest{
-		ClusterId: clusterID,
-		Groups:    []string{"sigils:drainer"},
-		Ttl:       durationpb.New(5 * time.Minute),
-		Format:    sigilsv1.KubeconfigFormat_KUBECONFIG_FORMAT_EXEC_CREDENTIAL,
-	})
-	wMintReq.Header().Set("X-Test-Peer", "worker")
-	wMintResp, err := credClient.MintKubeconfig(ctx, wMintReq)
-	if err != nil || !strings.Contains(string(wMintResp.Msg.GetData()), "ExecCredential") {
-		t.Fatalf("executor-worker 5m MintKubeconfig failed: err=%v", err)
-	}
 
 	// 3f. Denied DeleteCluster with CodePermissionDenied.
 	wDelReq := connect.NewRequest(&sigilsv1.DeleteClusterRequest{Id: clusterID})
@@ -400,20 +425,6 @@ func TestFlexibleAuthOIDCExtAuthzMTLSServiceTokensRBACCredentialsAndAudit(t *tes
 	if err != nil {
 		t.Fatalf("UpsertMachine w-01: %v", err)
 	}
-
-	// Viewer gets redacted control-plane YAML (zero CA private keys).
-	vRender := connect.NewRequest(&sigilsv1.RenderMachineConfigRequest{MachineId: cpResp.Msg.GetMachine().GetId()})
-	vRender.Header().Set("X-Test-Peer", "envoy")
-	vRender.Header().Set("X-Internal-JWT", devInternalJWT)
-	vRenderResp, err := configClient.RenderMachineConfig(ctx, vRender)
-	if err != nil {
-		t.Fatalf("viewer RenderMachineConfig cp-01 failed: %v", err)
-	}
-	if talos.ContainsIssuingPrivateKeys(vRenderResp.Msg.GetYaml()) || strings.Contains(string(vRenderResp.Msg.GetYaml()), "PRIVATE KEY") {
-		t.Fatalf("viewer received unredacted CA private key in RenderMachineConfig!")
-	}
-
-	// Viewer calling RenderPoolConfig on a control-plane pool MUST also receive redacted YAML (zero CA private keys).
 	cpPoolReq := connect.NewRequest(&sigilsv1.CreatePoolRequest{
 		Name:      "prod-cp-pool",
 		ClusterId: clusterID,
@@ -424,43 +435,101 @@ func TestFlexibleAuthOIDCExtAuthzMTLSServiceTokensRBACCredentialsAndAudit(t *tes
 	if err != nil {
 		t.Fatalf("CreatePool cp: %v", err)
 	}
-	vPoolRender := connect.NewRequest(&sigilsv1.RenderPoolConfigRequest{PoolId: cpPoolResp.Msg.GetPool().GetId()})
-	vPoolRender.Header().Set("X-Test-Peer", "envoy")
-	vPoolRender.Header().Set("X-Internal-JWT", devInternalJWT)
-	vPoolResp, err := poolClient.RenderPoolConfig(ctx, vPoolRender)
-	if err != nil {
-		t.Fatalf("viewer RenderPoolConfig on controlplane pool failed: %v", err)
-	}
-	if talos.ContainsIssuingPrivateKeys(vPoolResp.Msg.GetYaml()) || strings.Contains(string(vPoolResp.Msg.GetYaml()), "PRIVATE KEY") {
-		t.Fatalf("viewer received unredacted CA private key via RenderPoolConfig!")
-	}
-	if !strings.Contains(string(vPoolResp.Msg.GetYaml()), "<REDACTED>") {
-		t.Fatalf("expected <REDACTED> markers in viewer RenderPoolConfig output")
-	}
-	// External executor-worker MUST be denied RenderPoolConfig on controlplane pool.
-	exPoolRender := connect.NewRequest(&sigilsv1.RenderPoolConfigRequest{PoolId: cpPoolResp.Msg.GetPool().GetId()})
-	exPoolRender.Header().Set("X-Test-Peer", "worker")
-	if _, err := poolClient.RenderPoolConfig(ctx, exPoolRender); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied for executor-worker RenderPoolConfig on controlplane pool, got %v", err)
-	}
 
-	// External executor-worker MUST be denied RenderMachineConfig for control-plane machines (S-0008 R3).
-	exCPRender := connect.NewRequest(&sigilsv1.RenderMachineConfigRequest{MachineId: cpResp.Msg.GetMachine().GetId()})
-	exCPRender.Header().Set("X-Test-Peer", "worker")
-	if _, err := configClient.RenderMachineConfig(ctx, exCPRender); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied for executor-worker RenderMachineConfig on controlplane, got %v", err)
-	}
-
-	// External executor-worker with cluster grant may render worker configs (which contain zero issuing CA private keys).
-	exWRender := connect.NewRequest(&sigilsv1.RenderMachineConfigRequest{MachineId: workerMResp.Msg.GetMachine().GetId()})
-	exWRender.Header().Set("X-Test-Peer", "worker")
-	exWResp, err := configClient.RenderMachineConfig(ctx, exWRender)
-	if err != nil {
-		t.Fatalf("executor-worker RenderMachineConfig on worker failed: %v", err)
-	}
-	if talos.ContainsIssuingPrivateKeys(exWResp.Msg.GetYaml()) {
-		t.Fatalf("worker config returned to executor-worker contained issuing CA private key!")
-	}
+	t.Run("config rendering redaction and isolation matrix", func(t *testing.T) {
+		tests := []struct {
+			name            string
+			invoke          func() ([]byte, error)
+			wantCode        connect.Code
+			wantRedactedTag bool
+		}{
+			{
+				name: "viewer RenderMachineConfig on controlplane returns redacted YAML",
+				invoke: func() ([]byte, error) {
+					req := connect.NewRequest(&sigilsv1.RenderMachineConfigRequest{MachineId: cpResp.Msg.GetMachine().GetId()})
+					req.Header().Set("X-Test-Peer", "envoy")
+					req.Header().Set("X-Internal-JWT", devInternalJWT)
+					resp, err := configClient.RenderMachineConfig(ctx, req)
+					if err != nil {
+						return nil, err
+					}
+					return resp.Msg.GetYaml(), nil
+				},
+			},
+			{
+				name: "viewer RenderPoolConfig on controlplane pool returns redacted YAML",
+				invoke: func() ([]byte, error) {
+					req := connect.NewRequest(&sigilsv1.RenderPoolConfigRequest{PoolId: cpPoolResp.Msg.GetPool().GetId()})
+					req.Header().Set("X-Test-Peer", "envoy")
+					req.Header().Set("X-Internal-JWT", devInternalJWT)
+					resp, err := poolClient.RenderPoolConfig(ctx, req)
+					if err != nil {
+						return nil, err
+					}
+					return resp.Msg.GetYaml(), nil
+				},
+				wantRedactedTag: true,
+			},
+			{
+				name: "executor-worker denied RenderPoolConfig on controlplane pool",
+				invoke: func() ([]byte, error) {
+					req := connect.NewRequest(&sigilsv1.RenderPoolConfigRequest{PoolId: cpPoolResp.Msg.GetPool().GetId()})
+					req.Header().Set("X-Test-Peer", "worker")
+					resp, err := poolClient.RenderPoolConfig(ctx, req)
+					if err != nil {
+						return nil, err
+					}
+					return resp.Msg.GetYaml(), nil
+				},
+				wantCode: connect.CodePermissionDenied,
+			},
+			{
+				name: "executor-worker denied RenderMachineConfig on controlplane machine",
+				invoke: func() ([]byte, error) {
+					req := connect.NewRequest(&sigilsv1.RenderMachineConfigRequest{MachineId: cpResp.Msg.GetMachine().GetId()})
+					req.Header().Set("X-Test-Peer", "worker")
+					resp, err := configClient.RenderMachineConfig(ctx, req)
+					if err != nil {
+						return nil, err
+					}
+					return resp.Msg.GetYaml(), nil
+				},
+				wantCode: connect.CodePermissionDenied,
+			},
+			{
+				name: "executor-worker allowed RenderMachineConfig on worker without CA keys",
+				invoke: func() ([]byte, error) {
+					req := connect.NewRequest(&sigilsv1.RenderMachineConfigRequest{MachineId: workerMResp.Msg.GetMachine().GetId()})
+					req.Header().Set("X-Test-Peer", "worker")
+					resp, err := configClient.RenderMachineConfig(ctx, req)
+					if err != nil {
+						return nil, err
+					}
+					return resp.Msg.GetYaml(), nil
+				},
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				yamlBytes, err := tc.invoke()
+				if tc.wantCode != 0 {
+					if connect.CodeOf(err) != tc.wantCode {
+						t.Fatalf("code=%v (err=%v), want %v", connect.CodeOf(err), err, tc.wantCode)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if talos.ContainsIssuingPrivateKeys(yamlBytes) || strings.Contains(string(yamlBytes), "PRIVATE KEY") {
+					t.Fatalf("rendered YAML leaked issuing CA private key")
+				}
+				if tc.wantRedactedTag && !strings.Contains(string(yamlBytes), "<REDACTED>") {
+					t.Fatalf("expected <REDACTED> markers in rendered YAML")
+				}
+			})
+		}
+	})
 
 	// --- Test 3h: Progress callbacks MUST bind BOTH assigned executor identity AND cluster scope ---
 	opInScope := &store.Operation{
@@ -521,55 +590,6 @@ func TestFlexibleAuthOIDCExtAuthzMTLSServiceTokensRBACCredentialsAndAudit(t *tes
 	if err := st.CreateOperation(ctx, opCrossMove); err != nil {
 		t.Fatalf("CreateOperation opCrossMove: %v", err)
 	}
-
-	// Second distinct worker principal (temporal-worker-2) with IDENTICAL cluster grants MUST be
-	// denied reporting progress or reading an operation assigned to temporal-worker!
-	wrongOwnerProg := connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-		OperationId: opInScope.ID,
-		MachineId:   workerMResp.Msg.GetMachine().GetId(),
-		Status:      "RUNNING",
-		Step:        "apply_config",
-	})
-	wrongOwnerProg.Header().Set("X-Test-Peer", "worker2")
-	if _, err := opsClient.ReportOperationProgress(ctx, wrongOwnerProg); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied when temporal-worker-2 reports on temporal-worker's operation, got %v", err)
-	}
-	wrongOwnerGet := connect.NewRequest(&sigilsv1.GetOperationRequest{Id: opInScope.ID})
-	wrongOwnerGet.Header().Set("X-Test-Peer", "worker2")
-	if _, err := opsClient.GetOperation(ctx, wrongOwnerGet); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied when temporal-worker-2 reads temporal-worker's operation, got %v", err)
-	}
-
-	// Same subject ("temporal-worker") + identical cluster grants from a DIFFERENT trusted issuer
-	// (service token issuer "sigils:service_token" vs assigned "sigils:mtls") MUST be denied!
-	sameSubTokReq := connect.NewRequest(&sigilsv1.CreateServiceTokenRequest{
-		Name:    "worker-alt-issuer",
-		Subject: "temporal-worker",
-		Groups:  []string{"executor-worker"},
-		Roles:   []string{"executor-worker"},
-	})
-	sameSubTokReq.Header().Set("Authorization", "Bearer "+adminJWT)
-	sameSubTokResp, err := authClient.CreateServiceToken(ctx, sameSubTokReq)
-	if err != nil {
-		t.Fatalf("CreateServiceToken same-subject alt-issuer: %v", err)
-	}
-	sameSubDiffIssuerProg := connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-		OperationId: opInScope.ID,
-		MachineId:   workerMResp.Msg.GetMachine().GetId(),
-		Status:      "RUNNING",
-		Step:        "apply_config",
-	})
-	sameSubDiffIssuerProg.Header().Set("Authorization", "Bearer "+sameSubTokResp.Msg.GetRawToken())
-	if _, err := opsClient.ReportOperationProgress(ctx, sameSubDiffIssuerProg); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied for same-subject different-issuer callback, got %v", err)
-	}
-	sameSubDiffIssuerGet := connect.NewRequest(&sigilsv1.GetOperationRequest{Id: opInScope.ID})
-	sameSubDiffIssuerGet.Header().Set("Authorization", "Bearer "+sameSubTokResp.Msg.GetRawToken())
-	if _, err := opsClient.GetOperation(ctx, sameSubDiffIssuerGet); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied for same-subject different-issuer GetOperation, got %v", err)
-	}
-
-	// Operation with missing assigned issuer (subject-only) MUST fail closed.
 	opMissingIssuer := &store.Operation{
 		Kind:       "APPLY_CONFIG",
 		ClusterID:  clusterID,
@@ -584,64 +604,130 @@ func TestFlexibleAuthOIDCExtAuthzMTLSServiceTokensRBACCredentialsAndAudit(t *tes
 	if err := st.CreateOperation(ctx, opMissingIssuer); err != nil {
 		t.Fatalf("CreateOperation opMissingIssuer: %v", err)
 	}
-	missingIssuerProg := connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-		OperationId: opMissingIssuer.ID,
-		MachineId:   workerMResp.Msg.GetMachine().GetId(),
-		Status:      "RUNNING",
-		Step:        "apply_config",
-	})
-	missingIssuerProg.Header().Set("X-Test-Peer", "worker")
-	if _, err := opsClient.ReportOperationProgress(ctx, missingIssuerProg); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied when assigned_executor lacks issuer, got %v", err)
-	}
 
-	// Unassigned operation MUST fail closed for executor-worker progress reports.
-	unassignedProg := connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-		OperationId: opUnassigned.ID,
-		MachineId:   workerMResp.Msg.GetMachine().GetId(),
-		Status:      "RUNNING",
-		Step:        "apply_config",
+	sameSubTokReq := connect.NewRequest(&sigilsv1.CreateServiceTokenRequest{
+		Name:    "worker-alt-issuer",
+		Subject: "temporal-worker",
+		Groups:  []string{"executor-worker"},
+		Roles:   []string{"executor-worker"},
 	})
-	unassignedProg.Header().Set("X-Test-Peer", "worker")
-	if _, err := opsClient.ReportOperationProgress(ctx, unassignedProg); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied for unassigned operation progress callback, got %v", err)
+	sameSubTokReq.Header().Set("Authorization", "Bearer "+adminJWT)
+	sameSubTokResp, err := authClient.CreateServiceToken(ctx, sameSubTokReq)
+	if err != nil {
+		t.Fatalf("CreateServiceToken same-subject alt-issuer: %v", err)
 	}
+	altIssuerBearer := "Bearer " + sameSubTokResp.Msg.GetRawToken()
 
-	// Assigned worker (temporal-worker) scoped to clusterID may report progress on opInScope.
-	okProg := connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-		OperationId: opInScope.ID,
-		MachineId:   workerMResp.Msg.GetMachine().GetId(),
-		Status:      "RUNNING",
-		Step:        "apply_config",
-	})
-	okProg.Header().Set("X-Test-Peer", "worker")
-	if _, err := opsClient.ReportOperationProgress(ctx, okProg); err != nil {
-		t.Fatalf("expected assigned executor-worker progress callback on authorized cluster to succeed, got %v", err)
-	}
+	t.Run("executor-worker operation callback and read binding matrix", func(t *testing.T) {
+		workerMID := workerMResp.Msg.GetMachine().GetId()
+		tests := []struct {
+			name     string
+			opID     string
+			step     string
+			status   string
+			peer     string
+			authHdr  string
+			checkGet bool
+			wantCode connect.Code
+		}{
+			{
+				name:     "different worker subject denied even with identical cluster grant",
+				opID:     opInScope.ID,
+				step:     "apply_config",
+				status:   "RUNNING",
+				peer:     "worker2",
+				checkGet: true,
+				wantCode: connect.CodePermissionDenied,
+			},
+			{
+				name:     "same subject from different issuer denied",
+				opID:     opInScope.ID,
+				step:     "apply_config",
+				status:   "RUNNING",
+				authHdr:  altIssuerBearer,
+				checkGet: true,
+				wantCode: connect.CodePermissionDenied,
+			},
+			{
+				name:     "assigned_executor missing issuer fails closed",
+				opID:     opMissingIssuer.ID,
+				step:     "apply_config",
+				status:   "RUNNING",
+				peer:     "worker",
+				wantCode: connect.CodePermissionDenied,
+			},
+			{
+				name:     "unassigned operation fails closed",
+				opID:     opUnassigned.ID,
+				step:     "apply_config",
+				status:   "RUNNING",
+				peer:     "worker",
+				wantCode: connect.CodePermissionDenied,
+			},
+			{
+				name:     "assigned worker on authorized cluster succeeds",
+				opID:     opInScope.ID,
+				step:     "apply_config",
+				status:   "RUNNING",
+				peer:     "worker",
+				wantCode: 0,
+			},
+			{
+				name:     "assigned worker on out-of-scope cluster denied",
+				opID:     opOutOfScope.ID,
+				step:     "apply_config",
+				status:   "SUCCEEDED",
+				peer:     "worker",
+				wantCode: connect.CodePermissionDenied,
+			},
+			{
+				name:     "cross-cluster MOVE_MACHINE maintenance_ready denied when target cluster unauthorized",
+				opID:     opCrossMove.ID,
+				step:     "maintenance_ready",
+				status:   "RUNNING",
+				peer:     "worker",
+				wantCode: connect.CodePermissionDenied,
+			},
+		}
 
-	// Assigned worker MUST STILL be denied reporting progress on clusterBID (out of cluster scope).
-	deniedProg := connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-		OperationId: opOutOfScope.ID,
-		MachineId:   workerMResp.Msg.GetMachine().GetId(),
-		Status:      "SUCCEEDED",
-		Step:        "apply_config",
-	})
-	deniedProg.Header().Set("X-Test-Peer", "worker")
-	if _, err := opsClient.ReportOperationProgress(ctx, deniedProg); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied for out-of-scope worker progress callback, got %v", err)
-	}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				progReq := connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+					OperationId: tc.opID,
+					MachineId:   workerMID,
+					Status:      tc.status,
+					Step:        tc.step,
+				})
+				if tc.peer != "" {
+					progReq.Header().Set("X-Test-Peer", tc.peer)
+				}
+				if tc.authHdr != "" {
+					progReq.Header().Set("Authorization", tc.authHdr)
+				}
+				_, err := opsClient.ReportOperationProgress(ctx, progReq)
+				if tc.wantCode != 0 {
+					if connect.CodeOf(err) != tc.wantCode {
+						t.Fatalf("ReportOperationProgress code=%v (err=%v), want %v", connect.CodeOf(err), err, tc.wantCode)
+					}
+				} else if err != nil {
+					t.Fatalf("ReportOperationProgress unexpected error: %v", err)
+				}
 
-	// Assigned worker scoped only to source clusterID MUST be denied reporting maintenance_ready on a move to clusterBID!
-	deniedMoveProg := connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-		OperationId: opCrossMove.ID,
-		MachineId:   workerMResp.Msg.GetMachine().GetId(),
-		Status:      "RUNNING",
-		Step:        "maintenance_ready",
+				if tc.checkGet {
+					getReq := connect.NewRequest(&sigilsv1.GetOperationRequest{Id: tc.opID})
+					if tc.peer != "" {
+						getReq.Header().Set("X-Test-Peer", tc.peer)
+					}
+					if tc.authHdr != "" {
+						getReq.Header().Set("Authorization", tc.authHdr)
+					}
+					if _, err := opsClient.GetOperation(ctx, getReq); connect.CodeOf(err) != tc.wantCode {
+						t.Fatalf("GetOperation code=%v (err=%v), want %v", connect.CodeOf(err), err, tc.wantCode)
+					}
+				}
+			})
+		}
 	})
-	deniedMoveProg.Header().Set("X-Test-Peer", "worker")
-	if _, err := opsClient.ReportOperationProgress(ctx, deniedMoveProg); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied for cross-cluster MOVE_MACHINE maintenance_ready callback, got %v", err)
-	}
 
 	// Direct unauthenticated call to CredentialHandler without interceptor MUST fail closed.
 	directCredHandler := api.NewCredentialHandler(st, km, nil, authz, authCfg.DefaultKubeconfigAuth)
