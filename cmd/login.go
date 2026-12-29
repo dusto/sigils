@@ -13,8 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os/exec"
-	"runtime"
 	"strings"
 	"time"
 
@@ -475,21 +473,4 @@ func postTokenFormAllowPending(ctx context.Context, hc *http.Client, tokenEndpoi
 		return nil, fmt.Errorf("OIDC token endpoint returned HTTP %d: %s", resp.StatusCode, tok.Error)
 	}
 	return &tok, nil
-}
-
-func openBrowser(targetURL string) error {
-	var name string
-	var args []string
-	switch runtime.GOOS {
-	case "darwin":
-		name = "open"
-		args = []string{targetURL}
-	case "windows":
-		name = "rundll32"
-		args = []string{"url.dll,FileProtocolHandler", targetURL}
-	default:
-		name = "xdg-open"
-		args = []string{targetURL}
-	}
-	return exec.Command(name, args...).Start()
 }
