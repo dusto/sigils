@@ -84,39 +84,104 @@ func TestTopologyAutoVivifyAndPropagation(t *testing.T) {
 
 func TestEffectiveLabelPrecedence(t *testing.T) {
 	ctx := context.Background()
-	s := newTestStore(t)
 
-	site := &store.TopologyNode{Kind: "site", Name: "dc1", Labels: map[string]string{"env": "topo", "tier": "site"}}
-	_ = s.CreateTopologyNode(ctx, site)
-	sec := &store.TopologyNode{Kind: "group", Name: "gpu-group", Labels: map[string]string{"tier": "secondary", "gpu": "true"}}
-	_ = s.CreateTopologyNode(ctx, sec)
-	pool := &store.MachinePool{Name: "workers", Labels: map[string]string{"tier": "pool", "pool_only": "yes"}}
-	_ = s.CreateMachinePool(ctx, pool)
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, s store.Store) *store.Machine
+		want  map[string]string
+	}{
+		{
+			name: "manual beats auto beats pool beats secondary beats primary topology",
+			setup: func(t *testing.T, s store.Store) *store.Machine {
+				t.Helper()
+				site := &store.TopologyNode{Kind: "site", Name: "dc1", Labels: map[string]string{"env": "topo", "tier": "site", "site_only": "dc1"}}
+				if err := s.CreateTopologyNode(ctx, site); err != nil {
+					t.Fatalf("CreateTopologyNode site: %v", err)
+				}
+				rack := &store.TopologyNode{Kind: "rack", Name: "r1", ParentID: &site.ID, Labels: map[string]string{"tier": "rack", "rack_only": "r1"}}
+				if err := s.CreateTopologyNode(ctx, rack); err != nil {
+					t.Fatalf("CreateTopologyNode rack: %v", err)
+				}
+				secLow := &store.TopologyNode{Kind: "group", Name: "grp-low", Labels: map[string]string{"tier": "sec-low", "sec_order": "low", "gpu": "true"}}
+				if err := s.CreateTopologyNode(ctx, secLow); err != nil {
+					t.Fatalf("CreateTopologyNode secLow: %v", err)
+				}
+				secHigh := &store.TopologyNode{Kind: "group", Name: "grp-high", Labels: map[string]string{"sec_order": "high"}}
+				if err := s.CreateTopologyNode(ctx, secHigh); err != nil {
+					t.Fatalf("CreateTopologyNode secHigh: %v", err)
+				}
+				pool := &store.MachinePool{Name: "workers", Labels: map[string]string{"tier": "pool", "pool_only": "yes", "auto_vs_pool": "pool"}}
+				if err := s.CreateMachinePool(ctx, pool); err != nil {
+					t.Fatalf("CreateMachinePool: %v", err)
+				}
+				m := &store.Machine{
+					Name:           "m1",
+					TopologyNodeID: &rack.ID,
+					PoolID:         &pool.ID,
+					SecondaryLinks: []store.MachineTopologyLink{
+						{TopologyNodeID: secHigh.ID, Priority: 20},
+						{TopologyNodeID: secLow.ID, Priority: 10},
+					},
+					AutoLabels:   map[string]string{"env": "auto", "auto_key": "1", "auto_vs_pool": "auto"},
+					ManualLabels: map[string]string{"env": "prod"},
+				}
+				if err := s.CreateMachine(ctx, m); err != nil {
+					t.Fatalf("CreateMachine: %v", err)
+				}
+				return m
+			},
+			want: map[string]string{
+				"env":          "prod",
+				"tier":         "pool",
+				"sec_order":    "high",
+				"auto_vs_pool": "auto",
+				"site_only":    "dc1",
+				"rack_only":    "r1",
+				"gpu":          "true",
+				"pool_only":    "yes",
+				"auto_key":     "1",
+			},
+		},
+		{
+			name: "leaf topology overrides parent ancestor without pool or manual labels",
+			setup: func(t *testing.T, s store.Store) *store.Machine {
+				t.Helper()
+				site := &store.TopologyNode{Kind: "site", Name: "dc1", Labels: map[string]string{"zone": "dc1", "shared": "site"}}
+				if err := s.CreateTopologyNode(ctx, site); err != nil {
+					t.Fatalf("CreateTopologyNode site: %v", err)
+				}
+				cab := &store.TopologyNode{Kind: "cabinet", Name: "cab1", ParentID: &site.ID, Labels: map[string]string{"shared": "cab1"}}
+				if err := s.CreateTopologyNode(ctx, cab); err != nil {
+					t.Fatalf("CreateTopologyNode cab: %v", err)
+				}
+				m := &store.Machine{Name: "m2", TopologyNodeID: &cab.ID}
+				if err := s.CreateMachine(ctx, m); err != nil {
+					t.Fatalf("CreateMachine: %v", err)
+				}
+				return m
+			},
+			want: map[string]string{
+				"zone":   "dc1",
+				"shared": "cab1",
+			},
+		},
+	}
 
-	m := &store.Machine{
-		Name:           "m1",
-		TopologyNodeID: &site.ID,
-		PoolID:         &pool.ID,
-		SecondaryLinks: []store.MachineTopologyLink{{TopologyNodeID: sec.ID, Priority: 10}},
-		AutoLabels:     map[string]string{"env": "auto", "auto_key": "1"},
-		ManualLabels:   map[string]string{"env": "prod"},
-	}
-	if err := s.CreateMachine(ctx, m); err != nil {
-		t.Fatalf("CreateMachine: %v", err)
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStore(t)
+			m := tc.setup(t, s)
 
-	eff, err := ComputeEffectiveLabels(ctx, s, m)
-	if err != nil {
-		t.Fatalf("ComputeEffectiveLabels: %v", err)
-	}
-	if eff["env"] != "prod" {
-		t.Fatalf("expected manual label env=prod to win, got %q", eff["env"])
-	}
-	if eff["tier"] != "pool" {
-		t.Fatalf("expected pool label tier=pool above secondary/site, got %q", eff["tier"])
-	}
-	if eff["gpu"] != "true" || eff["pool_only"] != "yes" || eff["auto_key"] != "1" {
-		t.Fatalf("missing inherited labels: %+v", eff)
+			eff, err := ComputeEffectiveLabels(ctx, s, m)
+			if err != nil {
+				t.Fatalf("ComputeEffectiveLabels: %v", err)
+			}
+			for k, wantV := range tc.want {
+				if eff[k] != wantV {
+					t.Fatalf("effective label %q = %q, want %q (all=%+v)", k, eff[k], wantV, eff)
+				}
+			}
+		})
 	}
 }
 
@@ -212,77 +277,142 @@ func TestChainedEnrichmentCELAndManualLabelIsolation(t *testing.T) {
 
 func TestSingleClusterInvariantAndOwnershipGuards(t *testing.T) {
 	ctx := context.Background()
-	s := newTestStore(t)
 
-	c1 := &store.Cluster{
-		Name:                 "c1",
-		Endpoint:             "https://c1:6443",
-		TalosVersion:         "v1.14.9",
-		KubernetesVersion:    "v1.33.0",
-		ControlPlaneSelector: map[string]string{"cluster": "c1", "role": "cp"},
-		WorkerSelector:       map[string]string{"cluster": "c1", "role": "worker"},
-		SecretsBundleEnc:     []byte("a"),
-		SecretsNonce:         []byte("0123456789ab"),
-		SecretsKeyID:         "k1",
+	seedClusterFixture := func(t *testing.T) (store.Store, *store.Cluster, *store.Cluster, *store.Machine) {
+		t.Helper()
+		s := newTestStore(t)
+		c1 := &store.Cluster{
+			Name:                 "c1",
+			Endpoint:             "https://c1:6443",
+			TalosVersion:         "v1.14.9",
+			KubernetesVersion:    "v1.33.0",
+			ControlPlaneSelector: map[string]string{"cluster": "c1", "role": "cp"},
+			WorkerSelector:       map[string]string{"cluster": "c1", "role": "worker"},
+			SecretsBundleEnc:     []byte("a"),
+			SecretsNonce:         []byte("0123456789ab"),
+			SecretsKeyID:         "k1",
+		}
+		c2 := &store.Cluster{
+			Name:                 "c2",
+			Endpoint:             "https://c2:6443",
+			TalosVersion:         "v1.14.9",
+			KubernetesVersion:    "v1.33.0",
+			ControlPlaneSelector: map[string]string{"env": "prod"},
+			SecretsBundleEnc:     []byte("b"),
+			SecretsNonce:         []byte("0123456789ab"),
+			SecretsKeyID:         "k1",
+		}
+		if err := s.CreateCluster(ctx, c1); err != nil {
+			t.Fatalf("CreateCluster c1: %v", err)
+		}
+		if err := s.CreateCluster(ctx, c2); err != nil {
+			t.Fatalf("CreateCluster c2: %v", err)
+		}
+		m := &store.Machine{
+			Name:         "node-1",
+			ManagedBy:    "terraform",
+			ManualLabels: map[string]string{"cluster": "c1", "role": "cp"},
+		}
+		if err := s.CreateMachine(ctx, m); err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+		if err := s.WithTx(ctx, func(tx store.Store) error {
+			return ReconcileMachineMembership(ctx, tx, m, false)
+		}); err != nil {
+			t.Fatalf("initial assignment failed: %v", err)
+		}
+		return s, c1, c2, m
 	}
-	c2 := &store.Cluster{
-		Name:                 "c2",
-		Endpoint:             "https://c2:6443",
-		TalosVersion:         "v1.14.9",
-		KubernetesVersion:    "v1.33.0",
-		ControlPlaneSelector: map[string]string{"env": "prod"},
-		SecretsBundleEnc:     []byte("b"),
-		SecretsNonce:         []byte("0123456789ab"),
-		SecretsKeyID:         "k1",
-	}
-	_ = s.CreateCluster(ctx, c1)
-	_ = s.CreateCluster(ctx, c2)
 
-	m := &store.Machine{
-		Name:         "node-1",
-		ManagedBy:    "terraform",
-		ManualLabels: map[string]string{"cluster": "c1", "role": "cp"},
+	tests := []struct {
+		name        string
+		newLabels   map[string]string
+		force       bool
+		wantErr     error
+		wantCluster string // "c1", "c2", or ""
+		wantRole    string
+	}{
+		{
+			name:        "retains assigned cluster and role on non-conflicting labels",
+			newLabels:   map[string]string{"cluster": "c1", "role": "cp"},
+			force:       false,
+			wantErr:     nil,
+			wantCluster: "c1",
+			wantRole:    "controlplane",
+		},
+		{
+			name:        "overlapping selector conflict rejects transaction",
+			newLabels:   map[string]string{"cluster": "c1", "role": "cp", "env": "prod"},
+			force:       true,
+			wantErr:     store.ErrSelectorConflict,
+			wantCluster: "c1",
+			wantRole:    "controlplane",
+		},
+		{
+			name:        "evicting externally owned machine without force fails",
+			newLabels:   map[string]string{"cluster": "other"},
+			force:       false,
+			wantErr:     store.ErrOwnershipLocked,
+			wantCluster: "c1",
+			wantRole:    "controlplane",
+		},
+		{
+			name:        "evicting externally owned machine with force unassigns machine",
+			newLabels:   map[string]string{"cluster": "other"},
+			force:       true,
+			wantErr:     nil,
+			wantCluster: "",
+			wantRole:    "",
+		},
 	}
-	_ = s.CreateMachine(ctx, m)
 
-	// Assign to c1.
-	if err := s.WithTx(ctx, func(tx store.Store) error {
-		return ReconcileMachineMembership(ctx, tx, m, false)
-	}); err != nil {
-		t.Fatalf("initial assignment failed: %v", err)
-	}
-	if m.ClusterID == nil || *m.ClusterID != c1.ID || m.Role != "controlplane" {
-		t.Fatalf("expected c1 controlplane, got cluster=%v role=%s", m.ClusterID, m.Role)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s, c1, c2, m := seedClusterFixture(t)
+			err := s.WithTx(ctx, func(tx store.Store) error {
+				cur, getErr := tx.GetMachine(ctx, m.ID)
+				if getErr != nil {
+					return getErr
+				}
+				cur.ManualLabels = tc.newLabels
+				if updErr := tx.UpdateMachine(ctx, cur); updErr != nil {
+					return updErr
+				}
+				return ReconcileMachineMembership(ctx, tx, cur, tc.force)
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ReconcileMachineMembership err=%v, want %v", err, tc.wantErr)
+			}
+
+			got, err := s.GetMachine(ctx, m.ID)
+			if err != nil {
+				t.Fatalf("GetMachine: %v", err)
+			}
+			var wantClusterID string
+			switch tc.wantCluster {
+			case "c1":
+				wantClusterID = c1.ID
+			case "c2":
+				wantClusterID = c2.ID
+			}
+			gotClusterID := ""
+			if got.ClusterID != nil {
+				gotClusterID = *got.ClusterID
+			}
+			if gotClusterID != wantClusterID || got.Role != tc.wantRole {
+				t.Fatalf("got cluster=%q role=%q, want cluster=%q role=%q", gotClusterID, got.Role, wantClusterID, tc.wantRole)
+			}
+		})
 	}
 
-	// Overlapping selector (matches both c1 and c2) must abort transaction with ErrSelectorConflict.
-	err := s.WithTx(ctx, func(tx store.Store) error {
-		cur, _ := tx.GetMachine(ctx, m.ID)
-		cur.ManualLabels["env"] = "prod"
-		_ = tx.UpdateMachine(ctx, cur)
-		return ReconcileMachineMembership(ctx, tx, cur, true)
+	t.Run("preview selector matches reports conflict without mutating state", func(t *testing.T) {
+		s, _, c2, _ := seedClusterFixture(t)
+		preview, err := PreviewSelectorMatches(ctx, s, c2.ID, map[string]string{"cluster": "c1"}, nil)
+		if err != nil {
+			t.Fatalf("PreviewSelectorMatches: %v", err)
+		}
+		if len(preview.Conflicts) != 1 {
+			t.Fatalf("expected 1 conflict in preview, got %+v", preview)
+		}
 	})
-	if !errors.Is(err, store.ErrSelectorConflict) {
-		t.Fatalf("expected ErrSelectorConflict, got %v", err)
-	}
-
-	// Evicting a Terraform-owned machine without force=true must fail with ErrOwnershipLocked.
-	err = s.WithTx(ctx, func(tx store.Store) error {
-		cur, _ := tx.GetMachine(ctx, m.ID)
-		cur.ManualLabels = map[string]string{"cluster": "other"}
-		_ = tx.UpdateMachine(ctx, cur)
-		return ReconcileMachineMembership(ctx, tx, cur, false)
-	})
-	if !errors.Is(err, store.ErrOwnershipLocked) {
-		t.Fatalf("expected ErrOwnershipLocked, got %v", err)
-	}
-
-	// PreviewSelectorMatches reports conflict without writing state.
-	preview, err := PreviewSelectorMatches(ctx, s, c2.ID, map[string]string{"cluster": "c1"}, nil)
-	if err != nil {
-		t.Fatalf("PreviewSelectorMatches: %v", err)
-	}
-	if len(preview.Conflicts) != 1 {
-		t.Fatalf("expected 1 conflict in preview, got %+v", preview)
-	}
 }

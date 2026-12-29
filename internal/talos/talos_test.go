@@ -144,92 +144,163 @@ func TestSevenStagePipelineTemplatesProvenanceAndLabels(t *testing.T) {
 	_ = s.CreatePatchBinding(ctx, &store.PatchBinding{PatchID: pBootOnly.ID, ScopeKind: "cluster", ClusterID: &cluster.ID, TargetRole: "all", Priority: 10})
 	_ = s.CreatePatchBinding(ctx, &store.PatchBinding{PatchID: pMachine.ID, ScopeKind: "machine", MachineID: &m.ID, Priority: 10})
 
-	// Stage-2 full render: applies global -> topo (post_enrich) -> machine; excludes bootstrap_only!
-	res, err := eng.RenderMachineConfig(ctx, m.ID)
-	if err != nil {
-		t.Fatalf("RenderMachineConfig: %v", err)
-	}
-	yamlStr := string(res.YAML)
-	if !strings.Contains(yamlStr, "kind: HostnameConfig") || !strings.Contains(yamlStr, "gpu-01.dc1.internal") {
-		t.Fatalf("expected synthesized HostnameConfig in rendered YAML:\n%s", yamlStr)
-	}
-	if !strings.Contains(yamlStr, "kind: KubeNodeConfig") || !strings.Contains(yamlStr, "topology.kubernetes.io/zone: cab-01a") {
-		t.Fatalf("expected KubeNodeConfig with projected labels:\n%s", yamlStr)
-	}
-	if strings.Contains(yamlStr, "sigils.io/internal") {
-		t.Fatalf("sigils.io/* label must be excluded from KubeNodeConfig")
-	}
-	if !strings.Contains(yamlStr, "10.0.0.10") || !strings.Contains(yamlStr, "10.20.0.1") {
-		t.Fatalf("expected template-rendered ntp_server and cidrHost IP:\n%s", yamlStr)
-	}
-	if strings.Contains(yamlStr, "net.ipv4.ip_forward") {
-		t.Fatalf("bootstrap_only patch must be excluded in Stage-2 full render")
-	}
-	if res.SchematicID != "nvidia-schem-999" || !strings.Contains(res.InstallerImage, "factory.talos.dev/installer/nvidia-schem-999:v1.14.9") {
-		t.Fatalf("unexpected resolved schematic/image: %s / %s", res.SchematicID, res.InstallerImage)
-	}
-	if len(res.Provenance) != 3 || res.Provenance[0].Stage != 2 || res.Provenance[1].Stage != 3 || res.Provenance[2].Stage != 6 {
-		t.Fatalf("unexpected provenance order: %+v", res.Provenance)
-	}
-	hasNodeRoleWarn := false
-	for _, w := range res.Warnings {
-		if strings.Contains(w, "node-role.kubernetes.io/") {
-			hasNodeRoleWarn = true
+	t.Run("stage-2 full render excludes bootstrap_only and applies template", func(t *testing.T) {
+		res, err := eng.RenderMachineConfig(ctx, m.ID)
+		if err != nil {
+			t.Fatalf("RenderMachineConfig: %v", err)
 		}
-	}
-	if !hasNodeRoleWarn {
-		t.Fatalf("expected non-fatal warning for node-role.kubernetes.io/* label, got %v", res.Warnings)
-	}
+		yamlStr := string(res.YAML)
+		if !strings.Contains(yamlStr, "kind: HostnameConfig") || !strings.Contains(yamlStr, "gpu-01.dc1.internal") {
+			t.Fatalf("expected synthesized HostnameConfig in rendered YAML:\n%s", yamlStr)
+		}
+		if !strings.Contains(yamlStr, "kind: KubeNodeConfig") || !strings.Contains(yamlStr, "topology.kubernetes.io/zone: cab-01a") {
+			t.Fatalf("expected KubeNodeConfig with projected labels:\n%s", yamlStr)
+		}
+		if strings.Contains(yamlStr, "sigils.io/internal") {
+			t.Fatalf("sigils.io/* label must be excluded from KubeNodeConfig")
+		}
+		if !strings.Contains(yamlStr, "10.0.0.10") || !strings.Contains(yamlStr, "10.20.0.1") {
+			t.Fatalf("expected template-rendered ntp_server and cidrHost IP:\n%s", yamlStr)
+		}
+		if strings.Contains(yamlStr, "net.ipv4.ip_forward") {
+			t.Fatalf("bootstrap_only patch must be excluded in Stage-2 full render")
+		}
+		if res.SchematicID != "nvidia-schem-999" || !strings.Contains(res.InstallerImage, "factory.talos.dev/installer/nvidia-schem-999:v1.14.9") {
+			t.Fatalf("unexpected resolved schematic/image: %s / %s", res.SchematicID, res.InstallerImage)
+		}
+		if len(res.Provenance) != 3 || res.Provenance[0].Stage != 2 || res.Provenance[1].Stage != 3 || res.Provenance[2].Stage != 6 {
+			t.Fatalf("unexpected provenance order: %+v", res.Provenance)
+		}
+		hasNodeRoleWarn := false
+		for _, w := range res.Warnings {
+			if strings.Contains(w, "node-role.kubernetes.io/") {
+				hasNodeRoleWarn = true
+			}
+		}
+		if !hasNodeRoleWarn {
+			t.Fatalf("expected non-fatal warning for node-role.kubernetes.io/* label, got %v", res.Warnings)
+		}
+	})
 
-	// Stage-1 bootstrap render: excludes post_enrich template (even with missing facts!) and includes bootstrap_only.
-	bootRes, err := eng.RenderBootstrapConfig(ctx, cluster.ID, "worker", map[string]string{"env": "prod"}, siteID)
-	if err != nil {
-		t.Fatalf("RenderBootstrapConfig: %v", err)
-	}
-	if !strings.Contains(string(bootRes.YAML), "net.ipv4.ip_forward") {
-		t.Fatalf("expected bootstrap_only patch in Stage-1 bootstrap config")
-	}
-	if strings.Contains(string(bootRes.YAML), "10.20.0.1") {
-		t.Fatalf("post_enrich patch must be skipped in Stage-1 bootstrap render")
-	}
+	t.Run("stage-1 bootstrap render includes bootstrap_only and excludes post_enrich", func(t *testing.T) {
+		bootRes, err := eng.RenderBootstrapConfig(ctx, cluster.ID, "worker", map[string]string{"env": "prod"}, siteID)
+		if err != nil {
+			t.Fatalf("RenderBootstrapConfig: %v", err)
+		}
+		if !strings.Contains(string(bootRes.YAML), "net.ipv4.ip_forward") {
+			t.Fatalf("expected bootstrap_only patch in Stage-1 bootstrap config")
+		}
+		if strings.Contains(string(bootRes.YAML), "10.20.0.1") {
+			t.Fatalf("post_enrich patch must be skipped in Stage-1 bootstrap render")
+		}
+	})
 }
 
-func TestTemplateMissingKeyFailsFastAndPreV114Fallback(t *testing.T) {
+func TestLabelProjectionByTalosVersionAndTemplateMissingKey(t *testing.T) {
 	ctx := context.Background()
-	s, _, eng, cluster := setupTalosTestEnv(t, "v1.13.0")
 
-	m := &store.Machine{
-		Name:         "legacy-node",
-		ClusterID:    &cluster.ID,
-		Role:         "worker",
-		ManualLabels: map[string]string{"rack": "r1"},
-		Facts:        map[string]any{},
+	tests := []struct {
+		name              string
+		talosVersion      string
+		labels            map[string]string
+		patch             *store.Patch
+		wantErrContains   string
+		wantYAMLContains  []string
+		wantYAMLForbids   []string
+		wantWarnSubstring string
+	}{
+		{
+			name:         "talos v1.14 emits KubeNodeConfig and excludes sigils.io labels",
+			talosVersion: "v1.14.9",
+			labels: map[string]string{
+				"rack":                           "r1",
+				"sigils.io/internal":             "skip-me",
+				"node-role.kubernetes.io/worker": "",
+			},
+			wantYAMLContains:  []string{"kind: KubeNodeConfig", "rack: r1"},
+			wantYAMLForbids:   []string{"sigils.io/internal"},
+			wantWarnSubstring: "node-role.kubernetes.io/",
+		},
+		{
+			name:             "talos pre-v1.14 falls back to machine.nodeLabels",
+			talosVersion:     "v1.13.0",
+			labels:           map[string]string{"rack": "r1"},
+			wantYAMLContains: []string{"nodeLabels:", "rack: r1"},
+			wantYAMLForbids:  []string{"kind: KubeNodeConfig"},
+		},
+		{
+			name:         "template patch with missing fact fails fast with missingkey=error",
+			talosVersion: "v1.13.0",
+			labels:       map[string]string{"rack": "r1"},
+			patch: &store.Patch{
+				Name:       "missing-fact-template",
+				RenderMode: "template",
+				Stage:      "all",
+				Content:    "machine:\n  network:\n    nameservers:\n      - {{ .Machine.Facts.bgp_peer_ip }}\n",
+			},
+			wantErrContains: "map has no entry for key",
+		},
 	}
-	_ = s.CreateMachine(ctx, m)
 
-	// On <v1.14, K8s labels fall back to machine.nodeLabels instead of KubeNodeConfig.
-	res, err := eng.RenderMachineConfig(ctx, m.ID)
-	if err != nil {
-		t.Fatalf("RenderMachineConfig v1.13: %v", err)
-	}
-	if strings.Contains(string(res.YAML), "kind: KubeNodeConfig") {
-		t.Fatalf("did not expect KubeNodeConfig on Talos v1.13")
-	}
-	if !strings.Contains(string(res.YAML), "nodeLabels:") || !strings.Contains(string(res.YAML), "rack: r1") {
-		t.Fatalf("expected machine.nodeLabels fallback on Talos v1.13:\n%s", string(res.YAML))
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, eng, cluster := setupTalosTestEnv(t, tc.talosVersion)
+			m := &store.Machine{
+				Name:         "test-node",
+				ClusterID:    &cluster.ID,
+				Role:         "worker",
+				ManualLabels: tc.labels,
+				Facts:        map[string]any{},
+			}
+			if err := s.CreateMachine(ctx, m); err != nil {
+				t.Fatalf("CreateMachine: %v", err)
+			}
+			if tc.patch != nil {
+				if err := s.CreatePatch(ctx, tc.patch); err != nil {
+					t.Fatalf("CreatePatch: %v", err)
+				}
+				if err := s.CreatePatchBinding(ctx, &store.PatchBinding{PatchID: tc.patch.ID, ScopeKind: "machine", MachineID: &m.ID, Priority: 1}); err != nil {
+					t.Fatalf("CreatePatchBinding: %v", err)
+				}
+			}
 
-	// Missing fact in template patch must fail fast with missingkey=error (S-0006 R2).
-	badPatch := &store.Patch{
-		Name:       "missing-fact-template",
-		RenderMode: "template",
-		Stage:      "all",
-		Content:    "machine:\n  network:\n    nameservers:\n      - {{ .Machine.Facts.bgp_peer_ip }}\n",
-	}
-	_ = s.CreatePatch(ctx, badPatch)
-	_ = s.CreatePatchBinding(ctx, &store.PatchBinding{PatchID: badPatch.ID, ScopeKind: "machine", MachineID: &m.ID, Priority: 1})
-	if _, err := eng.RenderMachineConfig(ctx, m.ID); err == nil {
-		t.Fatalf("expected missingkey=error failure when fact is absent")
+			res, err := eng.RenderMachineConfig(ctx, m.ID)
+			if tc.wantErrContains != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.wantErrContains)
+				}
+				if !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErrContains, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RenderMachineConfig: %v", err)
+			}
+			yamlStr := string(res.YAML)
+			for _, sub := range tc.wantYAMLContains {
+				if !strings.Contains(yamlStr, sub) {
+					t.Fatalf("expected YAML to contain %q:\n%s", sub, yamlStr)
+				}
+			}
+			for _, sub := range tc.wantYAMLForbids {
+				if strings.Contains(yamlStr, sub) {
+					t.Fatalf("did not expect YAML to contain %q:\n%s", sub, yamlStr)
+				}
+			}
+			if tc.wantWarnSubstring != "" {
+				found := false
+				for _, w := range res.Warnings {
+					if strings.Contains(w, tc.wantWarnSubstring) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected warning containing %q, got %v", tc.wantWarnSubstring, res.Warnings)
+				}
+			}
+		})
 	}
 }
 
@@ -242,102 +313,117 @@ func TestCredentialsMintAndOIDCKubeconfig(t *testing.T) {
 	}
 	signer := sigilscrypto.NewDefaultCertSigner()
 
-	// 1. MintTalosConfig
-	tc, err := MintTalosConfig(ctx, signer, bundle, "prod", []string{"10.0.0.1"}, "alice@example.com", []string{"os:reader"}, 15*time.Minute, time.Hour)
-	if err != nil || !strings.Contains(string(tc.YAML), "context: prod") {
-		t.Fatalf("MintTalosConfig failed: err=%v yaml=%s", err, string(tc.YAML))
-	}
+	t.Run("mint talosconfig", func(t *testing.T) {
+		tc, err := MintTalosConfig(ctx, signer, bundle, "prod", []string{"10.0.0.1"}, "alice@example.com", []string{"os:reader"}, 15*time.Minute, time.Hour)
+		if err != nil || !strings.Contains(string(tc.YAML), "context: prod") {
+			t.Fatalf("MintTalosConfig failed: err=%v yaml=%s", err, string(tc.YAML))
+		}
+	})
 
-	// 2. MintKubeconfig ExecCredential JSON
-	ec, err := MintKubeconfig(ctx, signer, bundle, cluster, "alice@example.com", []string{"system:masters"}, 10*time.Minute, time.Hour, KubeconfigFormatExecCredential)
-	if err != nil {
-		t.Fatalf("MintKubeconfig ExecCredential: %v", err)
-	}
-	var parsed map[string]any
-	if err := json.Unmarshal(ec.Data, &parsed); err != nil || parsed["kind"] != "ExecCredential" {
-		t.Fatalf("unexpected ExecCredential JSON: %s", string(ec.Data))
-	}
+	t.Run("mint kubeconfig exec credential", func(t *testing.T) {
+		ec, err := MintKubeconfig(ctx, signer, bundle, cluster, "alice@example.com", []string{"system:masters"}, 10*time.Minute, time.Hour, KubeconfigFormatExecCredential)
+		if err != nil {
+			t.Fatalf("MintKubeconfig ExecCredential: %v", err)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(ec.Data, &parsed); err != nil || parsed["kind"] != "ExecCredential" {
+			t.Fatalf("unexpected ExecCredential JSON: %s", string(ec.Data))
+		}
+	})
 
-	// 3. BuildOIDCKubeconfig (server defaults + per-cluster client_id override, zero client cert/key).
-	serverDefaults := &store.KubeconfigAuthConfig{
-		OIDC: &store.KubeconfigOIDCConfig{
-			IssuerURL:   "https://idp.example.com",
-			ClientID:    "default-kubectl",
-			ExtraScopes: []string{"groups", "email"},
-		},
-	}
-	cluster.KubeconfigAuth = store.KubeconfigAuthConfig{
-		OIDC: &store.KubeconfigOIDCConfig{ClientID: "prod-kubectl"},
-	}
-	oidcYAML, err := BuildOIDCKubeconfig(bundle.Certs.K8s.Crt, cluster, serverDefaults, "", "platform")
-	if err != nil {
-		t.Fatalf("BuildOIDCKubeconfig: %v", err)
-	}
-	oidcStr := string(oidcYAML)
-	if !strings.Contains(oidcStr, "--oidc-issuer-url=https://idp.example.com") ||
-		!strings.Contains(oidcStr, "--oidc-client-id=prod-kubectl") ||
-		!strings.Contains(oidcStr, "namespace: platform") {
-		t.Fatalf("unexpected OIDC kubeconfig:\n%s", oidcStr)
-	}
-	if strings.Contains(oidcStr, "client-key-data") {
-		t.Fatalf("OIDC kubeconfig must not contain embedded client private key")
-	}
+	t.Run("build OIDC kubeconfig merges cluster override without private key", func(t *testing.T) {
+		serverDefaults := &store.KubeconfigAuthConfig{
+			OIDC: &store.KubeconfigOIDCConfig{
+				IssuerURL:   "https://idp.example.com",
+				ClientID:    "default-kubectl",
+				ExtraScopes: []string{"groups", "email"},
+			},
+		}
+		clusterCopy := *cluster
+		clusterCopy.KubeconfigAuth = store.KubeconfigAuthConfig{
+			OIDC: &store.KubeconfigOIDCConfig{ClientID: "prod-kubectl"},
+		}
+		oidcYAML, err := BuildOIDCKubeconfig(bundle.Certs.K8s.Crt, &clusterCopy, serverDefaults, "", "platform")
+		if err != nil {
+			t.Fatalf("BuildOIDCKubeconfig: %v", err)
+		}
+		oidcStr := string(oidcYAML)
+		if !strings.Contains(oidcStr, "--oidc-issuer-url=https://idp.example.com") ||
+			!strings.Contains(oidcStr, "--oidc-client-id=prod-kubectl") ||
+			!strings.Contains(oidcStr, "namespace: platform") {
+			t.Fatalf("unexpected OIDC kubeconfig:\n%s", oidcStr)
+		}
+		if strings.Contains(oidcStr, "client-key-data") {
+			t.Fatalf("OIDC kubeconfig must not contain embedded client private key")
+		}
+	})
 }
 
 func TestRedactSensitiveConfigYAML(t *testing.T) {
 	ctx := context.Background()
-	s, _, eng, cluster := setupTalosTestEnv(t, "v1.14.9")
 
-	cp := &store.Machine{
-		Name:         "cp-01",
-		FQDN:         "cp-01.dc1.internal",
-		ProviderType: "baremetal",
-		ClusterID:    &cluster.ID,
-		Role:         "controlplane",
-		ManualLabels: map[string]string{"env": "prod"},
-	}
-	if err := s.CreateMachine(ctx, cp); err != nil {
-		t.Fatalf("CreateMachine cp: %v", err)
-	}
-	worker := &store.Machine{
-		Name:         "worker-01",
-		FQDN:         "worker-01.dc1.internal",
-		ProviderType: "baremetal",
-		ClusterID:    &cluster.ID,
-		Role:         "worker",
-		ManualLabels: map[string]string{"env": "prod"},
-	}
-	if err := s.CreateMachine(ctx, worker); err != nil {
-		t.Fatalf("CreateMachine worker: %v", err)
-	}
-
-	cpRes, err := eng.RenderMachineConfig(ctx, cp.ID)
-	if err != nil {
-		t.Fatalf("RenderMachineConfig cp: %v", err)
-	}
-	if !ContainsIssuingPrivateKeys(cpRes.YAML) {
-		t.Fatalf("expected raw control-plane Talos config to contain issuing CA private keys")
+	tests := []struct {
+		name            string
+		machineName     string
+		fqdn            string
+		role            string
+		wantRawKeys     bool
+		wantRedactedTag bool
+	}{
+		{
+			name:            "controlplane strips issuing CA private keys and preserves hostname",
+			machineName:     "cp-01",
+			fqdn:            "cp-01.dc1.internal",
+			role:            "controlplane",
+			wantRawKeys:     true,
+			wantRedactedTag: true,
+		},
+		{
+			name:            "worker has no issuing CA private keys",
+			machineName:     "worker-01",
+			fqdn:            "worker-01.dc1.internal",
+			role:            "worker",
+			wantRawKeys:     false,
+			wantRedactedTag: false,
+		},
 	}
 
-	redacted, err := RedactSensitiveConfigYAML(cpRes.YAML)
-	if err != nil {
-		t.Fatalf("RedactSensitiveConfigYAML: %v", err)
-	}
-	if ContainsIssuingPrivateKeys(redacted) {
-		t.Fatalf("redacted control-plane config must not contain issuing private keys:\n%s", string(redacted))
-	}
-	if !strings.Contains(string(redacted), "<REDACTED>") {
-		t.Fatalf("expected <REDACTED> markers in redacted YAML")
-	}
-	if !strings.Contains(string(redacted), "cp-01.dc1.internal") {
-		t.Fatalf("expected hostname to be preserved in redacted YAML")
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, eng, cluster := setupTalosTestEnv(t, "v1.14.9")
+			m := &store.Machine{
+				Name:         tc.machineName,
+				FQDN:         tc.fqdn,
+				ProviderType: "baremetal",
+				ClusterID:    &cluster.ID,
+				Role:         tc.role,
+				ManualLabels: map[string]string{"env": "prod"},
+			}
+			if err := s.CreateMachine(ctx, m); err != nil {
+				t.Fatalf("CreateMachine: %v", err)
+			}
 
-	workerRes, err := eng.RenderMachineConfig(ctx, worker.ID)
-	if err != nil {
-		t.Fatalf("RenderMachineConfig worker: %v", err)
-	}
-	if ContainsIssuingPrivateKeys(workerRes.YAML) {
-		t.Fatalf("expected worker Talos config to contain no issuing CA private keys")
+			res, err := eng.RenderMachineConfig(ctx, m.ID)
+			if err != nil {
+				t.Fatalf("RenderMachineConfig: %v", err)
+			}
+			if got := ContainsIssuingPrivateKeys(res.YAML); got != tc.wantRawKeys {
+				t.Fatalf("ContainsIssuingPrivateKeys(raw) = %v, want %v", got, tc.wantRawKeys)
+			}
+
+			redacted, err := RedactSensitiveConfigYAML(res.YAML)
+			if err != nil {
+				t.Fatalf("RedactSensitiveConfigYAML: %v", err)
+			}
+			if ContainsIssuingPrivateKeys(redacted) {
+				t.Fatalf("redacted config must not contain issuing private keys:\n%s", string(redacted))
+			}
+			if tc.wantRedactedTag && !strings.Contains(string(redacted), "<REDACTED>") {
+				t.Fatalf("expected <REDACTED> markers in redacted YAML")
+			}
+			if !strings.Contains(string(redacted), tc.fqdn) {
+				t.Fatalf("expected hostname %q to be preserved in redacted YAML", tc.fqdn)
+			}
+		})
 	}
 }

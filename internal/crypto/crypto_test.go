@@ -109,33 +109,10 @@ func TestTLS13AndStrictPQC(t *testing.T) {
 		}
 	}()
 
-	// 1. Reject TLS 1.2 client.
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(caCertPEM)
-	tls12Conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
-		MaxVersion: tls.VersionTLS12,
-		RootCAs:    pool,
-		ServerName: "localhost",
-	})
-	if err == nil {
-		_ = tls12Conn.Close()
-		t.Fatalf("expected TLS 1.2 handshake to be rejected")
-	}
 
-	// 2. Reject classical-only TLS 1.3 client in PQC-only mode.
-	classicalConn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
-		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
-		RootCAs:          pool,
-		ServerName:       "localhost",
-	})
-	if err == nil {
-		_ = classicalConn.Close()
-		t.Fatalf("expected classical-only TLS 1.3 handshake to fail in PQC-only mode")
-	}
-
-	// 3. Succeed with PQC client config.
-	cliCfg, err := NewClientTLSConfig(TLSOptions{
+	pqcCliCfg, err := NewClientTLSConfig(TLSOptions{
 		RootCAPEM:  caCertPEM,
 		ServerName: "localhost",
 		PQCOnly:    true,
@@ -143,14 +120,59 @@ func TestTLS13AndStrictPQC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClientTLSConfig: %v", err)
 	}
-	pqcConn, err := tls.Dial("tcp", ln.Addr().String(), cliCfg)
-	if err != nil {
-		t.Fatalf("expected PQC TLS 1.3 handshake to succeed: %v", err)
+
+	tests := []struct {
+		name        string
+		clientCfg   *tls.Config
+		wantErr     bool
+		wantVersion uint16
+	}{
+		{
+			name: "rejects TLS 1.2 client",
+			clientCfg: &tls.Config{
+				MaxVersion: tls.VersionTLS12,
+				RootCAs:    pool,
+				ServerName: "localhost",
+			},
+			wantErr: true,
+		},
+		{
+			name: "rejects classical-only TLS 1.3 client in PQC-only mode",
+			clientCfg: &tls.Config{
+				MinVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
+				RootCAs:          pool,
+				ServerName:       "localhost",
+			},
+			wantErr: true,
+		},
+		{
+			name:        "accepts PQC TLS 1.3 client",
+			clientCfg:   pqcCliCfg,
+			wantErr:     false,
+			wantVersion: tls.VersionTLS13,
+		},
 	}
-	state := pqcConn.ConnectionState()
-	_ = pqcConn.Close()
-	if state.Version != tls.VersionTLS13 {
-		t.Fatalf("expected TLS 1.3, got 0x%x", state.Version)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := tls.Dial("tcp", ln.Addr().String(), tc.clientCfg)
+			if tc.wantErr {
+				if err == nil {
+					_ = conn.Close()
+					t.Fatalf("expected TLS handshake to fail")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected TLS handshake to succeed: %v", err)
+			}
+			state := conn.ConnectionState()
+			_ = conn.Close()
+			if state.Version != tc.wantVersion {
+				t.Fatalf("expected TLS version 0x%x, got 0x%x", tc.wantVersion, state.Version)
+			}
+		})
 	}
 }
 
@@ -250,43 +272,81 @@ func TestKeyManagerSealOpenRotateAndFilePersistence(t *testing.T) {
 func TestDigestsArgon2idAndMLDSA87(t *testing.T) {
 	payload := []byte("sigils-state-snapshot-v1")
 	h384 := SHA384Hex(payload)
-	if !VerifySHA384(payload, h384) {
-		t.Fatalf("SHA-384 verify failed")
-	}
-	if VerifySHA384([]byte("tampered"), h384) {
-		t.Fatalf("expected tampered SHA-384 verify to fail")
-	}
 
-	token := "sgl_test_secret_bearer_token_12345"
-	encoded, err := HashTokenArgon2id(token)
-	if err != nil {
-		t.Fatalf("HashTokenArgon2id: %v", err)
-	}
-	ok, err := VerifyTokenArgon2id(token, encoded)
-	if err != nil || !ok {
-		t.Fatalf("expected Argon2id token verify to succeed: ok=%v err=%v", ok, err)
-	}
-	ok, err = VerifyTokenArgon2id("wrong-token", encoded)
-	if err != nil || ok {
-		t.Fatalf("expected wrong token to fail verification")
-	}
+	t.Run("sha384", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			payload []byte
+			want    bool
+		}{
+			{name: "matching payload verifies", payload: payload, want: true},
+			{name: "tampered payload rejected", payload: []byte("tampered"), want: false},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := VerifySHA384(tc.payload, h384); got != tc.want {
+					t.Fatalf("VerifySHA384 = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	})
 
-	kp, err := GenerateMLDSA87Key()
-	if err != nil {
-		t.Fatalf("GenerateMLDSA87Key: %v", err)
-	}
-	sig, err := SignMLDSA87(kp.Private, payload)
-	if err != nil {
-		t.Fatalf("SignMLDSA87: %v", err)
-	}
-	if err := VerifyMLDSA87(kp.Public.Bytes(), payload, sig); err != nil {
-		t.Fatalf("VerifyMLDSA87 failed: %v", err)
-	}
-	tampered := append([]byte(nil), payload...)
-	tampered[0] ^= 0xff
-	if err := VerifyMLDSA87(kp.Public.Bytes(), tampered, sig); err == nil {
-		t.Fatalf("expected ML-DSA-87 verification to fail on tampered payload")
-	}
+	t.Run("argon2id", func(t *testing.T) {
+		token := "sgl_test_secret_bearer_token_12345"
+		encoded, err := HashTokenArgon2id(token)
+		if err != nil {
+			t.Fatalf("HashTokenArgon2id: %v", err)
+		}
+		tests := []struct {
+			name  string
+			token string
+			want  bool
+		}{
+			{name: "matching token verifies", token: token, want: true},
+			{name: "wrong token rejected", token: "wrong-token", want: false},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				ok, err := VerifyTokenArgon2id(tc.token, encoded)
+				if err != nil {
+					t.Fatalf("VerifyTokenArgon2id: %v", err)
+				}
+				if ok != tc.want {
+					t.Fatalf("VerifyTokenArgon2id = %v, want %v", ok, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("mldsa87", func(t *testing.T) {
+		kp, err := GenerateMLDSA87Key()
+		if err != nil {
+			t.Fatalf("GenerateMLDSA87Key: %v", err)
+		}
+		sig, err := SignMLDSA87(kp.Private, payload)
+		if err != nil {
+			t.Fatalf("SignMLDSA87: %v", err)
+		}
+		tampered := append([]byte(nil), payload...)
+		tampered[0] ^= 0xff
+
+		tests := []struct {
+			name    string
+			payload []byte
+			wantErr bool
+		}{
+			{name: "valid signature verifies", payload: payload, wantErr: false},
+			{name: "tampered payload rejected", payload: tampered, wantErr: true},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				err := VerifyMLDSA87(kp.Public.Bytes(), tc.payload, sig)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("VerifyMLDSA87 err=%v, wantErr=%v", err, tc.wantErr)
+				}
+			})
+		}
+	})
 }
 
 func TestCertSignerMintClientCert(t *testing.T) {
@@ -294,49 +354,75 @@ func TestCertSignerMintClientCert(t *testing.T) {
 	signer := NewDefaultCertSigner()
 	now := time.Now().UTC().Truncate(time.Second)
 
-	minted, err := signer.MintClientCert(context.Background(), CertMintRequest{
-		CACertPEM:     caCertPEM,
-		CAKeyPEM:      caKeyPEM,
-		Subject:       "alice@example.com",
-		Organizations: []string{"os:reader", "platform-admins"},
-		TTL:           15 * time.Minute,
-		MaxTTL:        time.Hour,
-		Now:           now,
-	})
-	if err != nil {
-		t.Fatalf("MintClientCert: %v", err)
-	}
-	if minted.NotAfter.Sub(minted.NotBefore) != 15*time.Minute {
-		t.Fatalf("expected 15m TTL, got %s", minted.NotAfter.Sub(minted.NotBefore))
+	tests := []struct {
+		name    string
+		req     CertMintRequest
+		wantErr bool
+		wantTTL time.Duration
+	}{
+		{
+			name: "mints valid ephemeral client cert within max TTL",
+			req: CertMintRequest{
+				CACertPEM:     caCertPEM,
+				CAKeyPEM:      caKeyPEM,
+				Subject:       "alice@example.com",
+				Organizations: []string{"os:reader", "platform-admins"},
+				TTL:           15 * time.Minute,
+				MaxTTL:        time.Hour,
+				Now:           now,
+			},
+			wantErr: false,
+			wantTTL: 15 * time.Minute,
+		},
+		{
+			name: "rejects TTL exceeding MaxTTL",
+			req: CertMintRequest{
+				CACertPEM: caCertPEM,
+				CAKeyPEM:  caKeyPEM,
+				Subject:   "alice@example.com",
+				TTL:       2 * time.Hour,
+				MaxTTL:    time.Hour,
+				Now:       now,
+			},
+			wantErr: true,
+		},
 	}
 
-	block, _ := pem.Decode(minted.CertPEM)
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		t.Fatalf("parse minted cert: %v", err)
-	}
-	if cert.Subject.CommonName != "alice@example.com" {
-		t.Fatalf("unexpected CN: %s", cert.Subject.CommonName)
-	}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(caCertPEM)
-	if _, err := cert.Verify(x509.VerifyOptions{
-		Roots:       pool,
-		CurrentTime: now.Add(time.Minute),
-		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}); err != nil {
-		t.Fatalf("minted cert failed CA verification: %v", err)
-	}
 
-	// Exceeding MaxTTL must fail.
-	if _, err := signer.MintClientCert(context.Background(), CertMintRequest{
-		CACertPEM: caCertPEM,
-		CAKeyPEM:  caKeyPEM,
-		Subject:   "alice@example.com",
-		TTL:       2 * time.Hour,
-		MaxTTL:    time.Hour,
-	}); err == nil {
-		t.Fatalf("expected TTL exceeding MaxTTL to fail")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			minted, err := signer.MintClientCert(context.Background(), tc.req)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected MintClientCert to fail")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MintClientCert: %v", err)
+			}
+			if minted.NotAfter.Sub(minted.NotBefore) != tc.wantTTL {
+				t.Fatalf("expected %s TTL, got %s", tc.wantTTL, minted.NotAfter.Sub(minted.NotBefore))
+			}
+
+			block, _ := pem.Decode(minted.CertPEM)
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				t.Fatalf("parse minted cert: %v", err)
+			}
+			if cert.Subject.CommonName != tc.req.Subject {
+				t.Fatalf("unexpected CN: %s", cert.Subject.CommonName)
+			}
+			if _, err := cert.Verify(x509.VerifyOptions{
+				Roots:       pool,
+				CurrentTime: now.Add(time.Minute),
+				KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			}); err != nil {
+				t.Fatalf("minted cert failed CA verification: %v", err)
+			}
+		})
 	}
 }
 
@@ -387,19 +473,23 @@ func TestKeyManagerFailedRotationDoesNotPublishKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload keyfile: %v", err)
 	}
-	for name, tc := range map[string]struct {
+	cases := []struct {
+		name string
 		env  *Envelope
 		want string
 	}{
-		"before": {env: envBefore, want: "secret-before"},
-		"after":  {env: envAfter, want: "secret-after-failed-rotate"},
-	} {
-		plain, err := reloaded.Open(ctx, tc.env)
-		if err != nil {
-			t.Fatalf("reloaded.Open(%s): %v", name, err)
-		}
-		if string(plain) != tc.want {
-			t.Fatalf("reloaded.Open(%s) = %q, want %q", name, plain, tc.want)
-		}
+		{name: "sealed before failed rotation", env: envBefore, want: "secret-before"},
+		{name: "sealed after failed rotation", env: envAfter, want: "secret-after-failed-rotate"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plain, err := reloaded.Open(ctx, tc.env)
+			if err != nil {
+				t.Fatalf("reloaded.Open: %v", err)
+			}
+			if string(plain) != tc.want {
+				t.Fatalf("reloaded.Open = %q, want %q", plain, tc.want)
+			}
+		})
 	}
 }
