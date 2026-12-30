@@ -281,4 +281,9 @@ INSERT INTO audit_events (
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: ListAuditEvents :many
-SELECT * FROM audit_events ORDER BY timestamp DESC LIMIT ?;
+SELECT * FROM audit_events
+WHERE (CAST(sqlc.arg(action) AS TEXT) = '' OR action = CAST(sqlc.arg(action) AS TEXT))
+  AND (CAST(sqlc.arg(subject) AS TEXT) = '' OR subject = CAST(sqlc.arg(subject) AS TEXT))
+  AND (CAST(sqlc.arg(outcome) AS TEXT) = '' OR outcome = CAST(sqlc.arg(outcome) AS TEXT))
+ORDER BY timestamp DESC
+LIMIT sqlc.arg(limit_count);

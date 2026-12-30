@@ -1986,6 +1986,10 @@ type deferredCaptureTx struct {
 	parent *delayedCommitTxStore
 }
 
+func (t *deferredCaptureTx) WithTx(_ context.Context, fn func(tx store.Store) error) error {
+	return fn(t)
+}
+
 func (t *deferredCaptureTx) UpdateCluster(_ context.Context, c *store.Cluster) error {
 	cp := *c
 	t.parent.pendingCluster = &cp
@@ -2100,6 +2104,31 @@ func TestRotateMasterKeyDelayedCommitVisibilityPreservesStagedKey(t *testing.T) 
 	_, err = stateCli.RotateMasterKey(ctx, connect.NewRequest(&sigilsv1.RotateMasterKeyRequest{}))
 	if connect.CodeOf(err) != connect.CodeInternal {
 		t.Fatalf("RotateMasterKey code=%v (err=%v), want CodeInternal", connect.CodeOf(err), err)
+	}
+
+	// Verify BOTH the cluster update and audit event were captured and remain invisible
+	// in rawSt before FlushDelayedCommit runs (no nested WithTx bypass).
+	if delayedSt.pendingCluster == nil || delayedSt.pendingAudit == nil {
+		t.Fatalf("expected both cluster and audit writes to be deferred, got pendingCluster=%v pendingAudit=%v",
+			delayedSt.pendingCluster != nil, delayedSt.pendingAudit != nil)
+	}
+	preFlushCluster, err := rawSt.GetCluster(ctx, clusterID)
+	if err != nil {
+		t.Fatalf("GetCluster pre-flush: %v", err)
+	}
+	if preFlushCluster.SecretsKeyID != initialKeyID {
+		t.Fatalf("cluster SecretsKeyID already mutated before delayed commit flushed: got %q, want %q",
+			preFlushCluster.SecretsKeyID, initialKeyID)
+	}
+	preFlushEvents, err := rawSt.ListAuditEvents(ctx, store.AuditFilter{
+		Action: sigilsv1connect.StateServiceRotateMasterKeyProcedure,
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("ListAuditEvents pre-flush: %v", err)
+	}
+	if len(preFlushEvents) != 0 {
+		t.Fatalf("expected 0 persisted rotation audit events before delayed commit flushed, got %d", len(preFlushEvents))
 	}
 
 	// Now the delayed database commit finishes on the server!
@@ -2308,14 +2337,21 @@ func TestReconcileMasterKeyAfterRestartEmptyAndMixedDatabases(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
-		name                  string
-		seedInitialCluster    bool
-		createPostFailCluster bool
+		name                   string
+		seedInitialCluster     bool
+		createPostFailCluster  bool
+		interveningAuditEvents int
 	}{
 		{
 			name:                  "empty database (0 clusters) recovers committed rotation after restart",
 			seedInitialCluster:    false,
 			createPostFailCluster: false,
+		},
+		{
+			name:                   "empty database with >100 intervening audit events recovers committed rotation after restart",
+			seedInitialCluster:     false,
+			createPostFailCluster:  false,
+			interveningAuditEvents: 150,
 		},
 		{
 			name:                  "mixed-key database (cluster created under old key after activation failure) recovers after restart",
@@ -2421,6 +2457,22 @@ func TestReconcileMasterKeyAfterRestartEmptyAndMixedDatabases(t *testing.T) {
 					t.Fatalf("CreateCluster c2 under old key: %v", err)
 				}
 				c2ID = c2Resp.Msg.GetCluster().GetId()
+			}
+
+			if tc.interveningAuditEvents > 0 {
+				baseTime := time.Now().UTC().Add(time.Second)
+				for i := 0; i < tc.interveningAuditEvents; i++ {
+					if err := rawSt.InsertAuditEvent(ctx, &store.AuditEvent{
+						Timestamp:    baseTime.Add(time.Duration(i) * time.Millisecond),
+						Subject:      "admin-user",
+						AuthMethod:   "token",
+						Action:       sigilsv1connect.ClusterServiceListClustersProcedure,
+						ResourceType: "cluster",
+						Outcome:      "success",
+					}); err != nil {
+						t.Fatalf("InsertAuditEvent intervening %d: %v", i, err)
+					}
+				}
 			}
 
 			// Remove the blocker and simulate a FULL server restart: reload a brand-new
