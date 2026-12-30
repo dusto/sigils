@@ -3,6 +3,7 @@ syntax = "proto3";
 package sigils.v1;
 
 import "google/protobuf/timestamp.proto";
+import "sigils/v1/options.proto";
 
 message SchematicRule {
   string id = 1;
@@ -78,9 +79,44 @@ message ResolveMachineSchematicResponse {
 }
 
 service SchematicService {
-  rpc CreateSchematicRule(CreateSchematicRuleRequest) returns (CreateSchematicRuleResponse);
-  rpc ListSchematicRules(ListSchematicRulesRequest) returns (ListSchematicRulesResponse);
-  rpc UpdateSchematicRule(UpdateSchematicRuleRequest) returns (UpdateSchematicRuleResponse);
-  rpc DeleteSchematicRule(DeleteSchematicRuleRequest) returns (DeleteSchematicRuleResponse);
-  rpc ResolveMachineSchematic(ResolveMachineSchematicRequest) returns (ResolveMachineSchematicResponse);
+  rpc CreateSchematicRule(CreateSchematicRuleRequest) returns (CreateSchematicRuleResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "schematic_rule"
+    };
+  }
+  rpc ListSchematicRules(ListSchematicRulesRequest) returns (ListSchematicRulesResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "schematic_rule"
+    };
+  }
+  rpc UpdateSchematicRule(UpdateSchematicRuleRequest) returns (UpdateSchematicRuleResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "schematic_rule"
+    };
+  }
+  rpc DeleteSchematicRule(DeleteSchematicRuleRequest) returns (DeleteSchematicRuleResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "schematic_rule"
+    };
+  }
+  rpc ResolveMachineSchematic(ResolveMachineSchematicRequest) returns (ResolveMachineSchematicResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "schematic_rule"
+    };
+  }
 }

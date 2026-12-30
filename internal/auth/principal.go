@@ -24,7 +24,22 @@ const (
 	ctxKeyPrincipal ctxKey = iota + 1
 	ctxKeyPeerCerts
 	ctxKeyRemoteAddr
+	ctxKeyAuthorizedRoles
 )
+
+// WithAuthorizedRoles records the subset of a principal's effective roles that matched
+// the active RPC's declared sigils.v1.rpc_auth policy so downstream handler authorization
+// checks (such as AuthorizeConfigRender) cannot elevate via roles disallowed on the RPC.
+func WithAuthorizedRoles(ctx context.Context, roles []string) context.Context {
+	cp := append([]string(nil), roles...)
+	return context.WithValue(ctx, ctxKeyAuthorizedRoles, cp)
+}
+
+// AuthorizedRolesFromContext returns the RPC-scoped roles recorded by the auth interceptor.
+func AuthorizedRolesFromContext(ctx context.Context) ([]string, bool) {
+	roles, ok := ctx.Value(ctxKeyAuthorizedRoles).([]string)
+	return roles, ok
+}
 
 // WithPrincipal constructs or handles WithPrincipal.
 func WithPrincipal(ctx context.Context, p *Principal) context.Context {

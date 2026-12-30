@@ -62,7 +62,10 @@ func TestBootstrapInitStateMigrateAndKubeconfigCLI(t *testing.T) {
 		}
 		km, _ := sigilscrypto.NewEphemeralKeyManager()
 		celEng, _ := inventory.NewCELEngine()
-		authz := auth.NewAuthorizer(st, nil)
+		authz, err := auth.NewAuthorizer(st, nil)
+		if err != nil {
+			t.Fatalf("auth.NewAuthorizer %s: %v", name, err)
+		}
 		auditLogger := auth.NewAuditLogger(st, slog.Default())
 		chain, err := auth.NewChain(ctx, st, auth.Config{
 			StaticTokens: []auth.StaticBootstrapToken{{
@@ -88,7 +91,11 @@ func TestBootstrapInitStateMigrateAndKubeconfigCLI(t *testing.T) {
 			AuthHandler:  api.NewAuthHandler(st),
 			CredHandler:  api.NewCredentialHandler(st, km, nil, authz, defaultKC),
 		})
-		mux := api.NewMux(svcs, connect.WithInterceptors(auth.NewConnectInterceptor(chain, authz, auditLogger)))
+		interceptor, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
+		if err != nil {
+			t.Fatalf("auth.NewConnectInterceptor %s: %v", name, err)
+		}
+		mux := api.NewMux(svcs, connect.WithInterceptors(interceptor))
 		p := new(http.Protocols)
 		p.SetHTTP1(true)
 		p.SetUnencryptedHTTP2(true)

@@ -8,22 +8,27 @@ import (
 	"strings"
 	"time"
 
-	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
 	"github.com/dusto/sigils/internal/store"
 )
 
-// Authorizer enforces RBAC and per-cluster credential minting policies (S-0008 R3, S-0009 R1, R2).
+// Authorizer enforces RBAC and per-cluster credential minting policies (S-0008 R3, S-0009 R1, R2, S-0012 R1..R3).
 type Authorizer struct {
 	store          store.Store
 	staticPolicies []store.ClusterAccessPolicy
+	rpcTable       *rpcAuthTable
 }
 
-// NewAuthorizer constructs or handles NewAuthorizer.
-func NewAuthorizer(s store.Store, staticPolicies []store.ClusterAccessPolicy) *Authorizer {
+// NewAuthorizer constructs an Authorizer and validates all sigils.v1 RPC auth options once (S-0012 R2).
+func NewAuthorizer(s store.Store, staticPolicies []store.ClusterAccessPolicy) (*Authorizer, error) {
+	table, err := loadSigilsV1RPCAuthTable()
+	if err != nil {
+		return nil, fmt.Errorf("load RPC auth options: %w", err)
+	}
 	return &Authorizer{
 		store:          s,
 		staticPolicies: staticPolicies,
-	}
+		rpcTable:       table,
+	}, nil
 }
 
 // WithStore returns a shallow copy of Authorizer that reads policies from s
@@ -36,6 +41,7 @@ func (a *Authorizer) WithStore(s store.Store) *Authorizer {
 	return &Authorizer{
 		store:          s,
 		staticPolicies: a.staticPolicies,
+		rpcTable:       a.rpcTable,
 	}
 }
 
@@ -117,56 +123,68 @@ func (a *Authorizer) AuthorizeRPC(ctx context.Context, p *Principal, procedure s
 }
 
 // AuthorizeRPCRequest checks whether principal is permitted to call the given ConnectRPC
-// procedure with the supplied request message (so mutating flags on Render* RPCs such as
-// RenderBootstrapConfig(mark_bootstrap_applied=true) require write privileges).
+// procedure with the supplied request message using the Protobuf-declared sigils.v1.rpc_auth
+// method options, failing closed on any unannotated or unknown procedure (S-0008 R3, S-0009 R1, S-0012 R1..R3).
 func (a *Authorizer) AuthorizeRPCRequest(ctx context.Context, p *Principal, procedure string, reqMsg any) error {
+	_, err := a.authorizeRPCRequestRoles(ctx, p, procedure, reqMsg)
+	return err
+}
+
+func (a *Authorizer) authorizeRPCRequestRoles(ctx context.Context, p *Principal, procedure string, reqMsg any) ([]string, error) {
 	if p == nil {
-		return ErrUnauthenticated
+		return nil, ErrUnauthenticated
 	}
-	// WhoAmI is allowed for any authenticated principal.
-	if strings.HasSuffix(procedure, "/WhoAmI") {
-		return nil
+	policy := a.rpcTable.lookup(procedure)
+	if policy == nil {
+		return nil, fmt.Errorf("%w: procedure %s has no declared authorization policy", ErrPermissionDenied, procedure)
+	}
+
+	condMut := isConditionalMutation(policy, reqMsg)
+	if !condMut && policy.allowAnyAuthenticated {
+		return nil, nil
 	}
 
 	roles, err := a.effectiveRoles(ctx, p)
 	if err != nil {
-		return err
-	}
-	if slices.Contains(roles, "admin") {
-		return nil
+		return nil, err
 	}
 
-	if slices.Contains(roles, "operator") {
-		// Operators can invoke everything except AuthService admin mutations and StateService key rotation/import/export.
-		if strings.Contains(procedure, "AuthService/") || strings.Contains(procedure, "StateService/") {
-			return fmt.Errorf("%w: operator role cannot invoke %s", ErrPermissionDenied, procedure)
-		}
-		return nil
+	allowed := policy.allowedRoles
+	if condMut {
+		allowed = policy.condAllowedRoles
 	}
-
-	if slices.Contains(roles, "executor-worker") {
-		// Strictly scoped remote worker permissions (S-0008 R3).
-		switch {
-		case strings.HasSuffix(procedure, "/GetMachine"),
-			strings.HasSuffix(procedure, "/GetOperation"),
-			strings.HasSuffix(procedure, "/RenderMachineConfig"),
-			strings.HasSuffix(procedure, "/MintTalosConfig"),
-			strings.HasSuffix(procedure, "/MintKubeconfig"),
-			strings.HasSuffix(procedure, "/ReportOperationProgress"):
-			return nil
-		default:
-			return fmt.Errorf("%w: executor-worker cannot invoke %s", ErrPermissionDenied, procedure)
+	var matched []string
+	for _, r := range roles {
+		if _, ok := allowed[r]; ok {
+			matched = append(matched, r)
 		}
 	}
-
-	if slices.Contains(roles, "viewer") {
-		if isReadOnlyRequest(procedure, reqMsg) {
-			return nil
-		}
-		return fmt.Errorf("%w: viewer role cannot invoke %s", ErrPermissionDenied, procedure)
+	if len(matched) > 0 {
+		return matched, nil
 	}
 
-	return fmt.Errorf("%w: principal %q has no authorized role for %s", ErrPermissionDenied, p.Subject, procedure)
+	return nil, fmt.Errorf("%w: principal %q (roles %v) is not permitted to invoke %s", ErrPermissionDenied, p.Subject, roles, procedure)
+}
+
+// scopedEffectiveRoles returns the principal's effective roles intersected with the roles
+// permitted by the active RPC policy (when invoked through the auth interceptor), so
+// combined-role principals cannot exercise roles disallowed on the invoked RPC.
+func (a *Authorizer) scopedEffectiveRoles(ctx context.Context, p *Principal) ([]string, error) {
+	roles, err := a.effectiveRoles(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	rpcRoles, ok := AuthorizedRolesFromContext(ctx)
+	if !ok {
+		return roles, nil
+	}
+	scoped := make([]string, 0, len(roles))
+	for _, r := range roles {
+		if slices.Contains(rpcRoles, r) {
+			scoped = append(scoped, r)
+		}
+	}
+	return scoped, nil
 }
 
 // AuthorizeConfigRender determines whether principal may retrieve rendered Talos YAML for a machine
@@ -175,7 +193,7 @@ func (a *Authorizer) AuthorizeConfigRender(ctx context.Context, p *Principal, cl
 	if p == nil {
 		return true, ErrUnauthenticated
 	}
-	roles, err := a.effectiveRoles(ctx, p)
+	roles, err := a.scopedEffectiveRoles(ctx, p)
 	if err != nil {
 		return true, err
 	}
@@ -219,7 +237,7 @@ func (a *Authorizer) AuthorizeOperationAccess(ctx context.Context, p *Principal,
 	if op == nil {
 		return fmt.Errorf("%w: operation is required", ErrPermissionDenied)
 	}
-	roles, err := a.effectiveRoles(ctx, p)
+	roles, err := a.scopedEffectiveRoles(ctx, p)
 	if err != nil {
 		return err
 	}
@@ -322,7 +340,7 @@ func (a *Authorizer) AuthorizeCredentialMint(
 	if len(requested) == 0 {
 		return 0, fmt.Errorf("%w: at least one %s role/group must be requested", ErrPermissionDenied, kind)
 	}
-	roles, err := a.effectiveRoles(ctx, p)
+	roles, err := a.scopedEffectiveRoles(ctx, p)
 	if err != nil {
 		return 0, err
 	}
@@ -399,30 +417,6 @@ func allRequestedPermitted(requested, allowed []string) bool {
 		if !slices.Contains(allowed, reqItem) {
 			return false
 		}
-	}
-	return true
-}
-
-func isReadOnlyProcedure(proc string) bool {
-	idx := strings.LastIndex(proc, "/")
-	if idx < 0 {
-		return false
-	}
-	method := proc[idx+1:]
-	for _, prefix := range []string{"Get", "List", "Preview", "Render", "Diff", "Resolve", "Watch", "Test", "WhoAmI"} {
-		if strings.HasPrefix(method, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func isReadOnlyRequest(proc string, reqMsg any) bool {
-	if !isReadOnlyProcedure(proc) {
-		return false
-	}
-	if m, ok := reqMsg.(*sigilsv1.RenderBootstrapConfigRequest); ok && m.GetMarkBootstrapApplied() {
-		return false
 	}
 	return true
 }

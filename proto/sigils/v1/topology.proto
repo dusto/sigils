@@ -3,6 +3,7 @@ syntax = "proto3";
 package sigils.v1;
 
 import "google/protobuf/timestamp.proto";
+import "sigils/v1/options.proto";
 
 message TopologyNode {
   string id = 1;
@@ -107,12 +108,68 @@ message ListNodeMachinesResponse {
 }
 
 service TopologyService {
-  rpc CreateTopologyNode(CreateTopologyNodeRequest) returns (CreateTopologyNodeResponse);
-  rpc GetTopologyNode(GetTopologyNodeRequest) returns (GetTopologyNodeResponse);
-  rpc ListTopologyNodes(ListTopologyNodesRequest) returns (ListTopologyNodesResponse);
-  rpc UpdateTopologyNode(UpdateTopologyNodeRequest) returns (UpdateTopologyNodeResponse);
-  rpc DeleteTopologyNode(DeleteTopologyNodeRequest) returns (DeleteTopologyNodeResponse);
-  rpc EnsureTopologyPath(EnsureTopologyPathRequest) returns (EnsureTopologyPathResponse);
-  rpc GetTopologyTree(GetTopologyTreeRequest) returns (GetTopologyTreeResponse);
-  rpc ListNodeMachines(ListNodeMachinesRequest) returns (ListNodeMachinesResponse);
+  rpc CreateTopologyNode(CreateTopologyNodeRequest) returns (CreateTopologyNodeResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "topology_node"
+    };
+  }
+  rpc GetTopologyNode(GetTopologyNodeRequest) returns (GetTopologyNodeResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "topology_node"
+    };
+  }
+  rpc ListTopologyNodes(ListTopologyNodesRequest) returns (ListTopologyNodesResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "topology_node"
+    };
+  }
+  rpc UpdateTopologyNode(UpdateTopologyNodeRequest) returns (UpdateTopologyNodeResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "topology_node"
+    };
+  }
+  rpc DeleteTopologyNode(DeleteTopologyNodeRequest) returns (DeleteTopologyNodeResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "topology_node"
+    };
+  }
+  rpc EnsureTopologyPath(EnsureTopologyPathRequest) returns (EnsureTopologyPathResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "topology_node"
+    };
+  }
+  rpc GetTopologyTree(GetTopologyTreeRequest) returns (GetTopologyTreeResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "topology_node"
+    };
+  }
+  rpc ListNodeMachines(ListNodeMachinesRequest) returns (ListNodeMachinesResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "topology_node"
+    };
+  }
 }

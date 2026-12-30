@@ -147,16 +147,34 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) store.Store
 			t.Fatalf("GetClusterByName mismatch: got=%+v err=%v", gotC, err)
 		}
 
+		baseAuditTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		if err := s.InsertAuditEvent(ctx, &store.AuditEvent{
-			Action:  "ClusterService.CreateCluster",
-			Subject: "alice",
-			Outcome: "success",
+			Timestamp: baseAuditTime,
+			Action:    "ClusterService.CreateCluster",
+			Subject:   "alice",
+			Outcome:   "success",
 		}); err != nil {
 			t.Fatalf("InsertAuditEvent: %v", err)
 		}
-		events, err := s.ListAuditEvents(ctx, store.AuditFilter{Subject: "alice"})
-		if err != nil || len(events) != 1 {
-			t.Fatalf("ListAuditEvents failed: len=%d err=%v", len(events), err)
+		// Insert >100 newer unrelated audit events to verify SQL filters are applied BEFORE LIMIT.
+		for i := 1; i <= 120; i++ {
+			if err := s.InsertAuditEvent(ctx, &store.AuditEvent{
+				Timestamp: baseAuditTime.Add(time.Duration(i) * time.Second),
+				Action:    "InventoryService.ListMachines",
+				Subject:   "bob",
+				Outcome:   "denied",
+			}); err != nil {
+				t.Fatalf("InsertAuditEvent noise %d: %v", i, err)
+			}
+		}
+		events, err := s.ListAuditEvents(ctx, store.AuditFilter{
+			Action:  "ClusterService.CreateCluster",
+			Subject: "alice",
+			Outcome: "success",
+			Limit:   10,
+		})
+		if err != nil || len(events) != 1 || events[0].Subject != "alice" || events[0].Action != "ClusterService.CreateCluster" {
+			t.Fatalf("ListAuditEvents filter-before-LIMIT failed: len=%d events=%+v err=%v", len(events), events, err)
 		}
 
 		// Verify AttachOperationExecution atomically transitions PENDING -> RUNNING

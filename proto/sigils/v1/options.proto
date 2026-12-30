@@ -1,0 +1,83 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+import "google/protobuf/descriptor.proto";
+
+// Role identifies a control-plane RBAC management role evaluated by Authorizer (S-0009 R1, S-0012 R1).
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_ADMIN = 1;
+  ROLE_OPERATOR = 2;
+  ROLE_VIEWER = 3;
+  ROLE_EXECUTOR_WORKER = 4;
+}
+
+// AuditPolicy controls when an RPC emits persisted audit_events and whether audit
+// write failures fail closed (S-0009 R3, S-0012 R4).
+enum AuditPolicy {
+  AUDIT_POLICY_UNSPECIFIED = 0;
+  // Record audit events only on unauthenticated, denied, or failed calls.
+  AUDIT_POLICY_ON_FAILURE = 1;
+  // Record audit events on both success and failure (best-effort write on success).
+  AUDIT_POLICY_ALWAYS = 2;
+  // Record audit events on both success and failure, failing closed with CodeInternal
+  // if persisting the audit event fails.
+  AUDIT_POLICY_SECURITY_CRITICAL = 3;
+}
+
+// RpcAuthOptions declares static RBAC, read-only, conditional-mutation, and audit
+// metadata for a sigils.v1 control-plane RPC (S-0012 R1..R4).
+message RpcAuthOptions {
+  // Management roles allowed to invoke this RPC under normal (non-conditional-mutation) execution.
+  // Must be non-empty unless allow_any_authenticated is true.
+  repeated Role allowed_roles = 1;
+
+  // When true, any authenticated principal may invoke this RPC even with no management roles
+  // (e.g., AuthService.WhoAmI). Mutually exclusive with non-empty allowed_roles.
+  bool allow_any_authenticated = 2;
+
+  // Marks the RPC as read-only under its baseline invocation (before any conditional_mutation_field).
+  bool read_only = 3;
+
+  // Baseline audit policy for this RPC. Must not be AUDIT_POLICY_UNSPECIFIED.
+  AuditPolicy audit_policy = 4;
+
+  // Default audit_events.resource_type for this RPC (may be refined by payload-specific
+  // audit metadata extraction, e.g., RenderBootstrapConfig machine vs cluster).
+  string resource_type = 5;
+
+  // Optional proto field name of a boolean field on the unary request message that,
+  // when true, escalates the request from read-only to a state mutation
+  // (e.g., "mark_bootstrap_applied" on RenderBootstrapConfigRequest).
+  string conditional_mutation_field = 6;
+
+  // Roles allowed when conditional_mutation_field is true (or when no request message
+  // is supplied). Required whenever conditional_mutation_field is non-empty.
+  repeated Role conditional_mutation_allowed_roles = 7;
+
+  // Audit policy applied when conditional_mutation_field is true. Required (and must be
+  // AUDIT_POLICY_ALWAYS or AUDIT_POLICY_SECURITY_CRITICAL) whenever conditional_mutation_field
+  // is non-empty.
+  AuditPolicy conditional_mutation_audit_policy = 8;
+
+  // Optional human-readable note documenting secondary handler-level authorization
+  // guards (e.g., AuthorizeConfigRender, AuthorizeCredentialMint, AuthorizeOperationAccess).
+  string note = 9;
+
+  // When true (valid only on non-read-only unary RPCs with AUDIT_POLICY_SECURITY_CRITICAL),
+  // the auth interceptor executes the handler and persists its success audit_events record
+  // within the same store transaction so audit persistence failures roll back the mutation
+  // atomically (S-0012 R4).
+  bool transactional_audit = 10;
+
+  // Optional proto field name of a scalar boolean field on the unary request message
+  // (e.g., "dry_run" on ImportStateRequest) that, when true, skips the outer audit
+  // transaction because the request commits no database mutations. Valid only when
+  // transactional_audit is true.
+  string transactional_audit_skip_field = 11;
+}
+
+extend google.protobuf.MethodOptions {
+  RpcAuthOptions rpc_auth = 50001;
+}

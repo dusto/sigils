@@ -3,6 +3,7 @@ syntax = "proto3";
 package sigils.v1;
 
 import "google/protobuf/timestamp.proto";
+import "sigils/v1/options.proto";
 
 message Operation {
   string id = 1;
@@ -152,15 +153,96 @@ message WatchOperationResponse {
 }
 
 service OperationsService {
-  rpc ApplyMachineConfig(ApplyMachineConfigRequest) returns (ApplyMachineConfigResponse);
-  rpc BootstrapCluster(BootstrapClusterRequest) returns (BootstrapClusterResponse);
-  rpc ReconcileCluster(ReconcileClusterRequest) returns (ReconcileClusterResponse);
-  rpc DecommissionMachine(DecommissionMachineRequest) returns (DecommissionMachineResponse);
-  rpc MoveMachine(MoveMachineRequest) returns (MoveMachineResponse);
-  rpc UpgradeTalos(UpgradeTalosRequest) returns (UpgradeTalosResponse);
-  rpc UpgradeKubernetes(UpgradeKubernetesRequest) returns (UpgradeKubernetesResponse);
-  rpc ReportOperationProgress(ReportOperationProgressRequest) returns (ReportOperationProgressResponse);
-  rpc GetOperation(GetOperationRequest) returns (GetOperationResponse);
-  rpc ListOperations(ListOperationsRequest) returns (ListOperationsResponse);
-  rpc WatchOperation(WatchOperationRequest) returns (stream WatchOperationResponse);
+  rpc ApplyMachineConfig(ApplyMachineConfigRequest) returns (ApplyMachineConfigResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "operation"
+    };
+  }
+  rpc BootstrapCluster(BootstrapClusterRequest) returns (BootstrapClusterResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "operation"
+    };
+  }
+  rpc ReconcileCluster(ReconcileClusterRequest) returns (ReconcileClusterResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "operation"
+    };
+  }
+  rpc DecommissionMachine(DecommissionMachineRequest) returns (DecommissionMachineResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "operation"
+    };
+  }
+  rpc MoveMachine(MoveMachineRequest) returns (MoveMachineResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "operation"
+    };
+  }
+  rpc UpgradeTalos(UpgradeTalosRequest) returns (UpgradeTalosResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "operation"
+    };
+  }
+  rpc UpgradeKubernetes(UpgradeKubernetesRequest) returns (UpgradeKubernetesResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "operation"
+    };
+  }
+  rpc ReportOperationProgress(ReportOperationProgressRequest) returns (ReportOperationProgressResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_EXECUTOR_WORKER]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "operation"
+      note: "Handler enforces AuthorizeOperationAccess assigned executor identity and cluster scope (S-0008 R3)"
+    };
+  }
+  rpc GetOperation(GetOperationRequest) returns (GetOperationResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER, ROLE_EXECUTOR_WORKER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "operation"
+      note: "Handler enforces AuthorizeOperationAccess for executor-worker callers (S-0008 R3); executor status reconciliation writes emit transactional audit events (S-0009 R3)"
+    };
+  }
+  rpc ListOperations(ListOperationsRequest) returns (ListOperationsResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "operation"
+      note: "Executor status reconciliation writes emit transactional audit events (S-0009 R3)"
+    };
+  }
+  rpc WatchOperation(WatchOperationRequest) returns (stream WatchOperationResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "operation"
+      note: "Server-streaming; executor status reconciliation writes emit transactional audit events (S-0009 R3)"
+    };
+  }
 }

@@ -1447,23 +1447,18 @@ func (s *Store) ListAuditEvents(ctx context.Context, filter store.AuditFilter) (
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := s.reader().ListAuditEvents(ctx, int64(limit))
+	rows, err := s.reader().ListAuditEvents(ctx, sqlcgen.ListAuditEventsParams{
+		Action:     filter.Action,
+		Subject:    filter.Subject,
+		Outcome:    filter.Outcome,
+		LimitCount: int64(limit),
+	})
 	if err != nil {
 		return nil, mapErr(err)
 	}
 	out := make([]*store.AuditEvent, 0, len(rows))
 	for _, r := range rows {
-		ev := toAuditEvent(r)
-		if filter.Action != "" && ev.Action != filter.Action {
-			continue
-		}
-		if filter.Subject != "" && ev.Subject != filter.Subject {
-			continue
-		}
-		if filter.Outcome != "" && ev.Outcome != filter.Outcome {
-			continue
-		}
-		out = append(out, ev)
+		out = append(out, toAuditEvent(r))
 	}
 	return out, nil
 }

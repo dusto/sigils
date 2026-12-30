@@ -822,7 +822,7 @@ var File_sigils_v1_pool_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_pool_proto_rawDesc = "" +
 	"\n" +
-	"\x14sigils/v1/pool.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xc3\x03\n" +
+	"\x14sigils/v1/pool.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"\xc3\x03\n" +
 	"\vMachinePool\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
@@ -891,17 +891,23 @@ const file_sigils_v1_pool_proto_rawDesc = "" +
 	"\x13desired_config_hash\x18\x02 \x01(\tR\x11desiredConfigHash\x12!\n" +
 	"\fschematic_id\x18\x03 \x01(\tR\vschematicId\x12'\n" +
 	"\x0finstaller_image\x18\x04 \x01(\tR\x0einstallerImage\x12\x1a\n" +
-	"\bwarnings\x18\x05 \x03(\tR\bwarnings2\xdc\x03\n" +
-	"\x12MachinePoolService\x12I\n" +
+	"\bwarnings\x18\x05 \x03(\tR\bwarnings2\xc0\x05\n" +
+	"\x12MachinePoolService\x12c\n" +
 	"\n" +
-	"CreatePool\x12\x1c.sigils.v1.CreatePoolRequest\x1a\x1d.sigils.v1.CreatePoolResponse\x12@\n" +
-	"\aGetPool\x12\x19.sigils.v1.GetPoolRequest\x1a\x1a.sigils.v1.GetPoolResponse\x12F\n" +
-	"\tListPools\x12\x1b.sigils.v1.ListPoolsRequest\x1a\x1c.sigils.v1.ListPoolsResponse\x12I\n" +
+	"CreatePool\x12\x1c.sigils.v1.CreatePoolRequest\x1a\x1d.sigils.v1.CreatePoolResponse\"\x18\x8a\xb5\x18\x14\n" +
+	"\x02\x01\x02 \x02*\fmachine_pool\x12]\n" +
+	"\aGetPool\x12\x19.sigils.v1.GetPoolRequest\x1a\x1a.sigils.v1.GetPoolResponse\"\x1b\x8a\xb5\x18\x17\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\fmachine_pool\x12c\n" +
+	"\tListPools\x12\x1b.sigils.v1.ListPoolsRequest\x1a\x1c.sigils.v1.ListPoolsResponse\"\x1b\x8a\xb5\x18\x17\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\fmachine_pool\x12c\n" +
 	"\n" +
-	"UpdatePool\x12\x1c.sigils.v1.UpdatePoolRequest\x1a\x1d.sigils.v1.UpdatePoolResponse\x12I\n" +
+	"UpdatePool\x12\x1c.sigils.v1.UpdatePoolRequest\x1a\x1d.sigils.v1.UpdatePoolResponse\"\x18\x8a\xb5\x18\x14\n" +
+	"\x02\x01\x02 \x02*\fmachine_pool\x12c\n" +
 	"\n" +
-	"DeletePool\x12\x1c.sigils.v1.DeletePoolRequest\x1a\x1d.sigils.v1.DeletePoolResponse\x12[\n" +
-	"\x10RenderPoolConfig\x12\".sigils.v1.RenderPoolConfigRequest\x1a#.sigils.v1.RenderPoolConfigResponseB\x95\x01\n" +
+	"DeletePool\x12\x1c.sigils.v1.DeletePoolRequest\x1a\x1d.sigils.v1.DeletePoolResponse\"\x18\x8a\xb5\x18\x14\n" +
+	"\x02\x01\x02 \x02*\fmachine_pool\x12\xb6\x01\n" +
+	"\x10RenderPoolConfig\x12\".sigils.v1.RenderPoolConfigRequest\x1a#.sigils.v1.RenderPoolConfigResponse\"Y\x8a\xb5\x18U\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\fmachine_poolJ<Handler enforces AuthorizeConfigRender redaction (S-0008 R3)B\x95\x01\n" +
 	"\rcom.sigils.v1B\tPoolProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -971,6 +977,7 @@ func file_sigils_v1_pool_proto_init() {
 	if File_sigils_v1_pool_proto != nil {
 		return
 	}
+	file_sigils_v1_options_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

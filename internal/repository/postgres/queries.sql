@@ -281,4 +281,9 @@ INSERT INTO audit_events (
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);
 
 -- name: ListAuditEvents :many
-SELECT * FROM audit_events ORDER BY timestamp DESC LIMIT $1;
+SELECT * FROM audit_events
+WHERE (sqlc.arg(action)::text = '' OR action = sqlc.arg(action)::text)
+  AND (sqlc.arg(subject)::text = '' OR subject = sqlc.arg(subject)::text)
+  AND (sqlc.arg(outcome)::text = '' OR outcome = sqlc.arg(outcome)::text)
+ORDER BY timestamp DESC
+LIMIT sqlc.arg(limit_count);

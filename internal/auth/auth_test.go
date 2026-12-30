@@ -173,9 +173,15 @@ func TestFlexibleAuthOIDCExtAuthzMTLSServiceTokensRBACCredentialsAndAudit(t *tes
 	if err != nil {
 		t.Fatalf("NewChain: %v", err)
 	}
-	authz := auth.NewAuthorizer(st, authCfg.Policies)
+	authz, err := auth.NewAuthorizer(st, authCfg.Policies)
+	if err != nil {
+		t.Fatalf("NewAuthorizer: %v", err)
+	}
 	auditLogger := auth.NewAuditLogger(st, nil)
-	interceptor := auth.NewConnectInterceptor(chain, authz, auditLogger)
+	interceptor, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
+	if err != nil {
+		t.Fatalf("NewConnectInterceptor: %v", err)
+	}
 
 	svcs := api.NewServices(api.Dependencies{
 		Store:        st,
@@ -893,7 +899,10 @@ func runSingleConnCallbackAuthTest(t *testing.T, st store.Store) {
 		t.Fatalf("CreateOperation: %v", err)
 	}
 
-	authz := auth.NewAuthorizer(st, nil)
+	authz, err := auth.NewAuthorizer(st, nil)
+	if err != nil {
+		t.Fatalf("NewAuthorizer: %v", err)
+	}
 	svcs := api.NewServices(api.Dependencies{
 		Store:      st,
 		KeyManager: km,

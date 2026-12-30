@@ -68,7 +68,10 @@ func TestAuditRecordsCaptureResourceIDsAndCredentialMintDetails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("auth.NewChain: %v", err)
 	}
-	authz := auth.NewAuthorizer(st, authCfg.Policies)
+	authz, err := auth.NewAuthorizer(st, authCfg.Policies)
+	if err != nil {
+		t.Fatalf("auth.NewAuthorizer: %v", err)
+	}
 	auditLogger := auth.NewAuditLogger(st, nil)
 
 	svcs := api.NewServices(api.Dependencies{
@@ -80,7 +83,11 @@ func TestAuditRecordsCaptureResourceIDsAndCredentialMintDetails(t *testing.T) {
 		AuthHandler:  api.NewAuthHandler(st),
 		CredHandler:  api.NewCredentialHandler(st, km, nil, authz, nil),
 	})
-	mux := api.NewMux(svcs, connect.WithInterceptors(auth.NewConnectInterceptor(chain, authz, auditLogger)))
+	interceptor, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
+	if err != nil {
+		t.Fatalf("auth.NewConnectInterceptor: %v", err)
+	}
+	mux := api.NewMux(svcs, connect.WithInterceptors(interceptor))
 	srv := httptest.NewServer(auth.HTTPContextMiddleware(mux))
 	defer srv.Close()
 
@@ -307,7 +314,10 @@ func TestRenderBootstrapConfigMarkAppliedAuditedAndDeniedForViewer(t *testing.T)
 	if err != nil {
 		t.Fatalf("auth.NewChain: %v", err)
 	}
-	authz := auth.NewAuthorizer(st, nil)
+	authz, err := auth.NewAuthorizer(st, nil)
+	if err != nil {
+		t.Fatalf("auth.NewAuthorizer: %v", err)
+	}
 	auditLogger := auth.NewAuditLogger(st, nil)
 
 	svcs := api.NewServices(api.Dependencies{
@@ -319,7 +329,11 @@ func TestRenderBootstrapConfigMarkAppliedAuditedAndDeniedForViewer(t *testing.T)
 		AuthHandler:  api.NewAuthHandler(st),
 		CredHandler:  api.NewCredentialHandler(st, km, nil, authz, nil),
 	})
-	mux := api.NewMux(svcs, connect.WithInterceptors(auth.NewConnectInterceptor(chain, authz, auditLogger)))
+	interceptor, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
+	if err != nil {
+		t.Fatalf("auth.NewConnectInterceptor: %v", err)
+	}
+	mux := api.NewMux(svcs, connect.WithInterceptors(interceptor))
 	srv := httptest.NewServer(auth.HTTPContextMiddleware(mux))
 	defer srv.Close()
 

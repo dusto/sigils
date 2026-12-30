@@ -3,6 +3,7 @@ syntax = "proto3";
 package sigils.v1;
 
 import "google/protobuf/timestamp.proto";
+import "sigils/v1/options.proto";
 
 message LabelRule {
   string id = 1;
@@ -71,10 +72,52 @@ message TestLabelRuleResponse {
 }
 
 service LabelRuleService {
-  rpc CreateLabelRule(CreateLabelRuleRequest) returns (CreateLabelRuleResponse);
-  rpc GetLabelRule(GetLabelRuleRequest) returns (GetLabelRuleResponse);
-  rpc ListLabelRules(ListLabelRulesRequest) returns (ListLabelRulesResponse);
-  rpc UpdateLabelRule(UpdateLabelRuleRequest) returns (UpdateLabelRuleResponse);
-  rpc DeleteLabelRule(DeleteLabelRuleRequest) returns (DeleteLabelRuleResponse);
-  rpc TestLabelRule(TestLabelRuleRequest) returns (TestLabelRuleResponse);
+  rpc CreateLabelRule(CreateLabelRuleRequest) returns (CreateLabelRuleResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "label_rule"
+    };
+  }
+  rpc GetLabelRule(GetLabelRuleRequest) returns (GetLabelRuleResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "label_rule"
+    };
+  }
+  rpc ListLabelRules(ListLabelRulesRequest) returns (ListLabelRulesResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "label_rule"
+    };
+  }
+  rpc UpdateLabelRule(UpdateLabelRuleRequest) returns (UpdateLabelRuleResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "label_rule"
+    };
+  }
+  rpc DeleteLabelRule(DeleteLabelRuleRequest) returns (DeleteLabelRuleResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "label_rule"
+    };
+  }
+  rpc TestLabelRule(TestLabelRuleRequest) returns (TestLabelRuleResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "label_rule"
+    };
+  }
 }

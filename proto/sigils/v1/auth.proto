@@ -3,6 +3,7 @@ syntax = "proto3";
 package sigils.v1;
 
 import "google/protobuf/timestamp.proto";
+import "sigils/v1/options.proto";
 
 message Principal {
   string issuer = 1;
@@ -119,12 +120,72 @@ message ListAuditEventsResponse {
 }
 
 service AuthService {
-  rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse);
-  rpc CreateServiceToken(CreateServiceTokenRequest) returns (CreateServiceTokenResponse);
-  rpc ListServiceTokens(ListServiceTokensRequest) returns (ListServiceTokensResponse);
-  rpc RevokeServiceToken(RevokeServiceTokenRequest) returns (RevokeServiceTokenResponse);
-  rpc UpsertClusterPolicy(UpsertClusterPolicyRequest) returns (UpsertClusterPolicyResponse);
-  rpc ListClusterPolicies(ListClusterPoliciesRequest) returns (ListClusterPoliciesResponse);
-  rpc DeleteClusterPolicy(DeleteClusterPolicyRequest) returns (DeleteClusterPolicyResponse);
-  rpc ListAuditEvents(ListAuditEventsRequest) returns (ListAuditEventsResponse);
+  rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allow_any_authenticated: true
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "auth"
+    };
+  }
+  rpc CreateServiceToken(CreateServiceTokenRequest) returns (CreateServiceTokenResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: false
+      audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
+      resource_type: "service_token"
+      transactional_audit: true
+    };
+  }
+  rpc ListServiceTokens(ListServiceTokensRequest) returns (ListServiceTokensResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "service_token"
+    };
+  }
+  rpc RevokeServiceToken(RevokeServiceTokenRequest) returns (RevokeServiceTokenResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: false
+      audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
+      resource_type: "service_token"
+      transactional_audit: true
+    };
+  }
+  rpc UpsertClusterPolicy(UpsertClusterPolicyRequest) returns (UpsertClusterPolicyResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: false
+      audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
+      resource_type: "cluster_access_policy"
+      transactional_audit: true
+    };
+  }
+  rpc ListClusterPolicies(ListClusterPoliciesRequest) returns (ListClusterPoliciesResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "cluster_access_policy"
+    };
+  }
+  rpc DeleteClusterPolicy(DeleteClusterPolicyRequest) returns (DeleteClusterPolicyResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: false
+      audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
+      resource_type: "cluster_access_policy"
+      transactional_audit: true
+    };
+  }
+  rpc ListAuditEvents(ListAuditEventsRequest) returns (ListAuditEventsResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "auth"
+    };
+  }
 }

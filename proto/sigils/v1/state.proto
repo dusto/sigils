@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package sigils.v1;
 
+import "sigils/v1/options.proto";
+
 message ExportStateRequest {
   bytes target_public_key = 1;
   string target_key_id = 2;
@@ -49,8 +51,39 @@ message GetEncryptionPublicKeyResponse {
 }
 
 service StateService {
-  rpc GetEncryptionPublicKey(GetEncryptionPublicKeyRequest) returns (GetEncryptionPublicKeyResponse);
-  rpc ExportState(ExportStateRequest) returns (ExportStateResponse);
-  rpc ImportState(ImportStateRequest) returns (ImportStateResponse);
-  rpc RotateMasterKey(RotateMasterKeyRequest) returns (RotateMasterKeyResponse);
+  rpc GetEncryptionPublicKey(GetEncryptionPublicKeyRequest) returns (GetEncryptionPublicKeyResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "state"
+    };
+  }
+  rpc ExportState(ExportStateRequest) returns (ExportStateResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: false
+      audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
+      resource_type: "state"
+    };
+  }
+  rpc ImportState(ImportStateRequest) returns (ImportStateResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: false
+      audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
+      resource_type: "state"
+      transactional_audit: true
+      transactional_audit_skip_field: "dry_run"
+    };
+  }
+  rpc RotateMasterKey(RotateMasterKeyRequest) returns (RotateMasterKeyResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: false
+      audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
+      resource_type: "state"
+      transactional_audit: true
+    };
+  }
 }

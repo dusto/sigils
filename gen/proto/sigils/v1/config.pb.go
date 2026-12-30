@@ -541,7 +541,7 @@ var File_sigils_v1_config_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_config_proto_rawDesc = "" +
 	"\n" +
-	"\x16sigils/v1/config.proto\x12\tsigils.v1\"\xda\x01\n" +
+	"\x16sigils/v1/config.proto\x12\tsigils.v1\x1a\x17sigils/v1/options.proto\"\xda\x01\n" +
 	"\x0fProvenanceEntry\x12\x14\n" +
 	"\x05stage\x18\x01 \x01(\x05R\x05stage\x12\x1d\n" +
 	"\n" +
@@ -603,11 +603,14 @@ const file_sigils_v1_config_proto_rawDesc = "" +
 	"\x13desired_config_hash\x18\x01 \x01(\tR\x11desiredConfigHash\x12.\n" +
 	"\x13applied_config_hash\x18\x02 \x01(\tR\x11appliedConfigHash\x12\x17\n" +
 	"\ain_sync\x18\x03 \x01(\bR\x06inSync\x12\x12\n" +
-	"\x04diff\x18\x04 \x01(\tR\x04diff2\xc1\x02\n" +
-	"\rConfigService\x12j\n" +
-	"\x15RenderBootstrapConfig\x12'.sigils.v1.RenderBootstrapConfigRequest\x1a(.sigils.v1.RenderBootstrapConfigResponse\x12d\n" +
-	"\x13RenderMachineConfig\x12%.sigils.v1.RenderMachineConfigRequest\x1a&.sigils.v1.RenderMachineConfigResponse\x12^\n" +
-	"\x11DiffMachineConfig\x12#.sigils.v1.DiffMachineConfigRequest\x1a$.sigils.v1.DiffMachineConfigResponseB\x97\x01\n" +
+	"\x04diff\x18\x04 \x01(\tR\x04diff2\x8f\x05\n" +
+	"\rConfigService\x12\x8c\x02\n" +
+	"\x15RenderBootstrapConfig\x12'.sigils.v1.RenderBootstrapConfigRequest\x1a(.sigils.v1.RenderBootstrapConfigResponse\"\x9f\x01\x8a\xb5\x18\x9a\x01\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\x06config2\x16mark_bootstrap_applied:\x02\x01\x02@\x02JiHandler enforces AuthorizeConfigRender redaction; mark_bootstrap_applied=true mutates machine sync_status\x12\xf7\x01\n" +
+	"\x13RenderMachineConfig\x12%.sigils.v1.RenderMachineConfigRequest\x1a&.sigils.v1.RenderMachineConfigResponse\"\x90\x01\x8a\xb5\x18\x8b\x01\n" +
+	"\x04\x01\x02\x03\x04\x18\x01 \x01*\x06configJwHandler enforces AuthorizeConfigRender redaction and blocks executor-worker access to control-plane configs (S-0008 R3)\x12u\n" +
+	"\x11DiffMachineConfig\x12#.sigils.v1.DiffMachineConfigRequest\x1a$.sigils.v1.DiffMachineConfigResponse\"\x15\x8a\xb5\x18\x11\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\x06configB\x97\x01\n" +
 	"\rcom.sigils.v1B\vConfigProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -660,6 +663,7 @@ func file_sigils_v1_config_proto_init() {
 	if File_sigils_v1_config_proto != nil {
 		return
 	}
+	file_sigils_v1_options_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

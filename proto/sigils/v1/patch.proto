@@ -3,6 +3,7 @@ syntax = "proto3";
 package sigils.v1;
 
 import "google/protobuf/timestamp.proto";
+import "sigils/v1/options.proto";
 
 message Patch {
   string id = 1;
@@ -139,14 +140,84 @@ message DeletePatchBindingRequest {
 message DeletePatchBindingResponse {}
 
 service PatchService {
-  rpc CreatePatch(CreatePatchRequest) returns (CreatePatchResponse);
-  rpc GetPatch(GetPatchRequest) returns (GetPatchResponse);
-  rpc ListPatches(ListPatchesRequest) returns (ListPatchesResponse);
-  rpc UpdatePatch(UpdatePatchRequest) returns (UpdatePatchResponse);
-  rpc DeletePatch(DeletePatchRequest) returns (DeletePatchResponse);
-  rpc ValidatePatch(ValidatePatchRequest) returns (ValidatePatchResponse);
-  rpc CreatePatchBinding(CreatePatchBindingRequest) returns (CreatePatchBindingResponse);
-  rpc UpdatePatchBinding(UpdatePatchBindingRequest) returns (UpdatePatchBindingResponse);
-  rpc ListPatchBindings(ListPatchBindingsRequest) returns (ListPatchBindingsResponse);
-  rpc DeletePatchBinding(DeletePatchBindingRequest) returns (DeletePatchBindingResponse);
+  rpc CreatePatch(CreatePatchRequest) returns (CreatePatchResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "patch"
+    };
+  }
+  rpc GetPatch(GetPatchRequest) returns (GetPatchResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "patch"
+    };
+  }
+  rpc ListPatches(ListPatchesRequest) returns (ListPatchesResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "patch"
+    };
+  }
+  rpc UpdatePatch(UpdatePatchRequest) returns (UpdatePatchResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "patch"
+    };
+  }
+  rpc DeletePatch(DeletePatchRequest) returns (DeletePatchResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "patch"
+    };
+  }
+  rpc ValidatePatch(ValidatePatchRequest) returns (ValidatePatchResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "patch"
+    };
+  }
+  rpc CreatePatchBinding(CreatePatchBindingRequest) returns (CreatePatchBindingResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "patch_binding"
+    };
+  }
+  rpc UpdatePatchBinding(UpdatePatchBindingRequest) returns (UpdatePatchBindingResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "patch_binding"
+    };
+  }
+  rpc ListPatchBindings(ListPatchBindingsRequest) returns (ListPatchBindingsResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "patch_binding"
+    };
+  }
+  rpc DeletePatchBinding(DeletePatchBindingRequest) returns (DeletePatchBindingResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "patch_binding"
+    };
+  }
 }

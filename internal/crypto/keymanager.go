@@ -79,6 +79,28 @@ type KeyManager interface {
 	RewrapEnvelope(ctx context.Context, env *Envelope) (*Envelope, error)
 }
 
+// StagedKeyRotation holds a freshly generated master key that can re-wrap envelopes without
+// switching the active key until Commit is called, and can be cleanly discarded via Abort.
+type StagedKeyRotation interface {
+	KeyID() string
+	RewrapEnvelope(ctx context.Context, env *Envelope) (*Envelope, error)
+	Commit(ctx context.Context) error
+	Abort(ctx context.Context) error
+}
+
+// StagedKeyRotator is an optional KeyManager extension supporting two-phase master key
+// rotation so database re-wrapping and audit persistence commit before the new key becomes active,
+// with recoverable activation when post-commit activation fails or commit acknowledgement is lost.
+type StagedKeyRotator interface {
+	StageRotateMasterKey(ctx context.Context) (StagedKeyRotation, error)
+	PendingActivationKeyID() string
+	ResumeStagedRotation(ctx context.Context, keyID string) (StagedKeyRotation, error)
+	ActivateKey(ctx context.Context, keyID string) error
+	HasKey(keyID string) bool
+	IsKeyNewerThan(candidateID, baseID string) bool
+	IsKeyNewerThanActive(keyID string) bool
+}
+
 type keyFileRecord struct {
 	ActiveKeyID string               `json:"active_key_id"`
 	Keys        map[string]storedKey `json:"keys"`
@@ -92,11 +114,12 @@ type storedKey struct {
 
 // LocalKeyManager implements KeyManager using Go stdlib ML-KEM-1024 HPKE + AES-256-GCM + HKDF-SHA-384.
 type LocalKeyManager struct {
-	mu          sync.RWMutex
-	filePath    string
-	activeKeyID string
-	keys        map[string]*mlkem.DecapsulationKey1024
-	createdAt   map[string]time.Time
+	mu                 sync.RWMutex
+	filePath           string
+	activeKeyID        string
+	pendingActiveKeyID string
+	keys               map[string]*mlkem.DecapsulationKey1024
+	createdAt          map[string]time.Time
 }
 
 // NewEphemeralKeyManager creates an in-memory ML-KEM-1024 KeyManager (useful for tests).
@@ -256,6 +279,228 @@ func (km *LocalKeyManager) Open(ctx context.Context, env *Envelope) ([]byte, err
 		return nil, fmt.Errorf("decrypt envelope ciphertext: %w", err)
 	}
 	return plaintext, nil
+}
+
+// StageRotateMasterKey generates and durably stages a new ML-KEM-1024 master key without
+// changing activeKeyID until Commit is called. If the caller's database/audit transaction
+// definitively rolls back before commit, Abort removes the staged key from memory and disk
+// while leaving the previous active key intact (S-0002 R2, S-0012 R4).
+func (km *LocalKeyManager) StageRotateMasterKey(_ context.Context) (StagedKeyRotation, error) {
+	dk, err := mlkem.GenerateKey1024()
+	if err != nil {
+		return nil, fmt.Errorf("generate ML-KEM-1024 key: %w", err)
+	}
+	newID := "mlkem1024-" + uuid.NewString()
+
+	km.mu.Lock()
+	defer km.mu.Unlock()
+	now := time.Now().UTC()
+	if activeTime, ok := km.createdAt[km.activeKeyID]; ok && !now.After(activeTime) {
+		now = activeTime.Add(time.Nanosecond)
+	}
+	baseActiveID := km.activeKeyID
+	if km.filePath != "" {
+		// Persist the staged key under Keys while preserving the existing ActiveKeyID so
+		// crash recovery and ambiguous-commit recovery can still decrypt committed envelopes.
+		rec := km.buildRecordLocked(km.activeKeyID, map[string]*mlkem.DecapsulationKey1024{newID: dk}, map[string]time.Time{newID: now}, "")
+		if err := km.persistRecordLocked(rec); err != nil {
+			return nil, err
+		}
+	}
+	km.keys[newID] = dk
+	km.createdAt[newID] = now
+	return &localStagedRotation{
+		km:              km,
+		keyID:           newID,
+		baseActiveKeyID: baseActiveID,
+		dk:              dk,
+	}, nil
+}
+
+// PendingActivationKeyID returns the staged key ID whose post-commit activation failed and
+// still needs to be activated, or empty string if no activation is pending.
+func (km *LocalKeyManager) PendingActivationKeyID() string {
+	km.mu.RLock()
+	defer km.mu.RUnlock()
+	return km.pendingActiveKeyID
+}
+
+// HasKey reports whether keyID is loaded in km's key ring (active or historical/staged).
+func (km *LocalKeyManager) HasKey(keyID string) bool {
+	km.mu.RLock()
+	defer km.mu.RUnlock()
+	_, ok := km.keys[keyID]
+	return ok
+}
+
+// IsKeyNewerThan reports whether candidateID exists in km and was created strictly after baseID
+// (or baseID is empty / absent from km).
+func (km *LocalKeyManager) IsKeyNewerThan(candidateID, baseID string) bool {
+	km.mu.RLock()
+	defer km.mu.RUnlock()
+	if candidateID == "" || candidateID == baseID {
+		return false
+	}
+	candTime, ok := km.createdAt[candidateID]
+	if !ok {
+		return false
+	}
+	if baseID == "" {
+		return true
+	}
+	baseTime, ok := km.createdAt[baseID]
+	if !ok {
+		return true
+	}
+	return candTime.After(baseTime)
+}
+
+// IsKeyNewerThanActive reports whether keyID exists in km and was created strictly after the active key.
+func (km *LocalKeyManager) IsKeyNewerThanActive(keyID string) bool {
+	km.mu.RLock()
+	activeID := km.activeKeyID
+	km.mu.RUnlock()
+	return km.IsKeyNewerThan(keyID, activeID)
+}
+
+// ResumeStagedRotation returns a StagedKeyRotation handle for an already-staged keyID
+// (used to recover an interrupted post-commit activation without generating a duplicate key).
+func (km *LocalKeyManager) ResumeStagedRotation(_ context.Context, keyID string) (StagedKeyRotation, error) {
+	km.mu.RLock()
+	defer km.mu.RUnlock()
+	dk, ok := km.keys[keyID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownKeyID, keyID)
+	}
+	return &localStagedRotation{
+		km:              km,
+		keyID:           keyID,
+		baseActiveKeyID: km.activeKeyID,
+		dk:              dk,
+	}, nil
+}
+
+// ActivateKey activates an existing key in km's key ring (persisting ActiveKeyID to disk if configured).
+func (km *LocalKeyManager) ActivateKey(_ context.Context, keyID string) error {
+	km.mu.Lock()
+	defer km.mu.Unlock()
+	if _, ok := km.keys[keyID]; !ok {
+		return fmt.Errorf("%w: %s", ErrUnknownKeyID, keyID)
+	}
+	if km.activeKeyID == keyID {
+		if km.pendingActiveKeyID == keyID {
+			km.pendingActiveKeyID = ""
+		}
+		return nil
+	}
+	if km.filePath != "" {
+		rec := km.buildRecordLocked(keyID, nil, nil, "")
+		if err := km.persistRecordLocked(rec); err != nil {
+			km.pendingActiveKeyID = keyID
+			return err
+		}
+	}
+	km.activeKeyID = keyID
+	if km.pendingActiveKeyID == keyID {
+		km.pendingActiveKeyID = ""
+	}
+	return nil
+}
+
+type localStagedRotation struct {
+	km              *LocalKeyManager
+	keyID           string
+	baseActiveKeyID string
+	dk              *mlkem.DecapsulationKey1024
+	mu              sync.Mutex
+	closed          bool
+}
+
+func (s *localStagedRotation) KeyID() string { return s.keyID }
+
+func (s *localStagedRotation) RewrapEnvelope(ctx context.Context, env *Envelope) (*Envelope, error) {
+	plaintext, err := s.km.Open(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	defer zeroBytes(plaintext)
+
+	dek := make([]byte, dekSize)
+	if _, err := io.ReadFull(rand.Reader, dek); err != nil {
+		return nil, fmt.Errorf("generate DEK: %w", err)
+	}
+	defer zeroBytes(dek)
+
+	wrappedDEK, err := wrapDEKWithMLKEMPub(s.dk.EncapsulationKey(), s.keyID, dek)
+	if err != nil {
+		return nil, err
+	}
+	return sealWithDEK(s.keyID, wrappedDEK, dek, plaintext)
+}
+
+func (s *localStagedRotation) Commit(_ context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+
+	s.km.mu.Lock()
+	defer s.km.mu.Unlock()
+	if _, ok := s.km.keys[s.keyID]; !ok {
+		return fmt.Errorf("%w: staged key %s", ErrUnknownKeyID, s.keyID)
+	}
+	// Ordering guard: never regress activeKeyID if a strictly newer key was already activated.
+	if s.km.activeKeyID != s.baseActiveKeyID && s.km.activeKeyID != s.keyID {
+		activeTime := s.km.createdAt[s.km.activeKeyID]
+		stagedTime := s.km.createdAt[s.keyID]
+		if !stagedTime.After(activeTime) {
+			s.closed = true
+			return nil
+		}
+	}
+	if s.km.filePath != "" {
+		rec := s.km.buildRecordLocked(s.keyID, nil, nil, "")
+		if err := s.km.persistRecordLocked(rec); err != nil {
+			// Preserve pending activation so subsequent recovery or retry can complete it.
+			s.km.pendingActiveKeyID = s.keyID
+			return err
+		}
+	}
+	s.km.activeKeyID = s.keyID
+	if s.km.pendingActiveKeyID == s.keyID {
+		s.km.pendingActiveKeyID = ""
+	}
+	s.closed = true
+	return nil
+}
+
+func (s *localStagedRotation) Abort(_ context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+
+	s.km.mu.Lock()
+	defer s.km.mu.Unlock()
+	if s.km.activeKeyID == s.keyID || s.km.pendingActiveKeyID == s.keyID {
+		return nil
+	}
+	if _, ok := s.km.keys[s.keyID]; !ok {
+		s.closed = true
+		return nil
+	}
+	if s.km.filePath != "" {
+		rec := s.km.buildRecordLocked(s.km.activeKeyID, nil, nil, s.keyID)
+		if err := s.km.persistRecordLocked(rec); err != nil {
+			return err
+		}
+	}
+	delete(s.km.keys, s.keyID)
+	delete(s.km.createdAt, s.keyID)
+	s.closed = true
+	return nil
 }
 
 // RotateMasterKey generates a new ML-KEM-1024 master key, persists the updated keyfile if configured,

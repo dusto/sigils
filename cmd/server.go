@@ -28,6 +28,7 @@ import (
 	"github.com/dusto/sigils/internal/repository/postgres"
 	"github.com/dusto/sigils/internal/repository/sqlite"
 	"github.com/dusto/sigils/internal/server"
+	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
 )
@@ -291,7 +292,11 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			}
 
 			talosEng := talos.NewEngine(st, km)
-			authz := auth.NewAuthorizer(st, fileCfg.Auth.Policies)
+			authz, err := auth.NewAuthorizer(st, fileCfg.Auth.Policies)
+			if err != nil {
+				_ = st.Close()
+				return fmt.Errorf("init authorizer: %w", err)
+			}
 			auditLogger := auth.NewAuditLogger(st, logger)
 
 			enricherRouter, cleanupEnrichers, err := BuildEnricherRouter(ctx, st, celEng, fileCfg.Enrichers)
@@ -301,12 +306,18 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			}
 			defer func() { _ = cleanupEnrichers() }()
 
+			stateMgr := state.NewManager(st, km, nil)
+			if _, err := stateMgr.ReconcileMasterKey(ctx); err != nil {
+				logger.Warn("failed to reconcile pending master key activation on startup", "error", err)
+			}
+
 			svcs := api.NewServices(api.Dependencies{
 				Store:          st,
 				KeyManager:     km,
 				CELEngine:      celEng,
 				EnricherRouter: enricherRouter,
 				TalosEngine:    talosEng,
+				StateManager:   stateMgr,
 				RenderAccess:   api.RenderAccessFromAuthorizer(authz),
 				OpAccess:       api.OpAccessFromAuthorizer(authz),
 				AuthHandler:    api.NewAuthHandler(st),
@@ -394,8 +405,13 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				_ = st.Close()
 				return fmt.Errorf("init auth chain: %w", err)
 			}
+			interceptor, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
+			if err != nil {
+				_ = st.Close()
+				return fmt.Errorf("init auth interceptor: %w", err)
+			}
 			handlerOpts := []connect.HandlerOption{
-				connect.WithInterceptors(auth.NewConnectInterceptor(chain, authz, auditLogger)),
+				connect.WithInterceptors(interceptor),
 			}
 
 			if (tlsCert != "") != (tlsKey != "") {

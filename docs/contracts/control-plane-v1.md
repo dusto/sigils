@@ -3,17 +3,20 @@
 - Package: `proto/sigils/v1/*.proto` (`buf` managed)
 - Listener: ConnectRPC over HTTP/2 (`:9090` default; `127.0.0.1:9090` in `--bootstrap` mode)
 - Protocols: gRPC, gRPC-Web, Connect HTTP/JSON + gRPC reflection + health check
-- Governing rules: `S-0002 R1`, `S-0003 R1`, `S-0003 R3`, `S-0005 R2`, `S-0005 R3`, `S-0009 R1`, `S-0009 R2`
+- Governing rules: `S-0002 R1`, `S-0003 R1`, `S-0003 R3`, `S-0005 R2`, `S-0005 R3`, `S-0009 R1`, `S-0009 R2`, `S-0012 R1`, `S-0012 R2`, `S-0012 R3`, `S-0012 R4`
 
 > Living contract. Additive changes only within `sigils.v1` (`S-0003 R3`).
 
-## Authentication & Transport
+## Authentication, Transport & Method Options
 
 - TLS 1.3 minimum with hybrid PQC key exchange (`SecP384r1MLKEM1024` / `X25519MLKEM768`) and `VerifyClientCertIfGiven` for mTLS (`S-0002 R1`). Plaintext allowed only on `127.0.0.1` in `--bootstrap` mode or explicit `h2c` behind an internal mesh.
 - Accepted credentials (configurable chain order; default evaluates explicit token/JWT headers before mTLS fallback — `S-0009 R1`):
   - **OIDC / JWT** (`Authorization: Bearer <jwt>` by default, or a configured custom header such as `X-Internal-JWT` for API gateway / Envoy `ext_authz` minted internal tokens): validated per issuer via OIDC discovery, direct JWKS URL, or static public key / JWKS file, with configurable audience and claim mapping (`subject`, `email`, `groups`).
   - **Service bearer token** (`Authorization: Bearer <service-token>`): prefixed opaque token, Argon2id/SHA-384 hashed at rest.
   - **mTLS client certificate** (`CN` → Subject, `O` → Groups, SAN email → Email): authenticates direct mTLS clients, or acts as a trusted proxy transport check (e.g., Envoy/mesh mTLS) while delegating caller identity to a forwarded internal JWT.
+- **Declarative RPC RBAC & Audit Method Options (`proto/sigils/v1/options.proto` — `S-0012 R1`–`R4`):**
+  - Every `sigils.v1` RPC annotates `google.protobuf.MethodOptions` with `(sigils.v1.rpc_auth)` (`RpcAuthOptions`) specifying `allowed_roles` (`Role` enum) or `allow_any_authenticated`, `read_only`, `audit_policy` (`ON_FAILURE`, `ALWAYS`, `SECURITY_CRITICAL`), default `resource_type`, optional `conditional_mutation_field` / `conditional_mutation_allowed_roles` / `conditional_mutation_audit_policy`, optional `transactional_audit` / `transactional_audit_skip_field`, and optional `note`.
+  - The server loads and validates all `sigils.v1` method options once at startup and fails closed (`CodePermissionDenied`) on any unknown or unannotated procedure (outside explicit public gRPC health and reflection endpoints).
 
 ## Services & RPCs
 
@@ -95,3 +98,4 @@
 | Date | Change |
 |------|--------|
 | 2026-12-26 | Initial v2 `sigils.v1` contract drafted from architecture plan |
+| 2026-12-29 | Added additive `proto/sigils/v1/options.proto` (`sigils.v1.rpc_auth`) method options across all 81 `sigils.v1` RPCs (`S-0012 R1`–`R4`) |

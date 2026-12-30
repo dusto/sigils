@@ -1140,11 +1140,28 @@ func (q *Queries) InsertTopologyNode(ctx context.Context, arg InsertTopologyNode
 }
 
 const listAuditEvents = `-- name: ListAuditEvents :many
-SELECT id, timestamp, issuer, subject, auth_method, action, resource_type, resource_id, outcome, detail_json, remote_addr FROM audit_events ORDER BY timestamp DESC LIMIT $1
+SELECT id, timestamp, issuer, subject, auth_method, action, resource_type, resource_id, outcome, detail_json, remote_addr FROM audit_events
+WHERE ($1::text = '' OR action = $1::text)
+  AND ($2::text = '' OR subject = $2::text)
+  AND ($3::text = '' OR outcome = $3::text)
+ORDER BY timestamp DESC
+LIMIT $4
 `
 
-func (q *Queries) ListAuditEvents(ctx context.Context, limit int32) ([]AuditEvent, error) {
-	rows, err := q.db.Query(ctx, listAuditEvents, limit)
+type ListAuditEventsParams struct {
+	Action     string
+	Subject    string
+	Outcome    string
+	LimitCount int32
+}
+
+func (q *Queries) ListAuditEvents(ctx context.Context, arg ListAuditEventsParams) ([]AuditEvent, error) {
+	rows, err := q.db.Query(ctx, listAuditEvents,
+		arg.Action,
+		arg.Subject,
+		arg.Outcome,
+		arg.LimitCount,
+	)
 	if err != nil {
 		return nil, err
 	}

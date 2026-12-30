@@ -3,9 +3,11 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -28,15 +30,25 @@ func NewAuditLogger(s store.Store, logger *slog.Logger) *AuditLogger {
 	return &AuditLogger{store: s, logger: logger}
 }
 
-// Record implements AuditLogger.Record.
-func (a *AuditLogger) Record(ctx context.Context, ev *store.AuditEvent) error {
+// PrepareAuditEvent fills default timestamp and remote address fields on ev.
+func PrepareAuditEvent(ctx context.Context, ev *store.AuditEvent) {
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
 	}
 	if ev.RemoteAddr == "" {
 		ev.RemoteAddr = RemoteAddrFromContext(ctx)
 	}
-	a.logger.Info("audit",
+}
+
+// LogAuditEvent emits the structured slog entry for a persisted/committed audit event (S-0009 R3).
+func LogAuditEvent(logger *slog.Logger, ev *store.AuditEvent) {
+	if ev == nil {
+		return
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Info("audit",
 		"action", ev.Action,
 		"issuer", ev.Issuer,
 		"subject", ev.Subject,
@@ -46,19 +58,133 @@ func (a *AuditLogger) Record(ctx context.Context, ev *store.AuditEvent) error {
 		"outcome", ev.Outcome,
 		"remote_addr", ev.RemoteAddr,
 	)
-	return a.store.InsertAuditEvent(ctx, ev)
 }
 
-// NewConnectInterceptor enforces authentication, RBAC authorization, and audit logging across all ConnectRPC calls (S-0009 R1, R3).
-func NewConnectInterceptor(chain *Chain, authz *Authorizer, audit *AuditLogger) connect.Interceptor {
-	return &authInterceptor{chain: chain, authz: authz, audit: audit}
+// PersistAuditEvent prepares and inserts ev into s without emitting a structured log yet.
+// Call LogAuditEvent only after the governing store transaction commits.
+func PersistAuditEvent(ctx context.Context, s store.Store, ev *store.AuditEvent) error {
+	PrepareAuditEvent(ctx, ev)
+	return s.InsertAuditEvent(ctx, ev)
+}
+
+// RecordAuditEvent persists ev using s and emits its structured audit log entry only after
+// persistence succeeds (S-0009 R3).
+func RecordAuditEvent(ctx context.Context, s store.Store, logger *slog.Logger, ev *store.AuditEvent) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if err := PersistAuditEvent(ctx, s, ev); err != nil {
+		logger.Error("audit_persist_failed",
+			"action", ev.Action,
+			"issuer", ev.Issuer,
+			"subject", ev.Subject,
+			"auth_method", ev.AuthMethod,
+			"resource_type", ev.ResourceType,
+			"resource_id", ev.ResourceID,
+			"intended_outcome", ev.Outcome,
+			"remote_addr", ev.RemoteAddr,
+			"error", err,
+		)
+		return err
+	}
+	LogAuditEvent(logger, ev)
+	return nil
+}
+
+// Record implements AuditLogger.Record.
+func (a *AuditLogger) Record(ctx context.Context, ev *store.AuditEvent) error {
+	return a.RecordWithStore(ctx, a.store, ev)
+}
+
+// RecordWithStore persists ev via s and emits its structured audit log only after persistence succeeds.
+func (a *AuditLogger) RecordWithStore(ctx context.Context, s store.Store, ev *store.AuditEvent) error {
+	if s == nil {
+		s = a.store
+	}
+	return RecordAuditEvent(ctx, s, a.logger, ev)
+}
+
+// NewConnectInterceptor enforces authentication, Protobuf-declared RBAC authorization,
+// and audit logging across all ConnectRPC calls (S-0009 R1, R3, S-0012 R1..R4).
+func NewConnectInterceptor(chain *Chain, authz *Authorizer, audit *AuditLogger) (connect.Interceptor, error) {
+	if chain == nil {
+		return nil, fmt.Errorf("auth interceptor requires a non-nil authenticator chain")
+	}
+	if authz == nil {
+		return nil, fmt.Errorf("auth interceptor requires a non-nil authorizer")
+	}
+	if audit == nil {
+		return nil, fmt.Errorf("auth interceptor requires a non-nil audit logger")
+	}
+	table := authz.rpcTable
+	if table == nil {
+		var err error
+		table, err = loadSigilsV1RPCAuthTable()
+		if err != nil {
+			return nil, fmt.Errorf("load RPC auth options: %w", err)
+		}
+	}
+	return &authInterceptor{
+		chain:     chain,
+		authz:     authz,
+		audit:     audit,
+		rpcTable:  table,
+		procLocks: make(map[string]*sync.Mutex),
+	}, nil
 }
 
 type authInterceptor struct {
-	chain *Chain
-	authz *Authorizer
-	audit *AuditLogger
+	chain     *Chain
+	authz     *Authorizer
+	audit     *AuditLogger
+	rpcTable  *rpcAuthTable
+	procMu    sync.Mutex
+	procLocks map[string]*sync.Mutex
 }
+
+// lockProcedure acquires a per-procedure mutex so transactional-audit RPCs (such as
+// RotateMasterKey) execute strictly sequentially through DB commit, post-commit hooks,
+// and ambiguous-commit reconciliation without risking out-of-order activation.
+func (i *authInterceptor) lockProcedure(proc string) func() {
+	i.procMu.Lock()
+	mu, ok := i.procLocks[proc]
+	if !ok {
+		mu = &sync.Mutex{}
+		i.procLocks[proc] = mu
+	}
+	i.procMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (i *authInterceptor) defaultResourceType(proc string) string {
+	if policy := i.rpcTable.lookup(proc); policy != nil {
+		return policy.resourceType
+	}
+	return ""
+}
+
+func (i *authInterceptor) effectiveAuditPolicy(proc string, reqMsg any) sigilsv1.AuditPolicy {
+	policy := i.rpcTable.lookup(proc)
+	if policy == nil {
+		// Fail closed for auditing on unknown procedures.
+		return sigilsv1.AuditPolicy_AUDIT_POLICY_ALWAYS
+	}
+	if isConditionalMutation(policy, reqMsg) {
+		return policy.condAuditPolicy
+	}
+	return policy.auditPolicy
+}
+
+// criticalHandlerError wraps a handler error returned inside a transactional-audit WithTx
+// callback while preserving Unwrap() so storage backends (such as PostgreSQL SERIALIZABLE
+// retry loops) still see retryable underlying errors like SQLSTATE 40001 / 40P01.
+type criticalHandlerError struct {
+	err error
+}
+
+func (e *criticalHandlerError) Error() string { return e.err.Error() }
+func (e *criticalHandlerError) Unwrap() error { return e.err }
 
 // WrapUnary implements authInterceptor.WrapUnary.
 func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
@@ -68,28 +194,39 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 			return next(ctx, req)
 		}
 
-		resType, resID, reqDetail := extractAuditMetadata(proc, req.Any(), nil)
+		policy := i.rpcTable.lookup(proc)
+		defaultResType := ""
+		if policy != nil {
+			defaultResType = policy.resourceType
+		}
+		auditPolicy := i.effectiveAuditPolicy(proc, req.Any())
+		isCritical := auditPolicy == sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL
+		resType, resID, reqDetail := extractAuditMetadata(defaultResType, req.Any(), nil)
 
 		principal, err := i.chain.Authenticate(ctx, req.Header())
 		if err != nil {
 			detail := cloneAuditDetail(reqDetail)
 			detail["error"] = "authentication failed"
-			_ = i.audit.Record(ctx, &store.AuditEvent{
+			auditErr := i.audit.Record(ctx, &store.AuditEvent{
 				Action:       proc,
 				ResourceType: resType,
 				ResourceID:   resID,
 				Outcome:      "unauthenticated",
 				Detail:       detail,
 			})
+			if auditErr != nil && isCritical {
+				return nil, connect.NewError(connect.CodeInternal, auditErr)
+			}
 			return nil, connect.NewError(connect.CodeUnauthenticated, ErrUnauthenticated)
 		}
 
 		ctx = WithPrincipal(ctx, principal)
-		if err := i.authz.AuthorizeRPCRequest(ctx, principal, proc, req.Any()); err != nil {
+		matchedRoles, err := i.authz.authorizeRPCRequestRoles(ctx, principal, proc, req.Any())
+		if err != nil {
 			detail := cloneAuditDetail(reqDetail)
 			i.enrichAuditDetail(ctx, req.Any(), detail)
 			detail["error"] = err.Error()
-			_ = i.audit.Record(ctx, &store.AuditEvent{
+			auditErr := i.audit.Record(ctx, &store.AuditEvent{
 				Issuer:       principal.Issuer,
 				Subject:      principal.Subject,
 				AuthMethod:   principal.AuthMethod,
@@ -99,16 +236,131 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 				Outcome:      "denied",
 				Detail:       detail,
 			})
+			if auditErr != nil && isCritical {
+				return nil, connect.NewError(connect.CodeInternal, auditErr)
+			}
 			return nil, connect.NewError(connect.CodePermissionDenied, err)
 		}
+		ctx = WithAuthorizedRoles(ctx, matchedRoles)
 
-		resp, callErr := next(ctx, req)
-		if shouldAuditRequest(proc, req.Any()) || callErr != nil {
+		var (
+			resp    connect.AnyResponse
+			callErr error
+		)
+
+		// For security-critical DB mutations declared via transactional_audit in proto,
+		// serialize per-procedure through DB commit and post-commit hooks so concurrent
+		// rotations cannot activate keys out of order, and execute the handler + success
+		// audit_events insert in the same store transaction (S-0012 R1, R4).
+		if isCritical && requiresTransactionalAudit(policy, req.Any()) && i.audit.store != nil {
+			unlock := i.lockProcedure(proc)
+			var (
+				attemptResp      connect.AnyResponse
+				attemptAuditEv   *store.AuditEvent
+				attemptHooks     *store.TxHooks
+				attemptClosureOK bool
+			)
+			txErr := i.audit.store.WithTx(ctx, func(tx store.Store) error {
+				// A WithTx retry only runs after the previous attempt was definitively rolled back
+				// (e.g., SQLSTATE 40001/40P01). Always treat a retried attempt as a definite rollback
+				// without querying the outer store pool while this new tx holds a pool connection.
+				if attemptHooks != nil {
+					attemptHooks.RunRollback()
+				}
+				attemptResp = nil
+				attemptAuditEv = nil
+				attemptClosureOK = false
+				attemptHooks = store.NewTxHooks()
+
+				txCtx := store.WithTxHooks(store.WithTxStore(ctx, tx), attemptHooks)
+				r, err := next(txCtx, req)
+				if err != nil {
+					return &criticalHandlerError{err: err}
+				}
+				var respMsg any
+				if r != nil {
+					respMsg = r.Any()
+				}
+				txResType, txResID, detail := extractAuditMetadata(defaultResType, req.Any(), respMsg)
+				i.enrichAuditDetailWithStore(txCtx, tx, req.Any(), detail)
+				ev := &store.AuditEvent{
+					Issuer:       principal.Issuer,
+					Subject:      principal.Subject,
+					AuthMethod:   principal.AuthMethod,
+					Action:       proc,
+					ResourceType: txResType,
+					ResourceID:   txResID,
+					Outcome:      "success",
+					Detail:       detail,
+				}
+				if err := PersistAuditEvent(txCtx, tx, ev); err != nil {
+					return err
+				}
+				attemptResp = r
+				attemptAuditEv = ev
+				attemptClosureOK = true
+				return nil
+			})
+			if txErr == nil {
+				// The database mutation and audit_events row have committed; emit the matching
+				// structured audit log before running post-commit hooks so logs never disagree
+				// with committed audit_events if a post-commit hook fails.
+				LogAuditEvent(i.audit.logger, attemptAuditEv)
+				var hookErr error
+				if attemptHooks != nil {
+					hookErr = attemptHooks.RunCommit()
+				}
+				unlock()
+				if hookErr != nil {
+					i.audit.logger.Error("post_commit_hook_failed",
+						"action", proc,
+						"issuer", principal.Issuer,
+						"subject", principal.Subject,
+						"resource_type", attemptAuditEv.ResourceType,
+						"resource_id", attemptAuditEv.ResourceID,
+						"error", hookErr,
+					)
+					return nil, connect.NewError(connect.CodeInternal, hookErr)
+				}
+				return attemptResp, nil
+			}
+			if attemptHooks != nil {
+				if attemptClosureOK {
+					// Commit outcome is ambiguous (e.g. connection dropped before commit ACK);
+					// reconcile against persisted store state rather than blindly deleting staged artifacts.
+					attemptHooks.RunAmbiguous()
+				} else {
+					attemptHooks.RunRollback()
+				}
+			}
+			unlock()
+			var hErr *criticalHandlerError
+			if !errors.As(txErr, &hErr) {
+				i.audit.logger.Error("audit_tx_failed",
+					"action", proc,
+					"issuer", principal.Issuer,
+					"subject", principal.Subject,
+					"resource_type", resType,
+					"resource_id", resID,
+					"error", txErr,
+				)
+				return nil, connect.NewError(connect.CodeInternal, txErr)
+			}
+			resp = nil
+			callErr = hErr.err
+		} else {
+			resp, callErr = next(ctx, req)
+		}
+
+		shouldAudit := callErr != nil ||
+			auditPolicy == sigilsv1.AuditPolicy_AUDIT_POLICY_ALWAYS ||
+			isCritical
+		if shouldAudit {
 			var respMsg any
 			if resp != nil {
 				respMsg = resp.Any()
 			}
-			resType, resID, detail := extractAuditMetadata(proc, req.Any(), respMsg)
+			resType, resID, detail := extractAuditMetadata(defaultResType, req.Any(), respMsg)
 			i.enrichAuditDetail(ctx, req.Any(), detail)
 			outcome := "success"
 			if callErr != nil {
@@ -128,13 +380,26 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 				Outcome:      outcome,
 				Detail:       detail,
 			})
-			// Fail closed on audit write failures for security-critical operations.
-			if auditErr != nil && isSecurityCriticalProcedure(proc) {
+			// Fail closed on audit write failures for security-critical operations (S-0012 R4).
+			if auditErr != nil && isCritical {
 				return nil, connect.NewError(connect.CodeInternal, auditErr)
 			}
 		}
 		return resp, callErr
 	}
+}
+
+type auditStreamingConn struct {
+	connect.StreamingHandlerConn
+	resourceID string
+}
+
+func (c *auditStreamingConn) Receive(msg any) error {
+	err := c.StreamingHandlerConn.Receive(msg)
+	if err == nil && c.resourceID == "" {
+		c.resourceID = extractIDFromMessage(msg)
+	}
+	return err
 }
 
 // WrapStreamingClient implements authInterceptor.WrapStreamingClient.
@@ -149,39 +414,78 @@ func (i *authInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc
 		if isPublicProcedure(proc) {
 			return next(ctx, conn)
 		}
+		defaultResType := i.defaultResourceType(proc)
+		auditPolicy := i.effectiveAuditPolicy(proc, nil)
+		isCritical := auditPolicy == sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL
+
 		principal, err := i.chain.Authenticate(ctx, conn.RequestHeader())
 		if err != nil {
-			_ = i.audit.Record(ctx, &store.AuditEvent{Action: proc, Outcome: "unauthenticated"})
+			auditErr := i.audit.Record(ctx, &store.AuditEvent{
+				Action:       proc,
+				ResourceType: defaultResType,
+				Outcome:      "unauthenticated",
+				Detail:       map[string]any{"error": "authentication failed"},
+			})
+			if auditErr != nil && isCritical {
+				return connect.NewError(connect.CodeInternal, auditErr)
+			}
 			return connect.NewError(connect.CodeUnauthenticated, ErrUnauthenticated)
 		}
 		ctx = WithPrincipal(ctx, principal)
-		if err := i.authz.AuthorizeRPC(ctx, principal, proc); err != nil {
-			_ = i.audit.Record(ctx, &store.AuditEvent{
-				Issuer: principal.Issuer, Subject: principal.Subject, AuthMethod: principal.AuthMethod,
-				Action: proc, Outcome: "denied",
+		matchedRoles, err := i.authz.authorizeRPCRequestRoles(ctx, principal, proc, nil)
+		if err != nil {
+			auditErr := i.audit.Record(ctx, &store.AuditEvent{
+				Issuer:       principal.Issuer,
+				Subject:      principal.Subject,
+				AuthMethod:   principal.AuthMethod,
+				Action:       proc,
+				ResourceType: defaultResType,
+				Outcome:      "denied",
+				Detail:       map[string]any{"error": err.Error()},
 			})
+			if auditErr != nil && isCritical {
+				return connect.NewError(connect.CodeInternal, auditErr)
+			}
 			return connect.NewError(connect.CodePermissionDenied, err)
 		}
-		return next(ctx, conn)
+		ctx = WithAuthorizedRoles(ctx, matchedRoles)
+
+		wrapped := &auditStreamingConn{StreamingHandlerConn: conn}
+		callErr := next(ctx, wrapped)
+		shouldAudit := callErr != nil ||
+			auditPolicy == sigilsv1.AuditPolicy_AUDIT_POLICY_ALWAYS ||
+			isCritical
+		if shouldAudit {
+			outcome := "success"
+			detail := map[string]any{}
+			if callErr != nil {
+				outcome = "error"
+				if errors.Is(callErr, ErrPermissionDenied) || connect.CodeOf(callErr) == connect.CodePermissionDenied {
+					outcome = "denied"
+				}
+				detail["error"] = callErr.Error()
+			}
+			auditErr := i.audit.Record(ctx, &store.AuditEvent{
+				Issuer:       principal.Issuer,
+				Subject:      principal.Subject,
+				AuthMethod:   principal.AuthMethod,
+				Action:       proc,
+				ResourceType: defaultResType,
+				ResourceID:   wrapped.resourceID,
+				Outcome:      outcome,
+				Detail:       detail,
+			})
+			if auditErr != nil && isCritical {
+				return connect.NewError(connect.CodeInternal, auditErr)
+			}
+		}
+		return callErr
 	}
 }
 
 func isPublicProcedure(proc string) bool {
 	return strings.HasPrefix(proc, "/grpc.health.v1.Health/") ||
 		strings.HasPrefix(proc, "/grpc.reflection.")
-}
-
-func shouldAuditRequest(proc string, reqMsg any) bool {
-	return !isReadOnlyRequest(proc, reqMsg) || strings.HasSuffix(proc, "/GetKubeconfig")
-}
-
-func isSecurityCriticalProcedure(proc string) bool {
-	for _, suffix := range []string{"/MintTalosConfig", "/MintKubeconfig", "/RotateMasterKey", "/ExportState", "/ImportState"} {
-		if strings.HasSuffix(proc, suffix) {
-			return true
-		}
-	}
-	return false
 }
 
 func cloneAuditDetail(src map[string]any) map[string]any {
@@ -193,14 +497,21 @@ func cloneAuditDetail(src map[string]any) map[string]any {
 // enrichAuditDetail resolves machine-derived cluster_id and role for RenderBootstrapConfig
 // requests that specify only machine_id so the audit event always records full target context.
 func (i *authInterceptor) enrichAuditDetail(ctx context.Context, reqMsg any, detail map[string]any) {
-	if i.audit == nil || i.audit.store == nil || detail == nil {
+	if i.audit == nil {
+		return
+	}
+	i.enrichAuditDetailWithStore(ctx, i.audit.store, reqMsg, detail)
+}
+
+func (i *authInterceptor) enrichAuditDetailWithStore(ctx context.Context, s store.Store, reqMsg any, detail map[string]any) {
+	if s == nil || detail == nil {
 		return
 	}
 	if m, ok := reqMsg.(*sigilsv1.RenderBootstrapConfigRequest); ok && m.GetMachineId() != "" {
 		_, hasCluster := detail["cluster_id"]
 		_, hasRole := detail["role"]
 		if !hasCluster || !hasRole {
-			if machine, err := i.audit.store.GetMachine(ctx, m.GetMachineId()); err == nil {
+			if machine, err := s.GetMachine(ctx, m.GetMachineId()); err == nil {
 				if !hasCluster && machine.ClusterID != nil && *machine.ClusterID != "" {
 					detail["cluster_id"] = *machine.ClusterID
 				}
@@ -214,10 +525,10 @@ func (i *authInterceptor) enrichAuditDetail(ctx context.Context, reqMsg any, det
 
 // extractAuditMetadata derives ResourceType, ResourceID, and safe structured Detail fields
 // (e.g. credential mint cluster_id, requested roles/groups, TTL) from ConnectRPC request and
-// response messages without ever recording secret tokens, keys, or credential payloads (S-0009 R3).
-func extractAuditMetadata(proc string, reqMsg, respMsg any) (resourceType, resourceID string, detail map[string]any) {
+// response messages without ever recording secret tokens, keys, or credential payloads (S-0009 R3, S-0012 R1).
+func extractAuditMetadata(defaultResourceType string, reqMsg, respMsg any) (resourceType, resourceID string, detail map[string]any) {
 	detail = map[string]any{}
-	resourceType = resourceTypeForProcedure(proc)
+	resourceType = defaultResourceType
 
 	// Extract typed credential & state metadata first (S-0009 R3).
 	switch m := reqMsg.(type) {
@@ -381,43 +692,6 @@ func extractAuditMetadata(proc string, reqMsg, respMsg any) (resourceType, resou
 	}
 
 	return resourceType, resourceID, detail
-}
-
-func resourceTypeForProcedure(proc string) string {
-	switch {
-	case strings.Contains(proc, "CredentialService/"):
-		return "cluster"
-	case strings.Contains(proc, "ClusterService/"):
-		return "cluster"
-	case strings.Contains(proc, "MachineService/"):
-		return "machine"
-	case strings.Contains(proc, "MachinePoolService/"):
-		return "machine_pool"
-	case strings.Contains(proc, "TopologyService/"):
-		return "topology_node"
-	case strings.Contains(proc, "PatchService/") && strings.Contains(proc, "Binding"):
-		return "patch_binding"
-	case strings.Contains(proc, "PatchService/"):
-		return "patch"
-	case strings.Contains(proc, "LabelRuleService/"):
-		return "label_rule"
-	case strings.Contains(proc, "SchematicService/"):
-		return "schematic_rule"
-	case strings.Contains(proc, "ConfigService/"):
-		return "config"
-	case strings.Contains(proc, "StateService/"):
-		return "state"
-	case strings.Contains(proc, "OperationsService/"):
-		return "operation"
-	case strings.Contains(proc, "AuthService/") && strings.Contains(proc, "Token"):
-		return "service_token"
-	case strings.Contains(proc, "AuthService/") && strings.Contains(proc, "Policy"):
-		return "cluster_access_policy"
-	case strings.Contains(proc, "AuthService/"):
-		return "auth"
-	default:
-		return ""
-	}
 }
 
 func extractIDFromMessage(msg any) string {
