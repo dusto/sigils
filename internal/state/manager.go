@@ -259,7 +259,11 @@ func (m *Manager) Import(ctx context.Context, snapshotBytes []byte, checksum str
 	// Topological sort of topology nodes so parents are inserted before children.
 	orderedNodes := topoSortNodes(snap.TopologyNodes)
 
-	err = m.store.WithTx(ctx, func(tx store.Store) error {
+	importStore := m.store
+	if !dryRun {
+		importStore = store.FromContext(ctx, m.store)
+	}
+	err = importStore.WithTx(ctx, func(tx store.Store) error {
 		// Detect name/identifier conflicts inside the transaction to prevent TOCTOU races.
 		var conflicts []string
 		for _, c := range snap.Clusters {
@@ -385,7 +389,7 @@ func (m *Manager) RotateMasterKey(ctx context.Context) (string, int, error) {
 		return "", 0, err
 	}
 	count := 0
-	err = m.store.WithTx(ctx, func(tx store.Store) error {
+	err = store.FromContext(ctx, m.store).WithTx(ctx, func(tx store.Store) error {
 		clusters, err := tx.ListClusters(ctx)
 		if err != nil {
 			return err

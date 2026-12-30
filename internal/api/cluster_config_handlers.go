@@ -119,7 +119,7 @@ func (h *ClusterHandler) ImportCluster(ctx context.Context, req *connect.Request
 		SecretsNonce:         nonce,
 		SecretsKeyID:         keyID,
 	}
-	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+	if err := store.FromContext(ctx, h.store).WithTx(ctx, func(tx store.Store) error {
 		if err := tx.CreateCluster(ctx, c); err != nil {
 			return err
 		}

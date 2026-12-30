@@ -1617,7 +1617,7 @@ const file_sigils_v1_operations_proto_rawDesc = "" +
 	"\x15WatchOperationRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"I\n" +
 	"\x16WatchOperationResponse\x12/\n" +
-	"\x05event\x18\x01 \x01(\v2\x19.sigils.v1.OperationEventR\x05event2\xc9\v\n" +
+	"\x05event\x18\x01 \x01(\v2\x19.sigils.v1.OperationEventR\x05event2\xd9\r\n" +
 	"\x11OperationsService\x12x\n" +
 	"\x12ApplyMachineConfig\x12$.sigils.v1.ApplyMachineConfigRequest\x1a%.sigils.v1.ApplyMachineConfigResponse\"\x15\x8a\xb5\x18\x11\n" +
 	"\x02\x01\x02 \x02*\toperation\x12r\n" +
@@ -1634,13 +1634,13 @@ const file_sigils_v1_operations_proto_rawDesc = "" +
 	"\x11UpgradeKubernetes\x12#.sigils.v1.UpgradeKubernetesRequest\x1a$.sigils.v1.UpgradeKubernetesResponse\"\x15\x8a\xb5\x18\x11\n" +
 	"\x02\x01\x02 \x02*\toperation\x12\xec\x01\n" +
 	"\x17ReportOperationProgress\x12).sigils.v1.ReportOperationProgressRequest\x1a*.sigils.v1.ReportOperationProgressResponse\"z\x8a\xb5\x18v\n" +
-	"\x03\x01\x02\x04 \x02*\toperationJbHandler enforces AuthorizeOperationAccess assigned executor identity and cluster scope (S-0008 R3)\x12\xbd\x01\n" +
-	"\fGetOperation\x12\x1e.sigils.v1.GetOperationRequest\x1a\x1f.sigils.v1.GetOperationResponse\"l\x8a\xb5\x18h\n" +
-	"\x04\x01\x02\x03\x04\x18\x01 \x01*\toperationJQHandler enforces AuthorizeOperationAccess for executor-worker callers (S-0008 R3)\x12o\n" +
-	"\x0eListOperations\x12 .sigils.v1.ListOperationsRequest\x1a!.sigils.v1.ListOperationsResponse\"\x18\x8a\xb5\x18\x14\n" +
-	"\x03\x01\x02\x03\x18\x01 \x01*\toperation\x12q\n" +
-	"\x0eWatchOperation\x12 .sigils.v1.WatchOperationRequest\x1a!.sigils.v1.WatchOperationResponse\"\x18\x8a\xb5\x18\x14\n" +
-	"\x03\x01\x02\x03\x18\x01 \x01*\toperation0\x01B\x9b\x01\n" +
+	"\x03\x01\x02\x04 \x02*\toperationJbHandler enforces AuthorizeOperationAccess assigned executor identity and cluster scope (S-0008 R3)\x12\x93\x02\n" +
+	"\fGetOperation\x12\x1e.sigils.v1.GetOperationRequest\x1a\x1f.sigils.v1.GetOperationResponse\"\xc1\x01\x8a\xb5\x18\xbc\x01\n" +
+	"\x04\x01\x02\x03\x04\x18\x01 \x01*\toperationJ\xa4\x01Handler enforces AuthorizeOperationAccess for executor-worker callers (S-0008 R3); executor status reconciliation writes emit transactional audit events (S-0009 R3)\x12\xc2\x01\n" +
+	"\x0eListOperations\x12 .sigils.v1.ListOperationsRequest\x1a!.sigils.v1.ListOperationsResponse\"k\x8a\xb5\x18g\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\toperationJQExecutor status reconciliation writes emit transactional audit events (S-0009 R3)\x12\xd6\x01\n" +
+	"\x0eWatchOperation\x12 .sigils.v1.WatchOperationRequest\x1a!.sigils.v1.WatchOperationResponse\"}\x8a\xb5\x18y\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\toperationJcServer-streaming; executor status reconciliation writes emit transactional audit events (S-0009 R3)0\x01B\x9b\x01\n" +
 	"\rcom.sigils.v1B\x0fOperationsProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 

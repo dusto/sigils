@@ -126,35 +126,65 @@ func (a *Authorizer) AuthorizeRPC(ctx context.Context, p *Principal, procedure s
 // procedure with the supplied request message using the Protobuf-declared sigils.v1.rpc_auth
 // method options, failing closed on any unannotated or unknown procedure (S-0008 R3, S-0009 R1, S-0012 R1..R3).
 func (a *Authorizer) AuthorizeRPCRequest(ctx context.Context, p *Principal, procedure string, reqMsg any) error {
+	_, err := a.authorizeRPCRequestRoles(ctx, p, procedure, reqMsg)
+	return err
+}
+
+func (a *Authorizer) authorizeRPCRequestRoles(ctx context.Context, p *Principal, procedure string, reqMsg any) ([]string, error) {
 	if p == nil {
-		return ErrUnauthenticated
+		return nil, ErrUnauthenticated
 	}
 	policy := a.rpcTable.lookup(procedure)
 	if policy == nil {
-		return fmt.Errorf("%w: procedure %s has no declared authorization policy", ErrPermissionDenied, procedure)
+		return nil, fmt.Errorf("%w: procedure %s has no declared authorization policy", ErrPermissionDenied, procedure)
 	}
 
 	condMut := isConditionalMutation(policy, reqMsg)
 	if !condMut && policy.allowAnyAuthenticated {
-		return nil
+		return nil, nil
 	}
 
 	roles, err := a.effectiveRoles(ctx, p)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	allowed := policy.allowedRoles
 	if condMut {
 		allowed = policy.condAllowedRoles
 	}
+	var matched []string
 	for _, r := range roles {
 		if _, ok := allowed[r]; ok {
-			return nil
+			matched = append(matched, r)
 		}
 	}
+	if len(matched) > 0 {
+		return matched, nil
+	}
 
-	return fmt.Errorf("%w: principal %q (roles %v) is not permitted to invoke %s", ErrPermissionDenied, p.Subject, roles, procedure)
+	return nil, fmt.Errorf("%w: principal %q (roles %v) is not permitted to invoke %s", ErrPermissionDenied, p.Subject, roles, procedure)
+}
+
+// scopedEffectiveRoles returns the principal's effective roles intersected with the roles
+// permitted by the active RPC policy (when invoked through the auth interceptor), so
+// combined-role principals cannot exercise roles disallowed on the invoked RPC.
+func (a *Authorizer) scopedEffectiveRoles(ctx context.Context, p *Principal) ([]string, error) {
+	roles, err := a.effectiveRoles(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	rpcRoles, ok := AuthorizedRolesFromContext(ctx)
+	if !ok {
+		return roles, nil
+	}
+	scoped := make([]string, 0, len(roles))
+	for _, r := range roles {
+		if slices.Contains(rpcRoles, r) {
+			scoped = append(scoped, r)
+		}
+	}
+	return scoped, nil
 }
 
 // AuthorizeConfigRender determines whether principal may retrieve rendered Talos YAML for a machine
@@ -163,7 +193,7 @@ func (a *Authorizer) AuthorizeConfigRender(ctx context.Context, p *Principal, cl
 	if p == nil {
 		return true, ErrUnauthenticated
 	}
-	roles, err := a.effectiveRoles(ctx, p)
+	roles, err := a.scopedEffectiveRoles(ctx, p)
 	if err != nil {
 		return true, err
 	}
@@ -207,7 +237,7 @@ func (a *Authorizer) AuthorizeOperationAccess(ctx context.Context, p *Principal,
 	if op == nil {
 		return fmt.Errorf("%w: operation is required", ErrPermissionDenied)
 	}
-	roles, err := a.effectiveRoles(ctx, p)
+	roles, err := a.scopedEffectiveRoles(ctx, p)
 	if err != nil {
 		return err
 	}
@@ -310,7 +340,7 @@ func (a *Authorizer) AuthorizeCredentialMint(
 	if len(requested) == 0 {
 		return 0, fmt.Errorf("%w: at least one %s role/group must be requested", ErrPermissionDenied, kind)
 	}
-	roles, err := a.effectiveRoles(ctx, p)
+	roles, err := a.scopedEffectiveRoles(ctx, p)
 	if err != nil {
 		return 0, err
 	}

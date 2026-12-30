@@ -66,7 +66,7 @@ func (h *AuthHandler) CreateServiceToken(ctx context.Context, req *connect.Reque
 		ExpiresAt: expiresAt,
 		CreatedBy: createdBy,
 	}
-	if err := h.store.CreateServiceToken(ctx, tok); err != nil {
+	if err := store.FromContext(ctx, h.store).CreateServiceToken(ctx, tok); err != nil {
 		return nil, toConnectErr(err)
 	}
 	return connect.NewResponse(&sigilsv1.CreateServiceTokenResponse{
@@ -90,7 +90,7 @@ func (h *AuthHandler) ListServiceTokens(ctx context.Context, _ *connect.Request[
 
 // RevokeServiceToken implements AuthHandler.RevokeServiceToken.
 func (h *AuthHandler) RevokeServiceToken(ctx context.Context, req *connect.Request[sigilsv1.RevokeServiceTokenRequest]) (*connect.Response[sigilsv1.RevokeServiceTokenResponse], error) {
-	if err := h.store.RevokeServiceToken(ctx, req.Msg.GetId()); err != nil {
+	if err := store.FromContext(ctx, h.store).RevokeServiceToken(ctx, req.Msg.GetId()); err != nil {
 		return nil, toConnectErr(err)
 	}
 	return connect.NewResponse(&sigilsv1.RevokeServiceTokenResponse{}), nil
@@ -115,7 +115,7 @@ func (h *AuthHandler) UpsertClusterPolicy(ctx context.Context, req *connect.Requ
 		MaxTalosTTLSeconds: in.GetMaxTalosTtlSeconds(),
 		MaxK8sTTLSeconds:   in.GetMaxK8STtlSeconds(),
 	}
-	if err := h.store.UpsertClusterAccessPolicy(ctx, pol); err != nil {
+	if err := store.FromContext(ctx, h.store).UpsertClusterAccessPolicy(ctx, pol); err != nil {
 		return nil, toConnectErr(err)
 	}
 	return connect.NewResponse(&sigilsv1.UpsertClusterPolicyResponse{Policy: protoClusterPolicy(pol)}), nil
@@ -136,7 +136,7 @@ func (h *AuthHandler) ListClusterPolicies(ctx context.Context, _ *connect.Reques
 
 // DeleteClusterPolicy implements AuthHandler.DeleteClusterPolicy.
 func (h *AuthHandler) DeleteClusterPolicy(ctx context.Context, req *connect.Request[sigilsv1.DeleteClusterPolicyRequest]) (*connect.Response[sigilsv1.DeleteClusterPolicyResponse], error) {
-	if err := h.store.DeleteClusterAccessPolicy(ctx, req.Msg.GetId()); err != nil {
+	if err := store.FromContext(ctx, h.store).DeleteClusterAccessPolicy(ctx, req.Msg.GetId()); err != nil {
 		return nil, toConnectErr(err)
 	}
 	return connect.NewResponse(&sigilsv1.DeleteClusterPolicyResponse{}), nil

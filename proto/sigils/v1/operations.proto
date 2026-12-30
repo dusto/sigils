@@ -224,7 +224,7 @@ service OperationsService {
       read_only: true
       audit_policy: AUDIT_POLICY_ON_FAILURE
       resource_type: "operation"
-      note: "Handler enforces AuthorizeOperationAccess for executor-worker callers (S-0008 R3)"
+      note: "Handler enforces AuthorizeOperationAccess for executor-worker callers (S-0008 R3); executor status reconciliation writes emit transactional audit events (S-0009 R3)"
     };
   }
   rpc ListOperations(ListOperationsRequest) returns (ListOperationsResponse) {
@@ -233,6 +233,7 @@ service OperationsService {
       read_only: true
       audit_policy: AUDIT_POLICY_ON_FAILURE
       resource_type: "operation"
+      note: "Executor status reconciliation writes emit transactional audit events (S-0009 R3)"
     };
   }
   rpc WatchOperation(WatchOperationRequest) returns (stream WatchOperationResponse) {
@@ -241,6 +242,7 @@ service OperationsService {
       read_only: true
       audit_policy: AUDIT_POLICY_ON_FAILURE
       resource_type: "operation"
+      note: "Server-streaming; executor status reconciliation writes emit transactional audit events (S-0009 R3)"
     };
   }
 }

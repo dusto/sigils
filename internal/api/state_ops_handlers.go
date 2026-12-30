@@ -17,6 +17,7 @@ import (
 
 	pluginv1 "github.com/dusto/sigils/gen/proto/sigils/plugin/v1"
 	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
+	"github.com/dusto/sigils/internal/auth"
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
 	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/plugin"
@@ -348,7 +349,7 @@ func (h *OperationsHandler) dispatchPersisted(ctx context.Context, op *store.Ope
 				if !isTerminalStatus(cur.Status) {
 					cur.Status = "FAILED"
 					cur.ErrorMessage = err.Error()
-					if relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, cur, "FAILED"); relErr != nil {
+					if _, relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, cur, "FAILED"); relErr != nil {
 						return relErr
 					}
 					return tx.UpdateOperation(ctx, cur)
@@ -990,12 +991,12 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 		// report), release every remaining machine still durably owned by this operation so
 		// sibling machines are never stranded with a stale applying_owner.
 		if op.Status == "FAILED" || op.Status == "CANCELLED" {
-			if relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, op, op.Status); relErr != nil {
+			if _, relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, op, op.Status); relErr != nil {
 				return relErr
 			}
 		}
 
-		if err := finalizeClusterUpgradeVersion(ctx, tx, op, dryRun, wasTerminal); err != nil {
+		if _, err := finalizeClusterUpgradeVersion(ctx, tx, op, dryRun, wasTerminal); err != nil {
 			return err
 		}
 		return tx.UpdateOperation(ctx, op)
@@ -1134,36 +1135,38 @@ func normalizeExecutorStatus(raw string) string {
 // finalizeClusterUpgradeVersion atomically advances clusters.talos_version or
 // clusters.kubernetes_version conditioned on previous_version inside the active transaction
 // when an upgrade operation reaches SUCCEEDED (shared by callback and executor-polling paths).
-func finalizeClusterUpgradeVersion(ctx context.Context, tx store.Store, op *store.Operation, dryRun, wasTerminal bool) error {
+func finalizeClusterUpgradeVersion(ctx context.Context, tx store.Store, op *store.Operation, dryRun, wasTerminal bool) (bool, error) {
 	if op == nil || dryRun || wasTerminal || op.Status != "SUCCEEDED" || op.ClusterID == "" || op.TargetVersion == "" {
-		return nil
+		return false, nil
 	}
 	if op.Progress == nil {
-		return nil
+		return false, nil
 	}
 	versionApplied, _ := op.Progress["version_applied"].(bool)
 	if versionApplied {
-		return nil
+		return false, nil
 	}
 	prevVersion, _ := op.Progress["previous_version"].(string)
 	if prevVersion == "" || prevVersion == op.TargetVersion {
-		return nil
+		return false, nil
 	}
 	switch op.Kind {
 	case "UPGRADE_TALOS":
 		swapped, uErr := tx.CompareAndSwapClusterTalosVersion(ctx, op.ClusterID, prevVersion, op.TargetVersion)
 		if uErr != nil {
-			return uErr
+			return false, uErr
 		}
 		op.Progress["version_applied"] = swapped
+		return swapped, nil
 	case "UPGRADE_KUBERNETES":
 		swapped, uErr := tx.CompareAndSwapClusterKubernetesVersion(ctx, op.ClusterID, prevVersion, op.TargetVersion)
 		if uErr != nil {
-			return uErr
+			return false, uErr
 		}
 		op.Progress["version_applied"] = swapped
+		return swapped, nil
 	}
-	return nil
+	return false, nil
 }
 
 // reconcileExecutorStatus polls the configured executor for non-terminal operations so
@@ -1258,6 +1261,7 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 			updated = cur
 			return nil
 		}
+		prevStatus := cur.Status
 		cur.Status = term
 		detail := ""
 		if st != nil {
@@ -1285,17 +1289,58 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 		// Dry-run operations never own machine sync_status, and only the operation durably
 		// recorded in Machine.ApplyingOwner may release a machine's "applying" claim on
 		// FAILED or CANCELLED completion.
+		var releasedMachines []string
 		if term == "FAILED" || term == "CANCELLED" {
-			if relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, cur, term); relErr != nil {
+			var relErr error
+			releasedMachines, relErr = releaseOwnedMachinesOnTerminalOp(ctx, tx, cur, term)
+			if relErr != nil {
 				return relErr
 			}
 		}
 		// Run the same transactional cluster-version finalization as ReportOperationProgress
 		// so polling-driven completion never leaves clusters.talos_version / kubernetes_version stale.
-		if err := finalizeClusterUpgradeVersion(ctx, tx, cur, dryRun, false); err != nil {
+		versionSwapped, err := finalizeClusterUpgradeVersion(ctx, tx, cur, dryRun, false)
+		if err != nil {
 			return err
 		}
 		if err := tx.UpdateOperation(ctx, cur); err != nil {
+			return err
+		}
+		auditIssuer, auditSubject, auditMethod := "sigils:internal", "executor-reconcile", "internal"
+		if p, ok := auth.PrincipalFromContext(ctx); ok {
+			auditIssuer = p.Issuer
+			auditSubject = p.Subject
+			auditMethod = p.AuthMethod
+		}
+		auditDetail := map[string]any{
+			"operation_kind":  cur.Kind,
+			"cluster_id":      cur.ClusterID,
+			"previous_status": prevStatus,
+			"status":          cur.Status,
+			"machine_ids":     cur.MachineIDs,
+		}
+		if len(releasedMachines) > 0 {
+			auditDetail["released_machine_ids"] = releasedMachines
+		}
+		if versionSwapped {
+			auditDetail["cluster_version_updated"] = true
+			auditDetail["target_version"] = cur.TargetVersion
+		}
+		if cur.ErrorMessage != "" {
+			auditDetail["error_message"] = cur.ErrorMessage
+		}
+		// Persist an immutable audit event atomically in the same transaction as the
+		// reconciliation mutation so read-triggered state transitions never go unaudited (S-0009 R3).
+		if err := auth.RecordAuditEvent(ctx, tx, nil, &store.AuditEvent{
+			Issuer:       auditIssuer,
+			Subject:      auditSubject,
+			AuthMethod:   auditMethod,
+			Action:       "/sigils.v1.OperationsService/ReconcileExecutorStatus",
+			ResourceType: "operation",
+			ResourceID:   cur.ID,
+			Outcome:      "success",
+			Detail:       auditDetail,
+		}); err != nil {
 			return err
 		}
 		updated = cur
@@ -1485,22 +1530,23 @@ func cancelReleaseSyncStatus(op *store.Operation, m *store.Machine) string {
 	return "out_of_sync"
 }
 
-func releaseOwnedMachinesOnTerminalOp(ctx context.Context, tx store.Store, op *store.Operation, terminalStatus string) error {
+func releaseOwnedMachinesOnTerminalOp(ctx context.Context, tx store.Store, op *store.Operation, terminalStatus string) ([]string, error) {
 	if op == nil || (terminalStatus != "FAILED" && terminalStatus != "CANCELLED") {
-		return nil
+		return nil, nil
 	}
 	dryRun, _ := op.Progress["dry_run"].(bool)
 	if dryRun {
-		return nil
+		return nil, nil
 	}
 	opOwner := store.ApplyOwnerOperation(op.ID)
+	var released []string
 	for _, mID := range op.MachineIDs {
 		m, mErr := tx.GetMachine(ctx, mID)
 		if mErr != nil {
 			if errors.Is(mErr, store.ErrNotFound) {
 				continue
 			}
-			return mErr
+			return nil, mErr
 		}
 		if m.SyncStatus != "applying" || m.ApplyingOwner != opOwner {
 			continue
@@ -1512,10 +1558,11 @@ func releaseOwnedMachinesOnTerminalOp(ctx context.Context, tx store.Store, op *s
 		}
 		m.ApplyingOwner = ""
 		if uErr := tx.UpdateMachine(ctx, m); uErr != nil {
-			return uErr
+			return nil, uErr
 		}
+		released = append(released, m.ID)
 	}
-	return nil
+	return released, nil
 }
 
 func isConfirmedMissingExecutionErr(err error) bool {

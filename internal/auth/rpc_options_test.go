@@ -428,6 +428,10 @@ type noopPolicyStore struct {
 	events    []*store.AuditEvent
 }
 
+func (s *noopPolicyStore) WithTx(_ context.Context, fn func(tx store.Store) error) error {
+	return fn(s)
+}
+
 func (s *noopPolicyStore) ListClusterAccessPolicies(_ context.Context) ([]*store.ClusterAccessPolicy, error) {
 	return nil, nil
 }

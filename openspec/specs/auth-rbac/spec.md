@@ -62,3 +62,7 @@ fail-closed rejection of any unknown or unannotated procedure.
 #### Scenario: Conditional mutation fails closed without request payload
 - **WHEN** `AuthorizeRPC` is invoked without a request message for a conditionally mutating RPC (`ConfigService.RenderBootstrapConfig`) by a `viewer` principal
 - **THEN** the authorizer applies the stricter conditional-mutation role set and rejects the request with `CodePermissionDenied`
+
+#### Scenario: Combined viewer and executor-worker roles cannot bypass config redaction
+- **WHEN** a principal holding both `viewer` and `executor-worker` roles (with a matching cluster access policy) invokes `ConfigService.RenderBootstrapConfig` or `MachinePoolService.RenderPoolConfig`
+- **THEN** downstream config-render authorization is scoped to the roles permitted by the invoked RPC (`viewer`) and returns redacted YAML rather than applying `executor-worker` privileges
