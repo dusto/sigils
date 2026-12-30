@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"sync"
 	"time"
 
 	"github.com/dusto/sigils/internal/store"
@@ -43,10 +44,11 @@ type EnrichResult struct {
 	AsyncOperationID string
 }
 
-// EnricherRouter orchestrates an ordered chain of enrichers and CEL LabelRules (S-0004 R1, R3; S-0008 R1).
+// EnricherRouter orchestrates an ordered chain of enrichers and CEL LabelRules (S-0004 R1, R3; S-0008 R1; S-0013 R3).
 type EnricherRouter struct {
 	store     store.Store
 	cel       *CELEngine
+	mu        sync.RWMutex
 	enrichers []Enricher
 }
 
@@ -55,17 +57,28 @@ func NewEnricherRouter(s store.Store, celEngine *CELEngine, enrichers ...Enriche
 	return &EnricherRouter{
 		store:     s,
 		cel:       celEngine,
-		enrichers: enrichers,
+		enrichers: append([]Enricher(nil), enrichers...),
 	}
 }
 
 // Register appends one or more enrichers to the ordered enrichment chain.
 func (r *EnricherRouter) Register(enrichers ...Enricher) {
+	r.mu.Lock()
 	r.enrichers = append(r.enrichers, enrichers...)
+	r.mu.Unlock()
+}
+
+// SetEnrichers atomically replaces the ordered enrichment chain (S-0013 R3).
+func (r *EnricherRouter) SetEnrichers(enrichers ...Enricher) {
+	r.mu.Lock()
+	r.enrichers = append([]Enricher(nil), enrichers...)
+	r.mu.Unlock()
 }
 
 // Enrichers returns the currently registered enrichers in execution order.
 func (r *EnricherRouter) Enrichers() []Enricher {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	return append([]Enricher(nil), r.enrichers...)
 }
 
@@ -98,7 +111,7 @@ func (r *EnricherRouter) EnrichMachine(ctx context.Context, machineID string, fo
 	mgmtAddr := m.ManagementAddress
 	var asyncOpID string
 
-	for _, enricher := range r.enrichers {
+	for _, enricher := range r.Enrichers() {
 		resp, err := enricher.Enrich(ctx, &EnrichRequest{
 			MachineID:            m.ID,
 			Name:                 m.Name,

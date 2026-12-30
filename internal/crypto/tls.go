@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"os"
+	"slices"
 )
 
 // TLSOptions configures TLS 1.3 + hybrid post-quantum key exchange (S-0002 R1).
@@ -47,7 +48,7 @@ func NewServerTLSConfig(opts TLSOptions) (*tls.Config, error) {
 	cfg := &tls.Config{
 		MinVersion:       tls.VersionTLS13,
 		CurvePreferences: curvePreferences(opts.PQCOnly),
-		NextProtos:       opts.NextProtos,
+		NextProtos:       slices.Clone(opts.NextProtos),
 	}
 
 	if len(opts.Certificates) > 0 {

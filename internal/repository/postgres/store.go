@@ -183,8 +183,27 @@ func hardenPoolConfig(cfg *pgxpool.Config, opts OpenOptions) error {
 	return nil
 }
 
+// postgresMigrationAdvisoryLockID is a fixed session advisory lock key ("SIGILSMG")
+// used to serialize startup migrations across concurrent multi-replica pods (S-0013 R4).
+const postgresMigrationAdvisoryLockID int64 = 0x534947494c534d47
+
 func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
-	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL)`); err != nil {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire postgres connection for migrations: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, postgresMigrationAdvisoryLockID); err != nil {
+		return fmt.Errorf("acquire postgres migration advisory lock: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, postgresMigrationAdvisoryLockID)
+	}()
+
+	if _, err := conn.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL)`); err != nil {
 		return fmt.Errorf("create schema_migrations: %w", err)
 	}
 	entries, err := fs.ReadDir(migrations.PostgresFS, "postgres")
@@ -201,7 +220,7 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return fmt.Errorf("parse migration version %s: %w", entry.Name(), err)
 		}
 		var existing int
-		err = pool.QueryRow(ctx, `SELECT version FROM schema_migrations WHERE version = $1`, ver).Scan(&existing)
+		err = conn.QueryRow(ctx, `SELECT version FROM schema_migrations WHERE version = $1`, ver).Scan(&existing)
 		if err == nil {
 			continue
 		}
@@ -212,7 +231,7 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", entry.Name(), err)
 		}
-		tx, err := pool.Begin(ctx)
+		tx, err := conn.Begin(ctx)
 		if err != nil {
 			return fmt.Errorf("begin migration %d tx: %w", ver, err)
 		}

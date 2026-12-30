@@ -1,12 +1,15 @@
 package boothttp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
 	"github.com/dusto/sigils/internal/store"
@@ -22,18 +25,41 @@ type Options struct {
 	AutoDiscover      bool
 }
 
-// Handler implements the minimal stdlib net/http Boot HTTP server (GET /machineconfig, GET /healthz).
-type Handler struct {
-	store             store.Store
-	engine            *talos.Engine
+type runtimeOptions struct {
 	allowedPrefixes   []netip.Prefix
 	provisioningToken string
 	autoDiscover      bool
-	mux               *http.ServeMux
+}
+
+// Handler implements the minimal stdlib net/http Boot HTTP server (GET /machineconfig, GET /healthz, GET /readyz).
+type Handler struct {
+	store      store.Store
+	engine     *talos.Engine
+	opts       atomic.Pointer[runtimeOptions]
+	readyCheck atomic.Pointer[func(context.Context) error]
+	mux        *http.ServeMux
 }
 
 // NewHandler constructs the Boot HTTP handler and validates any configured CIDR allowlists.
 func NewHandler(s store.Store, engine *talos.Engine, opts Options) (*Handler, error) {
+	rt, err := compileRuntimeOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	h := &Handler{
+		store:  s,
+		engine: engine,
+		mux:    http.NewServeMux(),
+	}
+	h.opts.Store(rt)
+	h.mux.HandleFunc("GET /machineconfig", h.handleMachineConfig)
+	h.mux.HandleFunc("GET /healthz", h.handleHealthz)
+	h.mux.HandleFunc("GET /readyz", h.handleReadyz)
+	return h, nil
+}
+
+func compileRuntimeOptions(opts Options) (*runtimeOptions, error) {
 	prefixes := make([]netip.Prefix, 0, len(opts.CIDRAllowlist))
 	for _, cidr := range opts.CIDRAllowlist {
 		c := strings.TrimSpace(cidr)
@@ -46,18 +72,30 @@ func NewHandler(s store.Store, engine *talos.Engine, opts Options) (*Handler, er
 		}
 		prefixes = append(prefixes, p)
 	}
-
-	h := &Handler{
-		store:             s,
-		engine:            engine,
+	return &runtimeOptions{
 		allowedPrefixes:   prefixes,
 		provisioningToken: opts.ProvisioningToken,
 		autoDiscover:      opts.AutoDiscover,
-		mux:               http.NewServeMux(),
+	}, nil
+}
+
+// UpdateOptions validates and atomically swaps Boot HTTP runtime guard options (S-0013 R3).
+func (h *Handler) UpdateOptions(opts Options) error {
+	rt, err := compileRuntimeOptions(opts)
+	if err != nil {
+		return err
 	}
-	h.mux.HandleFunc("GET /machineconfig", h.handleMachineConfig)
-	h.mux.HandleFunc("GET /healthz", h.handleHealthz)
-	return h, nil
+	h.opts.Store(rt)
+	return nil
+}
+
+// SetReadyCheck configures a custom readiness probe callback (e.g. server drain state + store ping).
+func (h *Handler) SetReadyCheck(fn func(context.Context) error) {
+	if fn == nil {
+		h.readyCheck.Store(nil)
+		return
+	}
+	h.readyCheck.Store(&fn)
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -65,17 +103,36 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	if err := h.store.Ping(r.Context()); err != nil {
+	pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := h.store.Ping(pingCtx); err != nil {
 		http.Error(w, "store unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok\n"))
 }
 
+func (h *Handler) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if fnPtr := h.readyCheck.Load(); fnPtr != nil && *fnPtr != nil {
+		if err := (*fnPtr)(r.Context()); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+		return
+	}
+	h.handleHealthz(w, r)
+}
+
 func (h *Handler) handleMachineConfig(w http.ResponseWriter, r *http.Request) {
+	rt := h.opts.Load()
+
 	// 1. Optional CIDR allowlist guard.
-	if len(h.allowedPrefixes) > 0 && !h.isAllowedIP(r.RemoteAddr) {
+	if len(rt.allowedPrefixes) > 0 && !isAllowedIP(rt.allowedPrefixes, r.RemoteAddr) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -83,12 +140,12 @@ func (h *Handler) handleMachineConfig(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 
 	// 2. Optional global provisioning token guard.
-	if h.provisioningToken != "" {
+	if rt.provisioningToken != "" {
 		tok := r.Header.Get("X-Sigils-Provisioning-Token")
 		if tok == "" {
 			tok = q.Get("provisioning_token")
 		}
-		if !sigilscrypto.VerifySHA384([]byte(tok), sigilscrypto.SHA384Hex([]byte(h.provisioningToken))) {
+		if !sigilscrypto.VerifySHA384([]byte(tok), sigilscrypto.SHA384Hex([]byte(rt.provisioningToken))) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -138,7 +195,7 @@ func (h *Handler) handleMachineConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if matched == nil {
-		if h.autoDiscover {
+		if rt.autoDiscover {
 			h.recordDiscovered(r, provided)
 		}
 		http.Error(w, "machine not found", http.StatusNotFound)
@@ -234,7 +291,7 @@ func (h *Handler) recordDiscovered(r *http.Request, provided [][2]string) {
 	})
 }
 
-func (h *Handler) isAllowedIP(remoteAddr string) bool {
+func isAllowedIP(allowedPrefixes []netip.Prefix, remoteAddr string) bool {
 	host := remoteAddr
 	if hPart, _, err := net.SplitHostPort(remoteAddr); err == nil {
 		host = hPart
@@ -243,7 +300,7 @@ func (h *Handler) isAllowedIP(remoteAddr string) bool {
 	if err != nil {
 		return false
 	}
-	for _, p := range h.allowedPrefixes {
+	for _, p := range allowedPrefixes {
 		if p.Contains(addr) {
 			return true
 		}

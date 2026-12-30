@@ -290,19 +290,19 @@ type ServiceToken struct {
 
 // ClusterAccessPolicy defines RBAC and credential minting limits per principal/group and cluster pattern.
 type ClusterAccessPolicy struct {
-	ID                 string    `json:"id"`
-	Name               string    `json:"name"`
-	Issuer             string    `json:"issuer"`
-	Subject            string    `json:"subject"`
-	GroupName          string    `json:"group_name"`
-	ClusterIDPattern   string    `json:"cluster_id_pattern"`
-	ManagementRoles    []string  `json:"management_roles"`
-	AllowedTalosRoles  []string  `json:"allowed_talos_roles"`
-	AllowedK8sGroups   []string  `json:"allowed_k8s_groups"`
-	MaxTalosTTLSeconds int64     `json:"max_talos_ttl_seconds"`
-	MaxK8sTTLSeconds   int64     `json:"max_k8s_ttl_seconds"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	ID                 string    `json:"id" yaml:"id,omitempty"`
+	Name               string    `json:"name" yaml:"name"`
+	Issuer             string    `json:"issuer" yaml:"issuer,omitempty"`
+	Subject            string    `json:"subject" yaml:"subject,omitempty"`
+	GroupName          string    `json:"group_name" yaml:"group_name,omitempty"`
+	ClusterIDPattern   string    `json:"cluster_id_pattern" yaml:"cluster_id_pattern,omitempty"`
+	ManagementRoles    []string  `json:"management_roles" yaml:"management_roles,omitempty"`
+	AllowedTalosRoles  []string  `json:"allowed_talos_roles" yaml:"allowed_talos_roles,omitempty"`
+	AllowedK8sGroups   []string  `json:"allowed_k8s_groups" yaml:"allowed_k8s_groups,omitempty"`
+	MaxTalosTTLSeconds int64     `json:"max_talos_ttl_seconds" yaml:"max_talos_ttl_seconds,omitempty"`
+	MaxK8sTTLSeconds   int64     `json:"max_k8s_ttl_seconds" yaml:"max_k8s_ttl_seconds,omitempty"`
+	CreatedAt          time.Time `json:"created_at" yaml:"created_at,omitempty"`
+	UpdatedAt          time.Time `json:"updated_at" yaml:"updated_at,omitempty"`
 }
 
 // AuditEvent is an immutable audit log record persisted in audit_events (S-0009 R3).

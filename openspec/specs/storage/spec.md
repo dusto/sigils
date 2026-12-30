@@ -13,8 +13,8 @@ backend (`modernc.org/sqlite`) and a PostgreSQL backend (`pgx/v5` + `pgxpool`).
 - **THEN** embedded SQLite migrations run automatically, WAL mode and foreign keys are enabled, and cache size is bounded to 64 MiB (`_cache_size=-64000`)
 
 #### Scenario: PostgreSQL HA initialization
-- **WHEN** Sigils connects to a PostgreSQL DSN with TLS enabled
-- **THEN** connections enforce TLS 1.3 minimum (`S-0002 R1`) and embedded PostgreSQL migrations bring the schema to the latest version
+- **WHEN** multiple Sigils replicas connect concurrently to a PostgreSQL DSN with TLS enabled
+- **THEN** connections enforce TLS 1.3 minimum (`S-0002 R1`), startup migrations serialize via a PostgreSQL session advisory lock (`S-0013 R4`), and embedded PostgreSQL migrations bring the schema to the latest version without race failures
 
 #### Scenario: Backend parity
 - **WHEN** the repository contract test suite runs against SQLite and against PostgreSQL

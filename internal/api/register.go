@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 
 	"connectrpc.com/connect"
@@ -86,8 +88,55 @@ func NewServices(deps Dependencies) *Services {
 	}
 }
 
+// MuxOptions configures optional dynamic health and HTTP probe handlers mounted on the control-plane mux (S-0013 R1).
+type MuxOptions struct {
+	ReadyCheck     func(context.Context) error
+	HealthChecker  grpchealth.Checker
+	HealthzHandler http.Handler
+	ReadyzHandler  http.Handler
+}
+
+type dynamicHealthChecker struct {
+	services map[string]struct{}
+	readyFn  func(context.Context) error
+}
+
+// NewDynamicHealthChecker creates a grpchealth.Checker backed by readyFn (S-0003 R1, S-0013 R1).
+// Returns StatusServing when readyFn(ctx) == nil and StatusNotServing otherwise; unknown non-empty
+// service names return CodeNotFound per the gRPC Health Checking Protocol.
+func NewDynamicHealthChecker(readyFn func(context.Context) error, serviceNames ...string) grpchealth.Checker {
+	svcs := make(map[string]struct{}, len(serviceNames))
+	for _, s := range serviceNames {
+		svcs[s] = struct{}{}
+	}
+	return &dynamicHealthChecker{
+		services: svcs,
+		readyFn:  readyFn,
+	}
+}
+
+func (c *dynamicHealthChecker) Check(ctx context.Context, req *grpchealth.CheckRequest) (*grpchealth.CheckResponse, error) {
+	if req != nil && req.Service != "" {
+		if _, ok := c.services[req.Service]; !ok {
+			return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("unknown service %q", req.Service))
+		}
+	}
+	if c.readyFn != nil {
+		if err := c.readyFn(ctx); err != nil {
+			return &grpchealth.CheckResponse{Status: grpchealth.StatusNotServing}, nil //nolint:nilerr // gRPC health protocol signals unready via StatusNotServing.
+		}
+	}
+	return &grpchealth.CheckResponse{Status: grpchealth.StatusServing}, nil
+}
+
 // NewMux mounts all ConnectRPC services, gRPC reflection, and gRPC health checks (S-0003 R1).
 func NewMux(svcs *Services, opts ...connect.HandlerOption) *http.ServeMux {
+	return NewMuxWithOptions(svcs, MuxOptions{}, opts...)
+}
+
+// NewMuxWithOptions mounts all ConnectRPC services, gRPC reflection, dynamic gRPC health checks,
+// and optional unauthenticated /healthz and /readyz endpoints (S-0003 R1, S-0009 R1, S-0013 R1).
+func NewMuxWithOptions(svcs *Services, muxOpts MuxOptions, opts ...connect.HandlerOption) *http.ServeMux {
 	mux := http.NewServeMux()
 	serviceNames := []string{
 		sigilsv1connect.TopologyServiceName,
@@ -122,12 +171,26 @@ func NewMux(svcs *Services, opts ...connect.HandlerOption) *http.ServeMux {
 		serviceNames = append(serviceNames, sigilsv1connect.CredentialServiceName)
 	}
 
-	checker := grpchealth.NewStaticChecker(serviceNames...)
+	checker := muxOpts.HealthChecker
+	if checker == nil {
+		if muxOpts.ReadyCheck != nil {
+			checker = NewDynamicHealthChecker(muxOpts.ReadyCheck, serviceNames...)
+		} else {
+			checker = grpchealth.NewStaticChecker(serviceNames...)
+		}
+	}
 	mux.Handle(grpchealth.NewHandler(checker))
 
 	reflector := grpcreflect.NewStaticReflector(serviceNames...)
 	mux.Handle(grpcreflect.NewHandlerV1(reflector))
 	mux.Handle(grpcreflect.NewHandlerV1Alpha(reflector))
+
+	if muxOpts.HealthzHandler != nil {
+		mux.Handle("GET /healthz", muxOpts.HealthzHandler)
+	}
+	if muxOpts.ReadyzHandler != nil {
+		mux.Handle("GET /readyz", muxOpts.ReadyzHandler)
+	}
 
 	return mux
 }

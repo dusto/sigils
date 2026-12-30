@@ -1,0 +1,764 @@
+package cmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+	"github.com/prometheus/client_golang/prometheus"
+	"gopkg.in/yaml.v3"
+
+	"github.com/dusto/sigils/internal/api"
+	"github.com/dusto/sigils/internal/auth"
+	"github.com/dusto/sigils/internal/boothttp"
+	sigilscrypto "github.com/dusto/sigils/internal/crypto"
+	"github.com/dusto/sigils/internal/inventory"
+	"github.com/dusto/sigils/internal/plugin"
+	"github.com/dusto/sigils/internal/reconcile/local"
+	"github.com/dusto/sigils/internal/store"
+)
+
+const (
+	defaultReloadDebounce = 200 * time.Millisecond
+	defaultReloadTimeout  = 15 * time.Second
+	fallbackPollNoNotify  = 5 * time.Second
+)
+
+type reloadMetrics struct {
+	configReloads       *prometheus.CounterVec
+	configLastSuccessTS prometheus.Gauge
+	tlsReloads          *prometheus.CounterVec
+	tlsLeafExpiryTS     prometheus.Gauge
+	tlsClientCAExpiryTS prometheus.Gauge
+}
+
+func newReloadMetrics(reg *prometheus.Registry) *reloadMetrics {
+	if reg == nil {
+		return nil
+	}
+	m := &reloadMetrics{
+		configReloads: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "sigils",
+			Name:      "config_reloads_total",
+			Help:      "Total number of server configuration hot-reload attempts by result.",
+		}, []string{"result"}),
+		configLastSuccessTS: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: "sigils",
+			Name:      "config_last_reload_success_timestamp_seconds",
+			Help:      "Unix timestamp of the last successful server configuration load or hot-reload.",
+		}),
+		tlsReloads: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "sigils",
+			Name:      "tls_reloads_total",
+			Help:      "Total number of TLS/mTLS certificate or client CA hot-reload attempts by result.",
+		}, []string{"result"}),
+		tlsLeafExpiryTS: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: "sigils",
+			Name:      "tls_certificate_expiry_timestamp_seconds",
+			Help:      "Unix timestamp when the active server TLS leaf certificate expires.",
+		}),
+		tlsClientCAExpiryTS: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: "sigils",
+			Name:      "tls_client_ca_expiry_timestamp_seconds",
+			Help:      "Unix timestamp of the earliest expiring certificate in the active mTLS client CA bundle.",
+		}),
+	}
+	m.configReloads = registerOrReuse(reg, m.configReloads)
+	m.configLastSuccessTS = registerOrReuse(reg, m.configLastSuccessTS)
+	m.tlsReloads = registerOrReuse(reg, m.tlsReloads)
+	m.tlsLeafExpiryTS = registerOrReuse(reg, m.tlsLeafExpiryTS)
+	m.tlsClientCAExpiryTS = registerOrReuse(reg, m.tlsClientCAExpiryTS)
+	return m
+}
+
+func registerOrReuse[T prometheus.Collector](reg *prometheus.Registry, c T) T {
+	if err := reg.Register(c); err != nil {
+		var already prometheus.AlreadyRegisteredError
+		if errors.As(err, &already) {
+			if existing, ok := already.ExistingCollector.(T); ok {
+				return existing
+			}
+		}
+	}
+	return c
+}
+
+type reloadCLIOverrides struct {
+	executorModeChanged      bool
+	flagExecutorMode         string
+	flagExecutorEndpoint     string
+	flagExecutorIssuer       string
+	flagExecutorSubject      string
+	reconcileIntervalChanged bool
+	flagReconcileInterval    time.Duration
+	bootCIDRsOverride        []string
+	bootAutoDiscoverOverride bool
+	tlsCertPin               bool
+	flagTLSCert              string
+	tlsKeyPin                bool
+	flagTLSKey               string
+	tlsClientCAPin           bool
+	flagTLSClientCA          string
+	tlsPQCOnlyPin            bool
+	flagTLSPQCOnly           bool
+	tlsRequireClientCertPin  bool
+	flagTLSRequireClientCert bool
+	h2cOrBootstrap           bool
+}
+
+type reloadControllerConfig struct {
+	ConfigFile         string
+	InitialCfg         ServerConfigFile
+	BootstrapTokens    []auth.StaticBootstrapToken
+	Overrides          reloadCLIOverrides
+	ActiveExecutorMode string
+	BootEnabled        bool
+	BootListen         string
+	Store              store.Store
+	CELEngine          *inventory.CELEngine
+	Chain              *auth.Chain
+	Authorizer         *auth.Authorizer
+	CredHandler        *api.CredentialHandler
+	EnricherRouter     *inventory.EnricherRouter
+	CleanupEnrichers   func() error
+	OpsHandler         *api.OperationsHandler
+	BootHandler        *boothttp.Handler
+	ReconcileUpdates   chan local.ReconcileSettings
+	TLSReloader        *sigilscrypto.ServerTLSReloader
+	ReloadInterval     time.Duration
+	Debounce           time.Duration
+	Logger             *slog.Logger
+	Registry           *prometheus.Registry
+}
+
+// reloadController watches configuration and TLS/mTLS files using cross-platform fsnotify
+// (watching parent directories for Kubernetes ..data symlink swaps and atomic renames),
+// gated by SHA-384 content digests (S-0002 R3), plus a fallback poll interval and Unix SIGHUP (S-0013 R2, R3).
+type reloadController struct {
+	cfg reloadControllerConfig
+
+	mu                sync.Mutex
+	currentCfg        ServerConfigFile
+	configFingerprint string
+	enricherFP        string
+	remoteExecutorFP  string
+	cleanupEnrichers  func() error
+	watchedDirs       map[string]struct{}
+	metrics           *reloadMetrics
+	logger            *slog.Logger
+	debounce          time.Duration
+}
+
+func newReloadController(cfg reloadControllerConfig) *reloadController {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cfg.Debounce <= 0 {
+		cfg.Debounce = defaultReloadDebounce
+	}
+	rc := &reloadController{
+		cfg:              cfg,
+		currentCfg:       cfg.InitialCfg,
+		cleanupEnrichers: cfg.CleanupEnrichers,
+		watchedDirs:      make(map[string]struct{}),
+		metrics:          newReloadMetrics(cfg.Registry),
+		logger:           cfg.Logger,
+		debounce:         cfg.Debounce,
+	}
+	if cfg.ConfigFile != "" {
+		if fp, err := computeFilesFingerprint(configWatchedFiles(cfg.ConfigFile, cfg.InitialCfg)); err == nil {
+			rc.configFingerprint = fp
+		}
+		if rc.metrics != nil {
+			rc.metrics.configLastSuccessTS.SetToCurrentTime()
+		}
+	}
+	rc.enricherFP = computeEnrichersFingerprint(cfg.InitialCfg.Enrichers)
+	rc.remoteExecutorFP = computeRemoteExecutorFingerprint(cfg.InitialCfg, cfg.Overrides)
+	rc.recordTLSMetrics()
+	return rc
+}
+
+// Close releases any active subprocess enrichers owned by the controller.
+func (rc *reloadController) Close() error {
+	rc.mu.Lock()
+	fn := rc.cleanupEnrichers
+	rc.cleanupEnrichers = nil
+	rc.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return nil
+}
+
+// Run executes the fsnotify + fallback poll + Unix SIGHUP hot-reload loop until ctx is cancelled.
+func (rc *reloadController) Run(ctx context.Context) error {
+	if rc.cfg.ConfigFile == "" && rc.cfg.TLSReloader == nil {
+		<-ctx.Done()
+		return nil
+	}
+
+	pollInterval := rc.cfg.ReloadInterval
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		rc.logger.Warn("fsnotify watcher unavailable; falling back to periodic polling", "error", err)
+		if pollInterval <= 0 || pollInterval > fallbackPollNoNotify {
+			pollInterval = fallbackPollNoNotify
+		}
+	} else {
+		defer func() { _ = watcher.Close() }()
+		rc.syncWatchedDirs(watcher)
+	}
+
+	sighupCh := make(chan os.Signal, 1)
+	notifyReloadSignal(sighupCh)
+	defer stopReloadSignal(sighupCh)
+
+	var (
+		pollTicker *time.Ticker
+		pollCh     <-chan time.Time
+	)
+	if pollInterval > 0 {
+		pollTicker = time.NewTicker(pollInterval)
+		defer pollTicker.Stop()
+		pollCh = pollTicker.C
+	}
+
+	var (
+		debounceTimer *time.Timer
+		debounceCh    <-chan time.Time
+	)
+	resetDebounce := func() {
+		if debounceTimer == nil {
+			debounceTimer = time.NewTimer(rc.debounce)
+			debounceCh = debounceTimer.C
+			return
+		}
+		if !debounceTimer.Stop() {
+			select {
+			case <-debounceTimer.C:
+			default:
+			}
+		}
+		debounceTimer.Reset(rc.debounce)
+	}
+	defer func() {
+		if debounceTimer != nil {
+			debounceTimer.Stop()
+		}
+	}()
+
+	var (
+		eventsCh <-chan fsnotify.Event
+		errorsCh <-chan error
+	)
+	if watcher != nil {
+		eventsCh = watcher.Events
+		errorsCh = watcher.Errors
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-sighupCh:
+			rc.logger.Info("received reload signal (SIGHUP); checking configuration and TLS files")
+			rc.recheck(ctx, watcher, true)
+		case ev, ok := <-eventsCh:
+			if !ok {
+				eventsCh = nil
+				continue
+			}
+			if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename|fsnotify.Remove|fsnotify.Chmod) != 0 {
+				resetDebounce()
+			}
+		case wErr, ok := <-errorsCh:
+			if !ok {
+				errorsCh = nil
+				continue
+			}
+			rc.logger.Warn("fsnotify watcher error", "error", wErr)
+		case <-debounceCh:
+			debounceCh = nil
+			debounceTimer = nil
+			rc.recheck(ctx, watcher, false)
+		case <-pollCh:
+			rc.recheck(ctx, watcher, false)
+		}
+	}
+}
+
+func (rc *reloadController) recheck(ctx context.Context, watcher *fsnotify.Watcher, force bool) {
+	if rc.cfg.ConfigFile != "" {
+		if _, err := rc.ReloadConfig(ctx, force); err != nil {
+			rc.logger.Error("server configuration hot-reload failed; retaining last-known-good configuration", "path", rc.cfg.ConfigFile, "error", err)
+		}
+	}
+	if rc.cfg.TLSReloader != nil {
+		if _, err := rc.ReloadTLS(); err != nil {
+			rc.logger.Error("TLS/mTLS hot-reload failed; retaining last-known-good TLS configuration", "error", err)
+		}
+	}
+	if watcher != nil {
+		rc.syncWatchedDirs(watcher)
+	}
+}
+
+// ReloadTLS checks and reloads TLS/mTLS files via ServerTLSReloader, recording metrics (S-0013 R2).
+func (rc *reloadController) ReloadTLS() (bool, error) {
+	if rc.cfg.TLSReloader == nil {
+		return false, nil
+	}
+	reloaded, err := rc.cfg.TLSReloader.Reload()
+	if err != nil {
+		if rc.metrics != nil {
+			rc.metrics.tlsReloads.WithLabelValues("error").Inc()
+		}
+		return false, err
+	}
+	if reloaded {
+		rc.recordTLSMetrics()
+		if rc.metrics != nil {
+			rc.metrics.tlsReloads.WithLabelValues("success").Inc()
+		}
+		rc.logger.Info("hot-reloaded server TLS/mTLS configuration",
+			"leaf_not_after", rc.cfg.TLSReloader.LeafNotAfter().Format(time.RFC3339),
+			"client_ca_not_after", formatOptionalTime(rc.cfg.TLSReloader.ClientCANotAfter()),
+		)
+	}
+	return reloaded, nil
+}
+
+// ReloadConfig validates and atomically swaps changed server configuration components,
+// retaining last-known-good state on any validation, parse, or discovery error (S-0013 R3).
+func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool, error) {
+	if rc.cfg.ConfigFile == "" {
+		return false, nil
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+
+	raw, err := os.ReadFile(rc.cfg.ConfigFile)
+	if err != nil {
+		rc.recordConfigError()
+		return false, fmt.Errorf("read server config %s: %w", rc.cfg.ConfigFile, err)
+	}
+
+	var nextCfg ServerConfigFile
+	if err := yaml.Unmarshal(raw, &nextCfg); err != nil {
+		rc.recordConfigError()
+		return false, fmt.Errorf("parse server config %s: %w", rc.cfg.ConfigFile, err)
+	}
+
+	nextFP, err := computeFilesFingerprint(configWatchedFiles(rc.cfg.ConfigFile, nextCfg))
+	if err != nil {
+		rc.recordConfigError()
+		return false, err
+	}
+	if !force && nextFP == rc.configFingerprint {
+		return false, nil
+	}
+
+	// Preserve Day-0 --bootstrap in-memory static tokens across reloads (S-0007 R1, S-0013 R3).
+	if len(rc.cfg.BootstrapTokens) > 0 {
+		nextCfg.Auth.StaticTokens = append([]auth.StaticBootstrapToken(nil), rc.cfg.BootstrapTokens...)
+	}
+
+	reloadCtx, cancel := context.WithTimeout(ctx, defaultReloadTimeout)
+	defer cancel()
+
+	// 1. Validate reconcile settings (if local executor mode).
+	var nextReconcile local.ReconcileSettings
+	if rc.cfg.ActiveExecutorMode == "local" {
+		interval := rc.cfg.Overrides.flagReconcileInterval
+		if interval <= 0 {
+			interval = 30 * time.Second
+		}
+		if !rc.cfg.Overrides.reconcileIntervalChanged && strings.TrimSpace(nextCfg.Reconcile.Interval) != "" {
+			parsed, pErr := time.ParseDuration(strings.TrimSpace(nextCfg.Reconcile.Interval))
+			if pErr != nil || parsed <= 0 {
+				rc.recordConfigError()
+				return false, fmt.Errorf("invalid reconcile.interval %q: %w", nextCfg.Reconcile.Interval, pErr)
+			}
+			interval = parsed
+		}
+		nextReconcile = local.ReconcileSettings{
+			Interval: interval,
+			Disabled: nextCfg.Reconcile.Disabled,
+		}
+	}
+
+	// 2. Validate Boot HTTP runtime guard options (warn on restart-only listener changes).
+	var nextBootOpts boothttp.Options
+	if rc.cfg.BootHandler != nil {
+		if !nextCfg.BootHTTP.Enabled && rc.currentCfg.BootHTTP.Enabled {
+			rc.logger.Warn("boot_http.enabled change requires server restart; keeping existing listener active")
+		}
+		if strings.TrimSpace(nextCfg.BootHTTP.Listen) != "" && strings.TrimSpace(nextCfg.BootHTTP.Listen) != rc.cfg.BootListen {
+			rc.logger.Warn("boot_http.listen change requires server restart; keeping existing listener address", "active", rc.cfg.BootListen, "configured", nextCfg.BootHTTP.Listen)
+		}
+		cidrs := nextCfg.BootHTTP.CIDRAllowlist
+		if len(rc.cfg.Overrides.bootCIDRsOverride) > 0 {
+			cidrs = rc.cfg.Overrides.bootCIDRsOverride
+		}
+		for _, cidr := range cidrs {
+			c := strings.TrimSpace(cidr)
+			if c == "" {
+				continue
+			}
+			if _, pErr := netip.ParsePrefix(c); pErr != nil {
+				rc.recordConfigError()
+				return false, fmt.Errorf("invalid boot_http.cidr_allowlist entry %q: %w", c, pErr)
+			}
+		}
+		nextBootOpts = boothttp.Options{
+			Enabled:           true,
+			ListenAddr:        rc.cfg.BootListen,
+			CIDRAllowlist:     cidrs,
+			ProvisioningToken: nextCfg.BootHTTP.ProvisioningToken,
+			AutoDiscover:      nextCfg.BootHTTP.AutoDiscover || rc.cfg.Overrides.bootAutoDiscoverOverride,
+		}
+	} else if nextCfg.BootHTTP.Enabled {
+		rc.logger.Warn("boot_http.enabled=true requires server restart to open listener; ignoring listener change")
+	}
+
+	// 3. Validate executor settings (warn on restart-only mode change; rebuild remote grpc client if changed).
+	var (
+		newRemoteExec        plugin.Executor
+		nextExecIssuer       string
+		nextExecSubject      string
+		updateRemoteExecutor bool
+		nextExecFP           = computeRemoteExecutorFingerprint(nextCfg, rc.cfg.Overrides)
+	)
+	mode, ep, issuer, subject, execErr := resolveExecutorSettings(
+		nextCfg,
+		rc.cfg.Overrides.executorModeChanged,
+		rc.cfg.Overrides.flagExecutorMode,
+		rc.cfg.Overrides.flagExecutorEndpoint,
+		rc.cfg.Overrides.flagExecutorIssuer,
+		rc.cfg.Overrides.flagExecutorSubject,
+	)
+	if execErr != nil {
+		rc.recordConfigError()
+		return false, execErr
+	}
+	if mode != rc.cfg.ActiveExecutorMode {
+		rc.logger.Warn("executor.mode change requires server restart; keeping active executor mode", "active", rc.cfg.ActiveExecutorMode, "configured", mode)
+	} else if rc.cfg.ActiveExecutorMode == "grpc" && nextExecFP != rc.remoteExecutorFP {
+		re, rErr := plugin.NewRemoteExecutor(plugin.ClientConfig{
+			Endpoint:    ep,
+			BearerToken: nextCfg.Executor.Token,
+		}, nil)
+		if rErr != nil {
+			rc.recordConfigError()
+			return false, fmt.Errorf("rebuild remote executor: %w", rErr)
+		}
+		newRemoteExec = re
+		nextExecIssuer = issuer
+		nextExecSubject = subject
+		updateRemoteExecutor = true
+	}
+
+	// 4. Validate optional YAML TLS overrides (if TLS reloader is active and not pinned to h2c/bootstrap).
+	var (
+		nextTLSOpts *sigilscrypto.TLSOptions
+	)
+	if rc.cfg.TLSReloader != nil && !rc.cfg.Overrides.h2cOrBootstrap {
+		resolvedTLS, tErr := resolveTLSOptions(nextCfg.TLS, rc.cfg.Overrides)
+		if tErr != nil {
+			rc.recordConfigError()
+			return false, tErr
+		}
+		if resolvedTLS != nil {
+			if _, vErr := sigilscrypto.NewServerTLSConfig(*resolvedTLS); vErr != nil {
+				rc.recordConfigError()
+				return false, fmt.Errorf("validate updated TLS config: %w", vErr)
+			}
+			nextTLSOpts = resolvedTLS
+		}
+	}
+
+	// 5. Build replacement enrichers ONLY if enricher config or enricher TLS files changed.
+	nextEnricherFP := computeEnrichersFingerprint(nextCfg.Enrichers)
+	var (
+		newEnrichers     []inventory.Enricher
+		newCleanup       func() error
+		replaceEnrichers bool
+	)
+	if nextEnricherFP != rc.enricherFP && rc.cfg.EnricherRouter != nil {
+		var eErr error
+		newEnrichers, newCleanup, eErr = buildEnrichers(reloadCtx, nextCfg.Enrichers)
+		if eErr != nil {
+			rc.recordConfigError()
+			return false, fmt.Errorf("rebuild enrichers: %w", eErr)
+		}
+		replaceEnrichers = true
+	}
+
+	// 6. Validate and swap authenticator chain (OIDC discovery / JWKS / static keys).
+	if rc.cfg.Chain != nil {
+		if cErr := rc.cfg.Chain.Reload(reloadCtx, rc.cfg.Store, nextCfg.Auth); cErr != nil {
+			if newCleanup != nil {
+				_ = newCleanup()
+			}
+			rc.recordConfigError()
+			return false, fmt.Errorf("reload auth chain: %w", cErr)
+		}
+	}
+
+	// 7. Commit all remaining atomic swaps (all validations above succeeded).
+	if rc.cfg.Authorizer != nil {
+		rc.cfg.Authorizer.SetStaticPolicies(nextCfg.Auth.Policies)
+	}
+	if rc.cfg.CredHandler != nil {
+		rc.cfg.CredHandler.SetDefaultKubeconfigAuth(nextCfg.Auth.DefaultKubeconfigAuth)
+	}
+	if rc.cfg.BootHandler != nil {
+		_ = rc.cfg.BootHandler.UpdateOptions(nextBootOpts)
+	}
+	if rc.cfg.ActiveExecutorMode == "local" && rc.cfg.ReconcileUpdates != nil {
+		sendLatestReconcile(rc.cfg.ReconcileUpdates, nextReconcile)
+	}
+	if updateRemoteExecutor && rc.cfg.OpsHandler != nil {
+		rc.cfg.OpsHandler.ConfigureExecutor(newRemoteExec, true, nextExecIssuer, nextExecSubject)
+		rc.remoteExecutorFP = nextExecFP
+	}
+	if replaceEnrichers {
+		rc.cfg.EnricherRouter.SetEnrichers(newEnrichers...)
+		oldCleanup := rc.cleanupEnrichers
+		rc.cleanupEnrichers = newCleanup
+		rc.enricherFP = nextEnricherFP
+		if oldCleanup != nil {
+			if cErr := oldCleanup(); cErr != nil {
+				rc.logger.Warn("failed to close superseded enricher subprocesses", "error", cErr)
+			}
+		}
+	}
+	if nextTLSOpts != nil && rc.cfg.TLSReloader != nil {
+		if reloaded, tErr := rc.cfg.TLSReloader.UpdateOptions(*nextTLSOpts); tErr != nil {
+			rc.logger.Warn("failed to apply updated YAML TLS options after config reload", "error", tErr)
+		} else if reloaded {
+			rc.recordTLSMetrics()
+			if rc.metrics != nil {
+				rc.metrics.tlsReloads.WithLabelValues("success").Inc()
+			}
+		}
+	}
+
+	rc.currentCfg = nextCfg
+	rc.configFingerprint = nextFP
+	if rc.metrics != nil {
+		rc.metrics.configReloads.WithLabelValues("success").Inc()
+		rc.metrics.configLastSuccessTS.SetToCurrentTime()
+	}
+	rc.logger.Info("hot-reloaded server configuration", "path", rc.cfg.ConfigFile)
+	return true, nil
+}
+
+func (rc *reloadController) recordConfigError() {
+	if rc.metrics != nil {
+		rc.metrics.configReloads.WithLabelValues("error").Inc()
+	}
+}
+
+func (rc *reloadController) recordTLSMetrics() {
+	if rc.metrics == nil || rc.cfg.TLSReloader == nil {
+		return
+	}
+	if exp := rc.cfg.TLSReloader.LeafNotAfter(); !exp.IsZero() {
+		rc.metrics.tlsLeafExpiryTS.Set(float64(exp.Unix()))
+	}
+	if caExp := rc.cfg.TLSReloader.ClientCANotAfter(); !caExp.IsZero() {
+		rc.metrics.tlsClientCAExpiryTS.Set(float64(caExp.Unix()))
+	}
+}
+
+func (rc *reloadController) desiredWatchDirs() map[string]struct{} {
+	rc.mu.Lock()
+	cfg := rc.currentCfg
+	rc.mu.Unlock()
+
+	dirs := make(map[string]struct{})
+	addFile := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		abs, err := filepath.Abs(p)
+		if err == nil {
+			p = abs
+		}
+		dirs[filepath.Dir(p)] = struct{}{}
+	}
+	for _, p := range configWatchedFiles(rc.cfg.ConfigFile, cfg) {
+		addFile(p)
+	}
+	if rc.cfg.TLSReloader != nil {
+		for _, p := range rc.cfg.TLSReloader.WatchedFiles() {
+			addFile(p)
+		}
+	}
+	return dirs
+}
+
+func (rc *reloadController) syncWatchedDirs(watcher *fsnotify.Watcher) {
+	desired := rc.desiredWatchDirs()
+
+	for d := range desired {
+		if _, ok := rc.watchedDirs[d]; ok {
+			continue
+		}
+		if err := watcher.Add(d); err != nil {
+			rc.logger.Warn("failed to watch directory for hot-reload", "dir", d, "error", err)
+			continue
+		}
+		rc.watchedDirs[d] = struct{}{}
+	}
+	for d := range rc.watchedDirs {
+		if _, ok := desired[d]; ok {
+			continue
+		}
+		_ = watcher.Remove(d)
+		delete(rc.watchedDirs, d)
+	}
+}
+
+func configWatchedFiles(configFile string, cfg ServerConfigFile) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	add(configFile)
+	for _, iss := range cfg.Auth.JWTIssuers {
+		add(iss.PublicKeyFile)
+		add(iss.JWKSFile)
+	}
+	for _, en := range cfg.Enrichers {
+		add(en.CAFile)
+		add(en.CertFile)
+		add(en.KeyFile)
+	}
+	return out
+}
+
+func computeFilesFingerprint(paths []string) (string, error) {
+	var b strings.Builder
+	for _, p := range paths {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return "", fmt.Errorf("read watched file %s: %w", p, err)
+		}
+		b.WriteString(p)
+		b.WriteByte('=')
+		b.WriteString(sigilscrypto.SHA384Hex(raw))
+		b.WriteByte('\n')
+	}
+	return sigilscrypto.SHA384Hex([]byte(b.String())), nil
+}
+
+func computeEnrichersFingerprint(cfgs []EnricherConfig) string {
+	raw, _ := yaml.Marshal(cfgs)
+	var b strings.Builder
+	b.WriteString(sigilscrypto.SHA384Hex(raw))
+	for _, en := range cfgs {
+		for _, p := range []string{en.CAFile, en.CertFile, en.KeyFile} {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if data, err := os.ReadFile(p); err == nil {
+				b.WriteByte('|')
+				b.WriteString(p)
+				b.WriteByte('=')
+				b.WriteString(sigilscrypto.SHA384Hex(data))
+			}
+		}
+	}
+	return sigilscrypto.SHA384Hex([]byte(b.String()))
+}
+
+func computeRemoteExecutorFingerprint(cfg ServerConfigFile, ov reloadCLIOverrides) string {
+	ep := firstNonEmpty(ov.flagExecutorEndpoint, cfg.Executor.Endpoint)
+	iss := firstNonEmpty(ov.flagExecutorIssuer, cfg.Executor.Issuer)
+	sub := firstNonEmpty(ov.flagExecutorSubject, cfg.Executor.Subject)
+	return sigilscrypto.SHA384Hex([]byte(strings.Join([]string{ep, cfg.Executor.Token, iss, sub}, "\x00")))
+}
+
+func resolveTLSOptions(yamlTLS ServerTLSConfigFile, ov reloadCLIOverrides) (*sigilscrypto.TLSOptions, error) {
+	if ov.h2cOrBootstrap {
+		return nil, nil
+	}
+	cert := strings.TrimSpace(yamlTLS.CertFile)
+	if ov.tlsCertPin {
+		cert = strings.TrimSpace(ov.flagTLSCert)
+	}
+	key := strings.TrimSpace(yamlTLS.KeyFile)
+	if ov.tlsKeyPin {
+		key = strings.TrimSpace(ov.flagTLSKey)
+	}
+	clientCA := strings.TrimSpace(yamlTLS.ClientCAFile)
+	if ov.tlsClientCAPin {
+		clientCA = strings.TrimSpace(ov.flagTLSClientCA)
+	}
+	pqcOnly := yamlTLS.PQCOnly
+	if ov.tlsPQCOnlyPin {
+		pqcOnly = ov.flagTLSPQCOnly
+	}
+	reqClient := yamlTLS.RequireClientCert
+	if ov.tlsRequireClientCertPin {
+		reqClient = ov.flagTLSRequireClientCert
+	}
+
+	if (cert != "") != (key != "") {
+		return nil, errors.New("incomplete TLS configuration: both certificate and private key must be provided")
+	}
+	if cert == "" && key == "" {
+		return nil, nil
+	}
+	return &sigilscrypto.TLSOptions{
+		CertFile:       cert,
+		KeyFile:        key,
+		ClientCAFile:   clientCA,
+		PQCOnly:        pqcOnly,
+		RequireClientC: reqClient,
+		NextProtos:     []string{"h2", "http/1.1"},
+	}, nil
+}
+
+func sendLatestReconcile(ch chan local.ReconcileSettings, settings local.ReconcileSettings) {
+	select {
+	case ch <- settings:
+	default:
+		select {
+		case <-ch:
+		default:
+		}
+		select {
+		case ch <- settings:
+		default:
+		}
+	}
+}
+
+func formatOptionalTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}

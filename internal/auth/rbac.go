@@ -6,15 +6,16 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/dusto/sigils/internal/store"
 )
 
-// Authorizer enforces RBAC and per-cluster credential minting policies (S-0008 R3, S-0009 R1, R2, S-0012 R1..R3).
+// Authorizer enforces RBAC and per-cluster credential minting policies (S-0008 R3, S-0009 R1, R2, S-0012 R1..R3, S-0013 R3).
 type Authorizer struct {
 	store          store.Store
-	staticPolicies []store.ClusterAccessPolicy
+	staticPolicies *atomic.Pointer[[]store.ClusterAccessPolicy]
 	rpcTable       *rpcAuthTable
 }
 
@@ -24,11 +25,24 @@ func NewAuthorizer(s store.Store, staticPolicies []store.ClusterAccessPolicy) (*
 	if err != nil {
 		return nil, fmt.Errorf("load RPC auth options: %w", err)
 	}
+	polPtr := &atomic.Pointer[[]store.ClusterAccessPolicy]{}
+	cp := append([]store.ClusterAccessPolicy(nil), staticPolicies...)
+	polPtr.Store(&cp)
 	return &Authorizer{
 		store:          s,
-		staticPolicies: staticPolicies,
+		staticPolicies: polPtr,
 		rpcTable:       table,
 	}, nil
+}
+
+// SetStaticPolicies atomically replaces declarative static policies across this Authorizer
+// and any shallow copies created via WithStore (S-0013 R3).
+func (a *Authorizer) SetStaticPolicies(staticPolicies []store.ClusterAccessPolicy) {
+	if a == nil || a.staticPolicies == nil {
+		return
+	}
+	cp := append([]store.ClusterAccessPolicy(nil), staticPolicies...)
+	a.staticPolicies.Store(&cp)
 }
 
 // WithStore returns a shallow copy of Authorizer that reads policies from s
@@ -46,7 +60,12 @@ func (a *Authorizer) WithStore(s store.Store) *Authorizer {
 }
 
 func (a *Authorizer) allPolicies(ctx context.Context) ([]store.ClusterAccessPolicy, error) {
-	out := append([]store.ClusterAccessPolicy(nil), a.staticPolicies...)
+	var out []store.ClusterAccessPolicy
+	if a.staticPolicies != nil {
+		if staticPtr := a.staticPolicies.Load(); staticPtr != nil {
+			out = append(out, (*staticPtr)...)
+		}
+	}
 	dbPolicies, err := a.store.ListClusterAccessPolicies(ctx)
 	if err != nil {
 		return nil, err

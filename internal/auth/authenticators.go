@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
@@ -188,14 +189,40 @@ func isTrustedProxyPeer(ctx context.Context, trustedProxies []string) bool {
 	return false
 }
 
-// Chain executes configured authenticators in operator-defined order (default: service_token -> jwt -> mtls).
-type Chain struct {
+type chainState struct {
 	authenticators []Authenticator
 	mtlsCfg        MTLSConfig
 }
 
+// Chain executes configured authenticators in operator-defined order (default: service_token -> jwt -> mtls)
+// and supports lock-free atomic hot-reload via Reload (S-0009 R1, S-0013 R3).
+type Chain struct {
+	state atomic.Pointer[chainState]
+}
+
 // NewChain constructs or handles NewChain.
 func NewChain(ctx context.Context, s store.Store, cfg Config) (*Chain, error) {
+	st, err := buildChainState(ctx, s, cfg)
+	if err != nil {
+		return nil, err
+	}
+	chain := &Chain{}
+	chain.state.Store(st)
+	return chain, nil
+}
+
+// Reload validates and compiles a replacement authenticator chain and atomically swaps it in.
+// On error, the previously active chain remains in effect (S-0013 R3).
+func (c *Chain) Reload(ctx context.Context, s store.Store, cfg Config) error {
+	st, err := buildChainState(ctx, s, cfg)
+	if err != nil {
+		return err
+	}
+	c.state.Store(st)
+	return nil
+}
+
+func buildChainState(ctx context.Context, s store.Store, cfg Config) (*chainState, error) {
 	jwtAuth, err := NewJWTAuthenticator(ctx, cfg.JWTIssuers, cfg.MTLS)
 	if err != nil {
 		return nil, err
@@ -209,13 +236,13 @@ func NewChain(ctx context.Context, s store.Store, cfg Config) (*Chain, error) {
 	if len(order) == 0 {
 		order = []string{"service_token", "jwt", "mtls"}
 	}
-	chain := &Chain{mtlsCfg: cfg.MTLS}
+	st := &chainState{mtlsCfg: cfg.MTLS}
 	for _, name := range order {
 		if a, ok := byName[name]; ok {
-			chain.authenticators = append(chain.authenticators, a)
+			st.authenticators = append(st.authenticators, a)
 		}
 	}
-	return chain, nil
+	return st, nil
 }
 
 type jwtAdapter struct{ ja *JWTAuthenticator }
@@ -230,8 +257,12 @@ func (j *jwtAdapter) Authenticate(ctx context.Context, hdr http.Header) (*Princi
 
 // Authenticate runs each configured authenticator in order and returns the first verified Principal.
 func (c *Chain) Authenticate(ctx context.Context, hdr http.Header) (*Principal, error) {
+	st := c.state.Load()
+	if st == nil {
+		return nil, ErrUnauthenticated
+	}
 	var lastErr error
-	for _, a := range c.authenticators {
+	for _, a := range st.authenticators {
 		p, err := a.Authenticate(ctx, hdr)
 		if err != nil {
 			lastErr = err

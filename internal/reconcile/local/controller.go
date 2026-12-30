@@ -300,24 +300,85 @@ func (c *ReconcileController) ReconcileAllOnce(ctx context.Context) error {
 	return nil
 }
 
+// ReconcileSettings controls dynamic scheduling of the automatic reconciliation loop (S-0013 R3).
+type ReconcileSettings struct {
+	Interval time.Duration
+	Disabled bool
+}
+
 // Run executes the automatic reconciliation loop on interval until ctx is cancelled.
 func (c *ReconcileController) Run(ctx context.Context, interval time.Duration) error {
-	if interval <= 0 {
-		interval = 30 * time.Second
+	return c.RunDynamic(ctx, ReconcileSettings{Interval: interval, Disabled: false}, nil)
+}
+
+// RunDynamic executes the automatic reconciliation loop while honoring live interval/disabled updates
+// delivered on updates until ctx is cancelled (S-0008 R2, S-0013 R3).
+func (c *ReconcileController) RunDynamic(ctx context.Context, initial ReconcileSettings, updates <-chan ReconcileSettings) error {
+	cur := initial
+	if cur.Interval <= 0 {
+		cur.Interval = 30 * time.Second
 	}
-	c.logger.Info("starting automatic reconciliation controller", "interval", interval.String())
-	if err := c.ReconcileAllOnce(ctx); err != nil && ctx.Err() == nil {
-		c.logger.Warn("initial reconciliation sweep failed", "error", err)
+
+	var (
+		ticker *time.Ticker
+		tickCh <-chan time.Time
+	)
+	stopTicker := func() {
+		if ticker != nil {
+			ticker.Stop()
+			ticker = nil
+			tickCh = nil
+		}
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	startTicker := func(interval time.Duration) {
+		stopTicker()
+		ticker = time.NewTicker(interval)
+		tickCh = ticker.C
+	}
+	defer stopTicker()
+
+	if !cur.Disabled {
+		c.logger.Info("starting automatic reconciliation controller", "interval", cur.Interval.String())
+		if err := c.ReconcileAllOnce(ctx); err != nil && ctx.Err() == nil {
+			c.logger.Warn("initial reconciliation sweep failed", "error", err)
+		}
+		startTicker(cur.Interval)
+	} else {
+		c.logger.Info("automatic reconciliation controller paused (disabled by configuration)")
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-ticker.C:
+		case <-tickCh:
 			if err := c.ReconcileAllOnce(ctx); err != nil && ctx.Err() == nil {
 				c.logger.Warn("periodic reconciliation sweep failed", "error", err)
+			}
+		case next, ok := <-updates:
+			if !ok {
+				updates = nil
+				continue
+			}
+			if next.Interval <= 0 {
+				next.Interval = 30 * time.Second
+			}
+			if next == cur {
+				continue
+			}
+			wasDisabled := cur.Disabled
+			cur = next
+			if cur.Disabled {
+				stopTicker()
+				c.logger.Info("automatic reconciliation controller paused by config reload")
+				continue
+			}
+			startTicker(cur.Interval)
+			c.logger.Info("reconfigured automatic reconciliation controller", "interval", cur.Interval.String(), "resumed", wasDisabled)
+			if wasDisabled {
+				if err := c.ReconcileAllOnce(ctx); err != nil && ctx.Err() == nil {
+					c.logger.Warn("resumed reconciliation sweep failed", "error", err)
+				}
 			}
 		}
 	}

@@ -3,13 +3,17 @@
 - Package: `proto/sigils/v1/*.proto` (`buf` managed)
 - Listener: ConnectRPC over HTTP/2 (`:9090` default; `127.0.0.1:9090` in `--bootstrap` mode)
 - Protocols: gRPC, gRPC-Web, Connect HTTP/JSON + gRPC reflection + health check
-- Governing rules: `S-0002 R1`, `S-0003 R1`, `S-0003 R3`, `S-0005 R2`, `S-0005 R3`, `S-0009 R1`, `S-0009 R2`, `S-0012 R1`, `S-0012 R2`, `S-0012 R3`, `S-0012 R4`
+- Governing rules: `S-0002 R1`, `S-0003 R1`, `S-0003 R3`, `S-0005 R2`, `S-0005 R3`, `S-0009 R1`, `S-0009 R2`, `S-0012 R1`, `S-0012 R2`, `S-0012 R3`, `S-0012 R4`, `S-0013 R1`, `S-0013 R2`, `S-0013 R3`
 
 > Living contract. Additive changes only within `sigils.v1` (`S-0003 R3`).
 
 ## Authentication, Transport & Method Options
 
-- TLS 1.3 minimum with hybrid PQC key exchange (`SecP384r1MLKEM1024` / `X25519MLKEM768`) and `VerifyClientCertIfGiven` for mTLS (`S-0002 R1`). Plaintext allowed only on `127.0.0.1` in `--bootstrap` mode or explicit `h2c` behind an internal mesh.
+- TLS 1.3 minimum with hybrid PQC key exchange (`SecP384r1MLKEM1024` / `X25519MLKEM768`) and `VerifyClientCertIfGiven` (or `RequireAndVerifyClientCert` when enabled) for mTLS (`S-0002 R1`). File-backed server certificates and mTLS client CA bundles hot-reload atomically via `GetConfigForClient` (`S-0013 R2`). Plaintext allowed only on `127.0.0.1` in `--bootstrap` mode or explicit `h2c` behind an internal mesh.
+- Public health endpoints (`S-0009 R1`, `S-0012 R2`, `S-0013 R1`):
+  - `GET /healthz`: Kubernetes liveness probe (`200 OK` while process is alive, including during graceful shutdown drain and transient storage blips).
+  - `GET /readyz`: Kubernetes readiness probe (`200 OK` only when started, not draining, and bounded `Store.Ping` succeeds; `503 Service Unavailable` otherwise).
+  - `grpc.health.v1.Health`: dynamic gRPC health check mirroring readiness (`SERVING` when ready, `NOT_SERVING` when starting, draining, or when `Store.Ping` fails; `CodeNotFound` for unknown non-empty service names).
 - Accepted credentials (configurable chain order; default evaluates explicit token/JWT headers before mTLS fallback — `S-0009 R1`):
   - **OIDC / JWT** (`Authorization: Bearer <jwt>` by default, or a configured custom header such as `X-Internal-JWT` for API gateway / Envoy `ext_authz` minted internal tokens): validated per issuer via OIDC discovery, direct JWKS URL, or static public key / JWKS file, with configurable audience and claim mapping (`subject`, `email`, `groups`).
   - **Service bearer token** (`Authorization: Bearer <service-token>`): prefixed opaque token, Argon2id/SHA-384 hashed at rest.
@@ -99,3 +103,4 @@
 |------|--------|
 | 2026-12-26 | Initial v2 `sigils.v1` contract drafted from architecture plan |
 | 2026-12-29 | Added additive `proto/sigils/v1/options.proto` (`sigils.v1.rpc_auth`) method options across all 81 `sigils.v1` RPCs (`S-0012 R1`–`R4`) |
+| 2026-12-30 | Added Kubernetes `/healthz` and `/readyz` HTTP probes, dynamic `grpc.health.v1.Health`, and zero-downtime TLS/mTLS and config hot-reload (`S-0013 R1`–`R3`) |
