@@ -1086,7 +1086,7 @@ var File_sigils_v1_topology_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_topology_proto_rawDesc = "" +
 	"\n" +
-	"\x18sigils/v1/topology.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xaf\x03\n" +
+	"\x18sigils/v1/topology.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"\xaf\x03\n" +
 	"\fTopologyNode\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x12\n" +
@@ -1172,16 +1172,24 @@ const file_sigils_v1_topology_proto_rawDesc = "" +
 	"\x13include_descendants\x18\x02 \x01(\bR\x12includeDescendants\";\n" +
 	"\x18ListNodeMachinesResponse\x12\x1f\n" +
 	"\vmachine_ids\x18\x01 \x03(\tR\n" +
-	"machineIds2\x8e\x06\n" +
-	"\x0fTopologyService\x12a\n" +
-	"\x12CreateTopologyNode\x12$.sigils.v1.CreateTopologyNodeRequest\x1a%.sigils.v1.CreateTopologyNodeResponse\x12X\n" +
-	"\x0fGetTopologyNode\x12!.sigils.v1.GetTopologyNodeRequest\x1a\".sigils.v1.GetTopologyNodeResponse\x12^\n" +
-	"\x11ListTopologyNodes\x12#.sigils.v1.ListTopologyNodesRequest\x1a$.sigils.v1.ListTopologyNodesResponse\x12a\n" +
-	"\x12UpdateTopologyNode\x12$.sigils.v1.UpdateTopologyNodeRequest\x1a%.sigils.v1.UpdateTopologyNodeResponse\x12a\n" +
-	"\x12DeleteTopologyNode\x12$.sigils.v1.DeleteTopologyNodeRequest\x1a%.sigils.v1.DeleteTopologyNodeResponse\x12a\n" +
-	"\x12EnsureTopologyPath\x12$.sigils.v1.EnsureTopologyPathRequest\x1a%.sigils.v1.EnsureTopologyPathResponse\x12X\n" +
-	"\x0fGetTopologyTree\x12!.sigils.v1.GetTopologyTreeRequest\x1a\".sigils.v1.GetTopologyTreeResponse\x12[\n" +
-	"\x10ListNodeMachines\x12\".sigils.v1.ListNodeMachinesRequest\x1a#.sigils.v1.ListNodeMachinesResponseB\x99\x01\n" +
+	"machineIds2\xf2\a\n" +
+	"\x0fTopologyService\x12|\n" +
+	"\x12CreateTopologyNode\x12$.sigils.v1.CreateTopologyNodeRequest\x1a%.sigils.v1.CreateTopologyNodeResponse\"\x19\x8a\xb5\x18\x15\n" +
+	"\x02\x01\x02 \x02*\rtopology_node\x12v\n" +
+	"\x0fGetTopologyNode\x12!.sigils.v1.GetTopologyNodeRequest\x1a\".sigils.v1.GetTopologyNodeResponse\"\x1c\x8a\xb5\x18\x18\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\rtopology_node\x12|\n" +
+	"\x11ListTopologyNodes\x12#.sigils.v1.ListTopologyNodesRequest\x1a$.sigils.v1.ListTopologyNodesResponse\"\x1c\x8a\xb5\x18\x18\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\rtopology_node\x12|\n" +
+	"\x12UpdateTopologyNode\x12$.sigils.v1.UpdateTopologyNodeRequest\x1a%.sigils.v1.UpdateTopologyNodeResponse\"\x19\x8a\xb5\x18\x15\n" +
+	"\x02\x01\x02 \x02*\rtopology_node\x12|\n" +
+	"\x12DeleteTopologyNode\x12$.sigils.v1.DeleteTopologyNodeRequest\x1a%.sigils.v1.DeleteTopologyNodeResponse\"\x19\x8a\xb5\x18\x15\n" +
+	"\x02\x01\x02 \x02*\rtopology_node\x12|\n" +
+	"\x12EnsureTopologyPath\x12$.sigils.v1.EnsureTopologyPathRequest\x1a%.sigils.v1.EnsureTopologyPathResponse\"\x19\x8a\xb5\x18\x15\n" +
+	"\x02\x01\x02 \x02*\rtopology_node\x12v\n" +
+	"\x0fGetTopologyTree\x12!.sigils.v1.GetTopologyTreeRequest\x1a\".sigils.v1.GetTopologyTreeResponse\"\x1c\x8a\xb5\x18\x18\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\rtopology_node\x12y\n" +
+	"\x10ListNodeMachines\x12\".sigils.v1.ListNodeMachinesRequest\x1a#.sigils.v1.ListNodeMachinesResponse\"\x1c\x8a\xb5\x18\x18\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\rtopology_nodeB\x99\x01\n" +
 	"\rcom.sigils.v1B\rTopologyProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -1269,6 +1277,7 @@ func file_sigils_v1_topology_proto_init() {
 	if File_sigils_v1_topology_proto != nil {
 		return
 	}
+	file_sigils_v1_options_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

@@ -291,7 +291,11 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			}
 
 			talosEng := talos.NewEngine(st, km)
-			authz := auth.NewAuthorizer(st, fileCfg.Auth.Policies)
+			authz, err := auth.NewAuthorizer(st, fileCfg.Auth.Policies)
+			if err != nil {
+				_ = st.Close()
+				return fmt.Errorf("init authorizer: %w", err)
+			}
 			auditLogger := auth.NewAuditLogger(st, logger)
 
 			enricherRouter, cleanupEnrichers, err := BuildEnricherRouter(ctx, st, celEng, fileCfg.Enrichers)
@@ -394,8 +398,13 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				_ = st.Close()
 				return fmt.Errorf("init auth chain: %w", err)
 			}
+			interceptor, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
+			if err != nil {
+				_ = st.Close()
+				return fmt.Errorf("init auth interceptor: %w", err)
+			}
 			handlerOpts := []connect.HandlerOption{
-				connect.WithInterceptors(auth.NewConnectInterceptor(chain, authz, auditLogger)),
+				connect.WithInterceptors(interceptor),
 			}
 
 			if (tlsCert != "") != (tlsKey != "") {

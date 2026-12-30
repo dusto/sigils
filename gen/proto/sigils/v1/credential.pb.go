@@ -444,7 +444,7 @@ var File_sigils_v1_credential_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_credential_proto_rawDesc = "" +
 	"\n" +
-	"\x1asigils/v1/credential.proto\x12\tsigils.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"v\n" +
+	"\x1asigils/v1/credential.proto\x12\tsigils.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"v\n" +
 	"\x14GetKubeconfigRequest\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\tR\tclusterId\x12!\n" +
@@ -478,11 +478,14 @@ const file_sigils_v1_credential_proto_rawDesc = "" +
 	"\x10KubeconfigFormat\x12!\n" +
 	"\x1dKUBECONFIG_FORMAT_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16KUBECONFIG_FORMAT_YAML\x10\x01\x12%\n" +
-	"!KUBECONFIG_FORMAT_EXEC_CREDENTIAL\x10\x022\x98\x02\n" +
-	"\x11CredentialService\x12R\n" +
-	"\rGetKubeconfig\x12\x1f.sigils.v1.GetKubeconfigRequest\x1a .sigils.v1.GetKubeconfigResponse\x12X\n" +
-	"\x0fMintTalosConfig\x12!.sigils.v1.MintTalosConfigRequest\x1a\".sigils.v1.MintTalosConfigResponse\x12U\n" +
-	"\x0eMintKubeconfig\x12 .sigils.v1.MintKubeconfigRequest\x1a!.sigils.v1.MintKubeconfigResponseB\x9b\x01\n" +
+	"!KUBECONFIG_FORMAT_EXEC_CREDENTIAL\x10\x022\xdf\x04\n" +
+	"\x11CredentialService\x12\xbd\x01\n" +
+	"\rGetKubeconfig\x12\x1f.sigils.v1.GetKubeconfigRequest\x1a .sigils.v1.GetKubeconfigResponse\"i\x8a\xb5\x18e\n" +
+	"\x03\x01\x02\x03\x18\x01 \x02*\aclusterJQPublic K8s CA and OIDC/exec kubeconfig only; no CA private key access (S-0009 R2)\x12\xc4\x01\n" +
+	"\x0fMintTalosConfig\x12!.sigils.v1.MintTalosConfigRequest\x1a\".sigils.v1.MintTalosConfigResponse\"j\x8a\xb5\x18f\n" +
+	"\x03\x01\x02\x04 \x03*\aclusterJTHandler enforces AuthorizeCredentialMint per-cluster role and TTL limits (S-0009 R2)\x12\xc2\x01\n" +
+	"\x0eMintKubeconfig\x12 .sigils.v1.MintKubeconfigRequest\x1a!.sigils.v1.MintKubeconfigResponse\"k\x8a\xb5\x18g\n" +
+	"\x03\x01\x02\x04 \x03*\aclusterJUHandler enforces AuthorizeCredentialMint per-cluster group and TTL limits (S-0009 R2)B\x9b\x01\n" +
 	"\rcom.sigils.v1B\x0fCredentialProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -536,6 +539,7 @@ func file_sigils_v1_credential_proto_init() {
 	if File_sigils_v1_credential_proto != nil {
 		return
 	}
+	file_sigils_v1_options_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

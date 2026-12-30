@@ -388,7 +388,7 @@ func TestRemoteMoveCommitsMembershipOnlyOnMaintenanceReady(t *testing.T) {
 	// Verify an executor-worker scoped only to srcID cannot commit a move from dstID -> srcID,
 	// AND two distinct executor-worker principals with IDENTICAL grants on BOTH clusters cannot
 	// report maintenance_ready on each other's dispatched move operations.
-	authz := auth.NewAuthorizer(st, []store.ClusterAccessPolicy{
+	authz, err := auth.NewAuthorizer(st, []store.ClusterAccessPolicy{
 		{
 			Name:               "worker-src-only",
 			Subject:            "scoped-worker",
@@ -406,6 +406,9 @@ func TestRemoteMoveCommitsMembershipOnlyOnMaintenanceReady(t *testing.T) {
 			MaxTalosTTLSeconds: 300,
 		},
 	})
+	if err != nil {
+		t.Fatalf("auth.NewAuthorizer: %v", err)
+	}
 	svcs.Operations.SetOpAccess(api.OpAccessFromAuthorizer(authz))
 	svcs.Operations.SetExecutorIdentity("sigils:mtls", "worker-a")
 	moveBack, err := opsCli.MoveMachine(auth.WithPrincipal(ctx, &auth.Principal{Subject: "admin", Roles: []string{"admin"}}), connect.NewRequest(&sigilsv1.MoveMachineRequest{

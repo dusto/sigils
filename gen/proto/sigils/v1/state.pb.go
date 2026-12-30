@@ -505,7 +505,7 @@ var File_sigils_v1_state_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_state_proto_rawDesc = "" +
 	"\n" +
-	"\x15sigils/v1/state.proto\x12\tsigils.v1\"x\n" +
+	"\x15sigils/v1/state.proto\x12\tsigils.v1\x1a\x17sigils/v1/options.proto\"x\n" +
 	"\x12ExportStateRequest\x12*\n" +
 	"\x11target_public_key\x18\x01 \x01(\fR\x0ftargetPublicKey\x12\"\n" +
 	"\rtarget_key_id\x18\x02 \x01(\tR\vtargetKeyId\x12\x12\n" +
@@ -539,12 +539,16 @@ const file_sigils_v1_state_proto_rawDesc = "" +
 	"\x06key_id\x18\x01 \x01(\tR\x05keyId\x12\x1d\n" +
 	"\n" +
 	"public_key\x18\x02 \x01(\fR\tpublicKey\x12\x1c\n" +
-	"\talgorithm\x18\x03 \x01(\tR\talgorithm2\xf3\x02\n" +
-	"\fStateService\x12m\n" +
-	"\x16GetEncryptionPublicKey\x12(.sigils.v1.GetEncryptionPublicKeyRequest\x1a).sigils.v1.GetEncryptionPublicKeyResponse\x12L\n" +
-	"\vExportState\x12\x1d.sigils.v1.ExportStateRequest\x1a\x1e.sigils.v1.ExportStateResponse\x12L\n" +
-	"\vImportState\x12\x1d.sigils.v1.ImportStateRequest\x1a\x1e.sigils.v1.ImportStateResponse\x12X\n" +
-	"\x0fRotateMasterKey\x12!.sigils.v1.RotateMasterKeyRequest\x1a\".sigils.v1.RotateMasterKeyResponseB\x96\x01\n" +
+	"\talgorithm\x18\x03 \x01(\tR\talgorithm2\xc0\x03\n" +
+	"\fStateService\x12\x83\x01\n" +
+	"\x16GetEncryptionPublicKey\x12(.sigils.v1.GetEncryptionPublicKeyRequest\x1a).sigils.v1.GetEncryptionPublicKeyResponse\"\x14\x8a\xb5\x18\x10\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\x05state\x12^\n" +
+	"\vExportState\x12\x1d.sigils.v1.ExportStateRequest\x1a\x1e.sigils.v1.ExportStateResponse\"\x10\x8a\xb5\x18\f\n" +
+	"\x01\x01 \x03*\x05state\x12^\n" +
+	"\vImportState\x12\x1d.sigils.v1.ImportStateRequest\x1a\x1e.sigils.v1.ImportStateResponse\"\x10\x8a\xb5\x18\f\n" +
+	"\x01\x01 \x03*\x05state\x12j\n" +
+	"\x0fRotateMasterKey\x12!.sigils.v1.RotateMasterKeyRequest\x1a\".sigils.v1.RotateMasterKeyResponse\"\x10\x8a\xb5\x18\f\n" +
+	"\x01\x01 \x03*\x05stateB\x96\x01\n" +
 	"\rcom.sigils.v1B\n" +
 	"StateProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
@@ -593,6 +597,7 @@ func file_sigils_v1_state_proto_init() {
 	if File_sigils_v1_state_proto != nil {
 		return
 	}
+	file_sigils_v1_options_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

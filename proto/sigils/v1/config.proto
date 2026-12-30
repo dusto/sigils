@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package sigils.v1;
 
+import "sigils/v1/options.proto";
+
 message ProvenanceEntry {
   int32 stage = 1;
   string stage_name = 2;
@@ -57,7 +59,33 @@ message DiffMachineConfigResponse {
 }
 
 service ConfigService {
-  rpc RenderBootstrapConfig(RenderBootstrapConfigRequest) returns (RenderBootstrapConfigResponse);
-  rpc RenderMachineConfig(RenderMachineConfigRequest) returns (RenderMachineConfigResponse);
-  rpc DiffMachineConfig(DiffMachineConfigRequest) returns (DiffMachineConfigResponse);
+  rpc RenderBootstrapConfig(RenderBootstrapConfigRequest) returns (RenderBootstrapConfigResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "config"
+      conditional_mutation_field: "mark_bootstrap_applied"
+      conditional_mutation_allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      conditional_mutation_audit_policy: AUDIT_POLICY_ALWAYS
+      note: "Handler enforces AuthorizeConfigRender redaction; mark_bootstrap_applied=true mutates machine sync_status"
+    };
+  }
+  rpc RenderMachineConfig(RenderMachineConfigRequest) returns (RenderMachineConfigResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER, ROLE_EXECUTOR_WORKER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "config"
+      note: "Handler enforces AuthorizeConfigRender redaction and blocks executor-worker access to control-plane configs (S-0008 R3)"
+    };
+  }
+  rpc DiffMachineConfig(DiffMachineConfigRequest) returns (DiffMachineConfigResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "config"
+    };
+  }
 }

@@ -1686,7 +1686,7 @@ var File_sigils_v1_machine_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_machine_proto_rawDesc = "" +
 	"\n" +
-	"\x17sigils/v1/machine.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x18sigils/v1/topology.proto\"=\n" +
+	"\x17sigils/v1/machine.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\x1a\x18sigils/v1/topology.proto\"=\n" +
 	"\x11MachineIdentifier\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value\"[\n" +
@@ -1866,18 +1866,27 @@ const file_sigils_v1_machine_proto_rawDesc = "" +
 	"\x05force\x18\x02 \x01(\bR\x05force\"s\n" +
 	"\x15EnrichMachineResponse\x12,\n" +
 	"\amachine\x18\x01 \x01(\v2\x12.sigils.v1.MachineR\amachine\x12,\n" +
-	"\x12async_operation_id\x18\x02 \x01(\tR\x10asyncOperationId2\x90\x06\n" +
-	"\x0eMachineService\x12R\n" +
-	"\rCreateMachine\x12\x1f.sigils.v1.CreateMachineRequest\x1a .sigils.v1.CreateMachineResponse\x12R\n" +
-	"\rUpsertMachine\x12\x1f.sigils.v1.UpsertMachineRequest\x1a .sigils.v1.UpsertMachineResponse\x12I\n" +
+	"\x12async_operation_id\x18\x02 \x01(\tR\x10asyncOperationId2\xd4\a\n" +
+	"\x0eMachineService\x12g\n" +
+	"\rCreateMachine\x12\x1f.sigils.v1.CreateMachineRequest\x1a .sigils.v1.CreateMachineResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\amachine\x12g\n" +
+	"\rUpsertMachine\x12\x1f.sigils.v1.UpsertMachineRequest\x1a .sigils.v1.UpsertMachineResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\amachine\x12b\n" +
 	"\n" +
-	"GetMachine\x12\x1c.sigils.v1.GetMachineRequest\x1a\x1d.sigils.v1.GetMachineResponse\x12O\n" +
-	"\fListMachines\x12\x1e.sigils.v1.ListMachinesRequest\x1a\x1f.sigils.v1.ListMachinesResponse\x12R\n" +
-	"\rUpdateMachine\x12\x1f.sigils.v1.UpdateMachineRequest\x1a .sigils.v1.UpdateMachineResponse\x12R\n" +
-	"\rDeleteMachine\x12\x1f.sigils.v1.DeleteMachineRequest\x1a .sigils.v1.DeleteMachineResponse\x12[\n" +
-	"\x10SetMachineLabels\x12\".sigils.v1.SetMachineLabelsRequest\x1a#.sigils.v1.SetMachineLabelsResponse\x12a\n" +
-	"\x12SetMachineTopology\x12$.sigils.v1.SetMachineTopologyRequest\x1a%.sigils.v1.SetMachineTopologyResponse\x12R\n" +
-	"\rEnrichMachine\x12\x1f.sigils.v1.EnrichMachineRequest\x1a .sigils.v1.EnrichMachineResponseB\x98\x01\n" +
+	"GetMachine\x12\x1c.sigils.v1.GetMachineRequest\x1a\x1d.sigils.v1.GetMachineResponse\"\x17\x8a\xb5\x18\x13\n" +
+	"\x04\x01\x02\x03\x04\x18\x01 \x01*\amachine\x12g\n" +
+	"\fListMachines\x12\x1e.sigils.v1.ListMachinesRequest\x1a\x1f.sigils.v1.ListMachinesResponse\"\x16\x8a\xb5\x18\x12\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\amachine\x12g\n" +
+	"\rUpdateMachine\x12\x1f.sigils.v1.UpdateMachineRequest\x1a .sigils.v1.UpdateMachineResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\amachine\x12g\n" +
+	"\rDeleteMachine\x12\x1f.sigils.v1.DeleteMachineRequest\x1a .sigils.v1.DeleteMachineResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\amachine\x12p\n" +
+	"\x10SetMachineLabels\x12\".sigils.v1.SetMachineLabelsRequest\x1a#.sigils.v1.SetMachineLabelsResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\amachine\x12v\n" +
+	"\x12SetMachineTopology\x12$.sigils.v1.SetMachineTopologyRequest\x1a%.sigils.v1.SetMachineTopologyResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\amachine\x12g\n" +
+	"\rEnrichMachine\x12\x1f.sigils.v1.EnrichMachineRequest\x1a .sigils.v1.EnrichMachineResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\amachineB\x98\x01\n" +
 	"\rcom.sigils.v1B\fMachineProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -1984,6 +1993,7 @@ func file_sigils_v1_machine_proto_init() {
 	if File_sigils_v1_machine_proto != nil {
 		return
 	}
+	file_sigils_v1_options_proto_init()
 	file_sigils_v1_topology_proto_init()
 	file_sigils_v1_machine_proto_msgTypes[5].OneofWrappers = []any{}
 	file_sigils_v1_machine_proto_msgTypes[11].OneofWrappers = []any{}

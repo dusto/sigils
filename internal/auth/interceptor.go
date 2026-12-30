@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"strings"
@@ -49,15 +50,53 @@ func (a *AuditLogger) Record(ctx context.Context, ev *store.AuditEvent) error {
 	return a.store.InsertAuditEvent(ctx, ev)
 }
 
-// NewConnectInterceptor enforces authentication, RBAC authorization, and audit logging across all ConnectRPC calls (S-0009 R1, R3).
-func NewConnectInterceptor(chain *Chain, authz *Authorizer, audit *AuditLogger) connect.Interceptor {
-	return &authInterceptor{chain: chain, authz: authz, audit: audit}
+// NewConnectInterceptor enforces authentication, Protobuf-declared RBAC authorization,
+// and audit logging across all ConnectRPC calls (S-0009 R1, R3, S-0012 R1..R4).
+func NewConnectInterceptor(chain *Chain, authz *Authorizer, audit *AuditLogger) (connect.Interceptor, error) {
+	if chain == nil {
+		return nil, fmt.Errorf("auth interceptor requires a non-nil authenticator chain")
+	}
+	if authz == nil {
+		return nil, fmt.Errorf("auth interceptor requires a non-nil authorizer")
+	}
+	if audit == nil {
+		return nil, fmt.Errorf("auth interceptor requires a non-nil audit logger")
+	}
+	table := authz.rpcTable
+	if table == nil {
+		var err error
+		table, err = loadSigilsV1RPCAuthTable()
+		if err != nil {
+			return nil, fmt.Errorf("load RPC auth options: %w", err)
+		}
+	}
+	return &authInterceptor{chain: chain, authz: authz, audit: audit, rpcTable: table}, nil
 }
 
 type authInterceptor struct {
-	chain *Chain
-	authz *Authorizer
-	audit *AuditLogger
+	chain    *Chain
+	authz    *Authorizer
+	audit    *AuditLogger
+	rpcTable *rpcAuthTable
+}
+
+func (i *authInterceptor) defaultResourceType(proc string) string {
+	if policy := i.rpcTable.lookup(proc); policy != nil {
+		return policy.resourceType
+	}
+	return ""
+}
+
+func (i *authInterceptor) effectiveAuditPolicy(proc string, reqMsg any) sigilsv1.AuditPolicy {
+	policy := i.rpcTable.lookup(proc)
+	if policy == nil {
+		// Fail closed for auditing on unknown procedures.
+		return sigilsv1.AuditPolicy_AUDIT_POLICY_ALWAYS
+	}
+	if isConditionalMutation(policy, reqMsg) {
+		return policy.condAuditPolicy
+	}
+	return policy.auditPolicy
 }
 
 // WrapUnary implements authInterceptor.WrapUnary.
@@ -68,7 +107,8 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 			return next(ctx, req)
 		}
 
-		resType, resID, reqDetail := extractAuditMetadata(proc, req.Any(), nil)
+		defaultResType := i.defaultResourceType(proc)
+		resType, resID, reqDetail := extractAuditMetadata(defaultResType, req.Any(), nil)
 
 		principal, err := i.chain.Authenticate(ctx, req.Header())
 		if err != nil {
@@ -103,12 +143,16 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 		}
 
 		resp, callErr := next(ctx, req)
-		if shouldAuditRequest(proc, req.Any()) || callErr != nil {
+		auditPolicy := i.effectiveAuditPolicy(proc, req.Any())
+		shouldAudit := callErr != nil ||
+			auditPolicy == sigilsv1.AuditPolicy_AUDIT_POLICY_ALWAYS ||
+			auditPolicy == sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL
+		if shouldAudit {
 			var respMsg any
 			if resp != nil {
 				respMsg = resp.Any()
 			}
-			resType, resID, detail := extractAuditMetadata(proc, req.Any(), respMsg)
+			resType, resID, detail := extractAuditMetadata(defaultResType, req.Any(), respMsg)
 			i.enrichAuditDetail(ctx, req.Any(), detail)
 			outcome := "success"
 			if callErr != nil {
@@ -128,8 +172,8 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 				Outcome:      outcome,
 				Detail:       detail,
 			})
-			// Fail closed on audit write failures for security-critical operations.
-			if auditErr != nil && isSecurityCriticalProcedure(proc) {
+			// Fail closed on audit write failures for security-critical operations (S-0012 R4).
+			if auditErr != nil && auditPolicy == sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL {
 				return nil, connect.NewError(connect.CodeInternal, auditErr)
 			}
 		}
@@ -149,16 +193,25 @@ func (i *authInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc
 		if isPublicProcedure(proc) {
 			return next(ctx, conn)
 		}
+		resType := i.defaultResourceType(proc)
 		principal, err := i.chain.Authenticate(ctx, conn.RequestHeader())
 		if err != nil {
-			_ = i.audit.Record(ctx, &store.AuditEvent{Action: proc, Outcome: "unauthenticated"})
+			_ = i.audit.Record(ctx, &store.AuditEvent{
+				Action:       proc,
+				ResourceType: resType,
+				Outcome:      "unauthenticated",
+			})
 			return connect.NewError(connect.CodeUnauthenticated, ErrUnauthenticated)
 		}
 		ctx = WithPrincipal(ctx, principal)
 		if err := i.authz.AuthorizeRPC(ctx, principal, proc); err != nil {
 			_ = i.audit.Record(ctx, &store.AuditEvent{
-				Issuer: principal.Issuer, Subject: principal.Subject, AuthMethod: principal.AuthMethod,
-				Action: proc, Outcome: "denied",
+				Issuer:       principal.Issuer,
+				Subject:      principal.Subject,
+				AuthMethod:   principal.AuthMethod,
+				Action:       proc,
+				ResourceType: resType,
+				Outcome:      "denied",
 			})
 			return connect.NewError(connect.CodePermissionDenied, err)
 		}
@@ -169,19 +222,6 @@ func (i *authInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc
 func isPublicProcedure(proc string) bool {
 	return strings.HasPrefix(proc, "/grpc.health.v1.Health/") ||
 		strings.HasPrefix(proc, "/grpc.reflection.")
-}
-
-func shouldAuditRequest(proc string, reqMsg any) bool {
-	return !isReadOnlyRequest(proc, reqMsg) || strings.HasSuffix(proc, "/GetKubeconfig")
-}
-
-func isSecurityCriticalProcedure(proc string) bool {
-	for _, suffix := range []string{"/MintTalosConfig", "/MintKubeconfig", "/RotateMasterKey", "/ExportState", "/ImportState"} {
-		if strings.HasSuffix(proc, suffix) {
-			return true
-		}
-	}
-	return false
 }
 
 func cloneAuditDetail(src map[string]any) map[string]any {
@@ -214,10 +254,10 @@ func (i *authInterceptor) enrichAuditDetail(ctx context.Context, reqMsg any, det
 
 // extractAuditMetadata derives ResourceType, ResourceID, and safe structured Detail fields
 // (e.g. credential mint cluster_id, requested roles/groups, TTL) from ConnectRPC request and
-// response messages without ever recording secret tokens, keys, or credential payloads (S-0009 R3).
-func extractAuditMetadata(proc string, reqMsg, respMsg any) (resourceType, resourceID string, detail map[string]any) {
+// response messages without ever recording secret tokens, keys, or credential payloads (S-0009 R3, S-0012 R1).
+func extractAuditMetadata(defaultResourceType string, reqMsg, respMsg any) (resourceType, resourceID string, detail map[string]any) {
 	detail = map[string]any{}
-	resourceType = resourceTypeForProcedure(proc)
+	resourceType = defaultResourceType
 
 	// Extract typed credential & state metadata first (S-0009 R3).
 	switch m := reqMsg.(type) {
@@ -381,43 +421,6 @@ func extractAuditMetadata(proc string, reqMsg, respMsg any) (resourceType, resou
 	}
 
 	return resourceType, resourceID, detail
-}
-
-func resourceTypeForProcedure(proc string) string {
-	switch {
-	case strings.Contains(proc, "CredentialService/"):
-		return "cluster"
-	case strings.Contains(proc, "ClusterService/"):
-		return "cluster"
-	case strings.Contains(proc, "MachineService/"):
-		return "machine"
-	case strings.Contains(proc, "MachinePoolService/"):
-		return "machine_pool"
-	case strings.Contains(proc, "TopologyService/"):
-		return "topology_node"
-	case strings.Contains(proc, "PatchService/") && strings.Contains(proc, "Binding"):
-		return "patch_binding"
-	case strings.Contains(proc, "PatchService/"):
-		return "patch"
-	case strings.Contains(proc, "LabelRuleService/"):
-		return "label_rule"
-	case strings.Contains(proc, "SchematicService/"):
-		return "schematic_rule"
-	case strings.Contains(proc, "ConfigService/"):
-		return "config"
-	case strings.Contains(proc, "StateService/"):
-		return "state"
-	case strings.Contains(proc, "OperationsService/"):
-		return "operation"
-	case strings.Contains(proc, "AuthService/") && strings.Contains(proc, "Token"):
-		return "service_token"
-	case strings.Contains(proc, "AuthService/") && strings.Contains(proc, "Policy"):
-		return "cluster_access_policy"
-	case strings.Contains(proc, "AuthService/"):
-		return "auth"
-	default:
-		return ""
-	}
 }
 
 func extractIDFromMessage(msg any) string {

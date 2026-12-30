@@ -758,7 +758,7 @@ var File_sigils_v1_schematic_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_schematic_proto_rawDesc = "" +
 	"\n" +
-	"\x19sigils/v1/schematic.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xab\x04\n" +
+	"\x19sigils/v1/schematic.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"\xab\x04\n" +
 	"\rSchematicRule\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
@@ -835,13 +835,18 @@ const file_sigils_v1_schematic_proto_rawDesc = "" +
 	"\x1fResolveMachineSchematicResponse\x12!\n" +
 	"\fschematic_id\x18\x01 \x01(\tR\vschematicId\x12'\n" +
 	"\x0finstaller_image\x18\x02 \x01(\tR\x0einstallerImage\x12!\n" +
-	"\fmatched_rule\x18\x03 \x01(\tR\vmatchedRule2\x99\x04\n" +
-	"\x10SchematicService\x12d\n" +
-	"\x13CreateSchematicRule\x12%.sigils.v1.CreateSchematicRuleRequest\x1a&.sigils.v1.CreateSchematicRuleResponse\x12a\n" +
-	"\x12ListSchematicRules\x12$.sigils.v1.ListSchematicRulesRequest\x1a%.sigils.v1.ListSchematicRulesResponse\x12d\n" +
-	"\x13UpdateSchematicRule\x12%.sigils.v1.UpdateSchematicRuleRequest\x1a&.sigils.v1.UpdateSchematicRuleResponse\x12d\n" +
-	"\x13DeleteSchematicRule\x12%.sigils.v1.DeleteSchematicRuleRequest\x1a&.sigils.v1.DeleteSchematicRuleResponse\x12p\n" +
-	"\x17ResolveMachineSchematic\x12).sigils.v1.ResolveMachineSchematicRequest\x1a*.sigils.v1.ResolveMachineSchematicResponseB\x9a\x01\n" +
+	"\fmatched_rule\x18\x03 \x01(\tR\vmatchedRule2\xb0\x05\n" +
+	"\x10SchematicService\x12\x80\x01\n" +
+	"\x13CreateSchematicRule\x12%.sigils.v1.CreateSchematicRuleRequest\x1a&.sigils.v1.CreateSchematicRuleResponse\"\x1a\x8a\xb5\x18\x16\n" +
+	"\x02\x01\x02 \x02*\x0eschematic_rule\x12\x80\x01\n" +
+	"\x12ListSchematicRules\x12$.sigils.v1.ListSchematicRulesRequest\x1a%.sigils.v1.ListSchematicRulesResponse\"\x1d\x8a\xb5\x18\x19\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\x0eschematic_rule\x12\x80\x01\n" +
+	"\x13UpdateSchematicRule\x12%.sigils.v1.UpdateSchematicRuleRequest\x1a&.sigils.v1.UpdateSchematicRuleResponse\"\x1a\x8a\xb5\x18\x16\n" +
+	"\x02\x01\x02 \x02*\x0eschematic_rule\x12\x80\x01\n" +
+	"\x13DeleteSchematicRule\x12%.sigils.v1.DeleteSchematicRuleRequest\x1a&.sigils.v1.DeleteSchematicRuleResponse\"\x1a\x8a\xb5\x18\x16\n" +
+	"\x02\x01\x02 \x02*\x0eschematic_rule\x12\x8f\x01\n" +
+	"\x17ResolveMachineSchematic\x12).sigils.v1.ResolveMachineSchematicRequest\x1a*.sigils.v1.ResolveMachineSchematicResponse\"\x1d\x8a\xb5\x18\x19\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\x0eschematic_ruleB\x9a\x01\n" +
 	"\rcom.sigils.v1B\x0eSchematicProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -906,6 +911,7 @@ func file_sigils_v1_schematic_proto_init() {
 	if File_sigils_v1_schematic_proto != nil {
 		return
 	}
+	file_sigils_v1_options_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

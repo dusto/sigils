@@ -726,7 +726,7 @@ var File_sigils_v1_label_rule_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_label_rule_proto_rawDesc = "" +
 	"\n" +
-	"\x1asigils/v1/label_rule.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x9d\x02\n" +
+	"\x1asigils/v1/label_rule.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"\x9d\x02\n" +
 	"\tLabelRule\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
@@ -782,14 +782,26 @@ const file_sigils_v1_label_rule_proto_rawDesc = "" +
 	"\x0ederived_labels\x18\x01 \x03(\v23.sigils.v1.TestLabelRuleResponse.DerivedLabelsEntryR\rderivedLabels\x1a@\n" +
 	"\x12DerivedLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x012\x9c\x04\n" +
-	"\x10LabelRuleService\x12X\n" +
-	"\x0fCreateLabelRule\x12!.sigils.v1.CreateLabelRuleRequest\x1a\".sigils.v1.CreateLabelRuleResponse\x12O\n" +
-	"\fGetLabelRule\x12\x1e.sigils.v1.GetLabelRuleRequest\x1a\x1f.sigils.v1.GetLabelRuleResponse\x12U\n" +
-	"\x0eListLabelRules\x12 .sigils.v1.ListLabelRulesRequest\x1a!.sigils.v1.ListLabelRulesResponse\x12X\n" +
-	"\x0fUpdateLabelRule\x12!.sigils.v1.UpdateLabelRuleRequest\x1a\".sigils.v1.UpdateLabelRuleResponse\x12X\n" +
-	"\x0fDeleteLabelRule\x12!.sigils.v1.DeleteLabelRuleRequest\x1a\".sigils.v1.DeleteLabelRuleResponse\x12R\n" +
-	"\rTestLabelRule\x12\x1f.sigils.v1.TestLabelRuleRequest\x1a .sigils.v1.TestLabelRuleResponseB\x9a\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x012\xb5\x05\n" +
+	"\x10LabelRuleService\x12p\n" +
+	"\x0fCreateLabelRule\x12!.sigils.v1.CreateLabelRuleRequest\x1a\".sigils.v1.CreateLabelRuleResponse\"\x16\x8a\xb5\x18\x12\n" +
+	"\x02\x01\x02 \x02*\n" +
+	"label_rule\x12j\n" +
+	"\fGetLabelRule\x12\x1e.sigils.v1.GetLabelRuleRequest\x1a\x1f.sigils.v1.GetLabelRuleResponse\"\x19\x8a\xb5\x18\x15\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\n" +
+	"label_rule\x12p\n" +
+	"\x0eListLabelRules\x12 .sigils.v1.ListLabelRulesRequest\x1a!.sigils.v1.ListLabelRulesResponse\"\x19\x8a\xb5\x18\x15\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\n" +
+	"label_rule\x12p\n" +
+	"\x0fUpdateLabelRule\x12!.sigils.v1.UpdateLabelRuleRequest\x1a\".sigils.v1.UpdateLabelRuleResponse\"\x16\x8a\xb5\x18\x12\n" +
+	"\x02\x01\x02 \x02*\n" +
+	"label_rule\x12p\n" +
+	"\x0fDeleteLabelRule\x12!.sigils.v1.DeleteLabelRuleRequest\x1a\".sigils.v1.DeleteLabelRuleResponse\"\x16\x8a\xb5\x18\x12\n" +
+	"\x02\x01\x02 \x02*\n" +
+	"label_rule\x12m\n" +
+	"\rTestLabelRule\x12\x1f.sigils.v1.TestLabelRuleRequest\x1a .sigils.v1.TestLabelRuleResponse\"\x19\x8a\xb5\x18\x15\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\n" +
+	"label_ruleB\x9a\x01\n" +
 	"\rcom.sigils.v1B\x0eLabelRuleProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -855,6 +867,7 @@ func file_sigils_v1_label_rule_proto_init() {
 	if File_sigils_v1_label_rule_proto != nil {
 		return
 	}
+	file_sigils_v1_options_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

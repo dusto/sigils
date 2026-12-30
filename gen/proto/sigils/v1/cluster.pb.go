@@ -1426,7 +1426,7 @@ var File_sigils_v1_cluster_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_cluster_proto_rawDesc = "" +
 	"\n" +
-	"\x17sigils/v1/cluster.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/machine.proto\"\xca\x01\n" +
+	"\x17sigils/v1/cluster.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/machine.proto\x1a\x17sigils/v1/options.proto\"\xca\x01\n" +
 	"\x12K8sLabelSyncConfig\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12)\n" +
 	"\x10include_prefixes\x18\x02 \x03(\tR\x0fincludePrefixes\x12)\n" +
@@ -1572,17 +1572,25 @@ const file_sigils_v1_cluster_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8f\x01\n" +
 	"\x1ePreviewSelectorMatchesResponse\x122\n" +
 	"\amatches\x18\x01 \x03(\v2\x18.sigils.v1.SelectorMatchR\amatches\x129\n" +
-	"\tconflicts\x18\x02 \x03(\v2\x1b.sigils.v1.SelectorConflictR\tconflicts2\xd1\x05\n" +
-	"\x0eClusterService\x12R\n" +
-	"\rCreateCluster\x12\x1f.sigils.v1.CreateClusterRequest\x1a .sigils.v1.CreateClusterResponse\x12R\n" +
-	"\rImportCluster\x12\x1f.sigils.v1.ImportClusterRequest\x1a .sigils.v1.ImportClusterResponse\x12I\n" +
+	"\tconflicts\x18\x02 \x03(\v2\x1b.sigils.v1.SelectorConflictR\tconflicts2\xb0\a\n" +
+	"\x0eClusterService\x12g\n" +
+	"\rCreateCluster\x12\x1f.sigils.v1.CreateClusterRequest\x1a .sigils.v1.CreateClusterResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\acluster\x12\x90\x01\n" +
+	"\rImportCluster\x12\x1f.sigils.v1.ImportClusterRequest\x1a .sigils.v1.ImportClusterResponse\"<\x8a\xb5\x188\n" +
+	"\x02\x01\x02 \x03*\aclusterJ'Imports cluster secrets.Bundle material\x12a\n" +
 	"\n" +
-	"GetCluster\x12\x1c.sigils.v1.GetClusterRequest\x1a\x1d.sigils.v1.GetClusterResponse\x12O\n" +
-	"\fListClusters\x12\x1e.sigils.v1.ListClustersRequest\x1a\x1f.sigils.v1.ListClustersResponse\x12R\n" +
-	"\rUpdateCluster\x12\x1f.sigils.v1.UpdateClusterRequest\x1a .sigils.v1.UpdateClusterResponse\x12R\n" +
-	"\rDeleteCluster\x12\x1f.sigils.v1.DeleteClusterRequest\x1a .sigils.v1.DeleteClusterResponse\x12d\n" +
-	"\x13ListClusterMachines\x12%.sigils.v1.ListClusterMachinesRequest\x1a&.sigils.v1.ListClusterMachinesResponse\x12m\n" +
-	"\x16PreviewSelectorMatches\x12(.sigils.v1.PreviewSelectorMatchesRequest\x1a).sigils.v1.PreviewSelectorMatchesResponseB\x98\x01\n" +
+	"GetCluster\x12\x1c.sigils.v1.GetClusterRequest\x1a\x1d.sigils.v1.GetClusterResponse\"\x16\x8a\xb5\x18\x12\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\acluster\x12g\n" +
+	"\fListClusters\x12\x1e.sigils.v1.ListClustersRequest\x1a\x1f.sigils.v1.ListClustersResponse\"\x16\x8a\xb5\x18\x12\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\acluster\x12g\n" +
+	"\rUpdateCluster\x12\x1f.sigils.v1.UpdateClusterRequest\x1a .sigils.v1.UpdateClusterResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\acluster\x12g\n" +
+	"\rDeleteCluster\x12\x1f.sigils.v1.DeleteClusterRequest\x1a .sigils.v1.DeleteClusterResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\acluster\x12|\n" +
+	"\x13ListClusterMachines\x12%.sigils.v1.ListClusterMachinesRequest\x1a&.sigils.v1.ListClusterMachinesResponse\"\x16\x8a\xb5\x18\x12\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\acluster\x12\x85\x01\n" +
+	"\x16PreviewSelectorMatches\x12(.sigils.v1.PreviewSelectorMatchesRequest\x1a).sigils.v1.PreviewSelectorMatchesResponse\"\x16\x8a\xb5\x18\x12\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\aclusterB\x98\x01\n" +
 	"\rcom.sigils.v1B\fClusterProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -1686,6 +1694,7 @@ func file_sigils_v1_cluster_proto_init() {
 		return
 	}
 	file_sigils_v1_machine_proto_init()
+	file_sigils_v1_options_proto_init()
 	file_sigils_v1_cluster_proto_msgTypes[10].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

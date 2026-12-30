@@ -1218,7 +1218,7 @@ var File_sigils_v1_auth_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_auth_proto_rawDesc = "" +
 	"\n" +
-	"\x14sigils/v1/auth.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xa2\x01\n" +
+	"\x14sigils/v1/auth.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"\xa2\x01\n" +
 	"\tPrincipal\x12\x16\n" +
 	"\x06issuer\x18\x01 \x01(\tR\x06issuer\x12\x18\n" +
 	"\asubject\x18\x02 \x01(\tR\asubject\x12\x14\n" +
@@ -1314,16 +1314,23 @@ const file_sigils_v1_auth_proto_rawDesc = "" +
 	"\aoutcome\x18\x03 \x01(\tR\aoutcome\x12\x14\n" +
 	"\x05limit\x18\x04 \x01(\x05R\x05limit\"H\n" +
 	"\x17ListAuditEventsResponse\x12-\n" +
-	"\x06events\x18\x01 \x03(\v2\x15.sigils.v1.AuditEventR\x06events2\xfe\x05\n" +
-	"\vAuthService\x12=\n" +
-	"\x06WhoAmI\x12\x18.sigils.v1.WhoAmIRequest\x1a\x19.sigils.v1.WhoAmIResponse\x12a\n" +
-	"\x12CreateServiceToken\x12$.sigils.v1.CreateServiceTokenRequest\x1a%.sigils.v1.CreateServiceTokenResponse\x12^\n" +
-	"\x11ListServiceTokens\x12#.sigils.v1.ListServiceTokensRequest\x1a$.sigils.v1.ListServiceTokensResponse\x12a\n" +
-	"\x12RevokeServiceToken\x12$.sigils.v1.RevokeServiceTokenRequest\x1a%.sigils.v1.RevokeServiceTokenResponse\x12d\n" +
-	"\x13UpsertClusterPolicy\x12%.sigils.v1.UpsertClusterPolicyRequest\x1a&.sigils.v1.UpsertClusterPolicyResponse\x12d\n" +
-	"\x13ListClusterPolicies\x12%.sigils.v1.ListClusterPoliciesRequest\x1a&.sigils.v1.ListClusterPoliciesResponse\x12d\n" +
-	"\x13DeleteClusterPolicy\x12%.sigils.v1.DeleteClusterPolicyRequest\x1a&.sigils.v1.DeleteClusterPolicyResponse\x12X\n" +
-	"\x0fListAuditEvents\x12!.sigils.v1.ListAuditEventsRequest\x1a\".sigils.v1.ListAuditEventsResponseB\x95\x01\n" +
+	"\x06events\x18\x01 \x03(\v2\x15.sigils.v1.AuditEventR\x06events2\xde\a\n" +
+	"\vAuthService\x12O\n" +
+	"\x06WhoAmI\x12\x18.sigils.v1.WhoAmIRequest\x1a\x19.sigils.v1.WhoAmIResponse\"\x10\x8a\xb5\x18\f\x10\x01\x18\x01 \x01*\x04auth\x12{\n" +
+	"\x12CreateServiceToken\x12$.sigils.v1.CreateServiceTokenRequest\x1a%.sigils.v1.CreateServiceTokenResponse\"\x18\x8a\xb5\x18\x14\n" +
+	"\x01\x01 \x03*\rservice_token\x12z\n" +
+	"\x11ListServiceTokens\x12#.sigils.v1.ListServiceTokensRequest\x1a$.sigils.v1.ListServiceTokensResponse\"\x1a\x8a\xb5\x18\x16\n" +
+	"\x01\x01\x18\x01 \x01*\rservice_token\x12{\n" +
+	"\x12RevokeServiceToken\x12$.sigils.v1.RevokeServiceTokenRequest\x1a%.sigils.v1.RevokeServiceTokenResponse\"\x18\x8a\xb5\x18\x14\n" +
+	"\x01\x01 \x03*\rservice_token\x12\x86\x01\n" +
+	"\x13UpsertClusterPolicy\x12%.sigils.v1.UpsertClusterPolicyRequest\x1a&.sigils.v1.UpsertClusterPolicyResponse\" \x8a\xb5\x18\x1c\n" +
+	"\x01\x01 \x03*\x15cluster_access_policy\x12\x88\x01\n" +
+	"\x13ListClusterPolicies\x12%.sigils.v1.ListClusterPoliciesRequest\x1a&.sigils.v1.ListClusterPoliciesResponse\"\"\x8a\xb5\x18\x1e\n" +
+	"\x01\x01\x18\x01 \x01*\x15cluster_access_policy\x12\x86\x01\n" +
+	"\x13DeleteClusterPolicy\x12%.sigils.v1.DeleteClusterPolicyRequest\x1a&.sigils.v1.DeleteClusterPolicyResponse\" \x8a\xb5\x18\x1c\n" +
+	"\x01\x01 \x03*\x15cluster_access_policy\x12k\n" +
+	"\x0fListAuditEvents\x12!.sigils.v1.ListAuditEventsRequest\x1a\".sigils.v1.ListAuditEventsResponse\"\x11\x8a\xb5\x18\r\n" +
+	"\x01\x01\x18\x01 \x01*\x04authB\x95\x01\n" +
 	"\rcom.sigils.v1B\tAuthProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -1406,6 +1413,7 @@ func file_sigils_v1_auth_proto_init() {
 	if File_sigils_v1_auth_proto != nil {
 		return
 	}
+	file_sigils_v1_options_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

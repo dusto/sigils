@@ -1490,7 +1490,7 @@ var File_sigils_v1_operations_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_operations_proto_rawDesc = "" +
 	"\n" +
-	"\x1asigils/v1/operations.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xe8\x04\n" +
+	"\x1asigils/v1/operations.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"\xe8\x04\n" +
 	"\tOperation\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x1d\n" +
@@ -1617,19 +1617,30 @@ const file_sigils_v1_operations_proto_rawDesc = "" +
 	"\x15WatchOperationRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"I\n" +
 	"\x16WatchOperationResponse\x12/\n" +
-	"\x05event\x18\x01 \x01(\v2\x19.sigils.v1.OperationEventR\x05event2\x88\b\n" +
-	"\x11OperationsService\x12a\n" +
-	"\x12ApplyMachineConfig\x12$.sigils.v1.ApplyMachineConfigRequest\x1a%.sigils.v1.ApplyMachineConfigResponse\x12[\n" +
-	"\x10BootstrapCluster\x12\".sigils.v1.BootstrapClusterRequest\x1a#.sigils.v1.BootstrapClusterResponse\x12[\n" +
-	"\x10ReconcileCluster\x12\".sigils.v1.ReconcileClusterRequest\x1a#.sigils.v1.ReconcileClusterResponse\x12d\n" +
-	"\x13DecommissionMachine\x12%.sigils.v1.DecommissionMachineRequest\x1a&.sigils.v1.DecommissionMachineResponse\x12L\n" +
-	"\vMoveMachine\x12\x1d.sigils.v1.MoveMachineRequest\x1a\x1e.sigils.v1.MoveMachineResponse\x12O\n" +
-	"\fUpgradeTalos\x12\x1e.sigils.v1.UpgradeTalosRequest\x1a\x1f.sigils.v1.UpgradeTalosResponse\x12^\n" +
-	"\x11UpgradeKubernetes\x12#.sigils.v1.UpgradeKubernetesRequest\x1a$.sigils.v1.UpgradeKubernetesResponse\x12p\n" +
-	"\x17ReportOperationProgress\x12).sigils.v1.ReportOperationProgressRequest\x1a*.sigils.v1.ReportOperationProgressResponse\x12O\n" +
-	"\fGetOperation\x12\x1e.sigils.v1.GetOperationRequest\x1a\x1f.sigils.v1.GetOperationResponse\x12U\n" +
-	"\x0eListOperations\x12 .sigils.v1.ListOperationsRequest\x1a!.sigils.v1.ListOperationsResponse\x12W\n" +
-	"\x0eWatchOperation\x12 .sigils.v1.WatchOperationRequest\x1a!.sigils.v1.WatchOperationResponse0\x01B\x9b\x01\n" +
+	"\x05event\x18\x01 \x01(\v2\x19.sigils.v1.OperationEventR\x05event2\xc9\v\n" +
+	"\x11OperationsService\x12x\n" +
+	"\x12ApplyMachineConfig\x12$.sigils.v1.ApplyMachineConfigRequest\x1a%.sigils.v1.ApplyMachineConfigResponse\"\x15\x8a\xb5\x18\x11\n" +
+	"\x02\x01\x02 \x02*\toperation\x12r\n" +
+	"\x10BootstrapCluster\x12\".sigils.v1.BootstrapClusterRequest\x1a#.sigils.v1.BootstrapClusterResponse\"\x15\x8a\xb5\x18\x11\n" +
+	"\x02\x01\x02 \x02*\toperation\x12r\n" +
+	"\x10ReconcileCluster\x12\".sigils.v1.ReconcileClusterRequest\x1a#.sigils.v1.ReconcileClusterResponse\"\x15\x8a\xb5\x18\x11\n" +
+	"\x02\x01\x02 \x02*\toperation\x12{\n" +
+	"\x13DecommissionMachine\x12%.sigils.v1.DecommissionMachineRequest\x1a&.sigils.v1.DecommissionMachineResponse\"\x15\x8a\xb5\x18\x11\n" +
+	"\x02\x01\x02 \x02*\toperation\x12c\n" +
+	"\vMoveMachine\x12\x1d.sigils.v1.MoveMachineRequest\x1a\x1e.sigils.v1.MoveMachineResponse\"\x15\x8a\xb5\x18\x11\n" +
+	"\x02\x01\x02 \x02*\toperation\x12f\n" +
+	"\fUpgradeTalos\x12\x1e.sigils.v1.UpgradeTalosRequest\x1a\x1f.sigils.v1.UpgradeTalosResponse\"\x15\x8a\xb5\x18\x11\n" +
+	"\x02\x01\x02 \x02*\toperation\x12u\n" +
+	"\x11UpgradeKubernetes\x12#.sigils.v1.UpgradeKubernetesRequest\x1a$.sigils.v1.UpgradeKubernetesResponse\"\x15\x8a\xb5\x18\x11\n" +
+	"\x02\x01\x02 \x02*\toperation\x12\xec\x01\n" +
+	"\x17ReportOperationProgress\x12).sigils.v1.ReportOperationProgressRequest\x1a*.sigils.v1.ReportOperationProgressResponse\"z\x8a\xb5\x18v\n" +
+	"\x03\x01\x02\x04 \x02*\toperationJbHandler enforces AuthorizeOperationAccess assigned executor identity and cluster scope (S-0008 R3)\x12\xbd\x01\n" +
+	"\fGetOperation\x12\x1e.sigils.v1.GetOperationRequest\x1a\x1f.sigils.v1.GetOperationResponse\"l\x8a\xb5\x18h\n" +
+	"\x04\x01\x02\x03\x04\x18\x01 \x01*\toperationJQHandler enforces AuthorizeOperationAccess for executor-worker callers (S-0008 R3)\x12o\n" +
+	"\x0eListOperations\x12 .sigils.v1.ListOperationsRequest\x1a!.sigils.v1.ListOperationsResponse\"\x18\x8a\xb5\x18\x14\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\toperation\x12q\n" +
+	"\x0eWatchOperation\x12 .sigils.v1.WatchOperationRequest\x1a!.sigils.v1.WatchOperationResponse\"\x18\x8a\xb5\x18\x14\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\toperation0\x01B\x9b\x01\n" +
 	"\rcom.sigils.v1B\x0fOperationsProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -1724,6 +1735,7 @@ func file_sigils_v1_operations_proto_init() {
 	if File_sigils_v1_operations_proto != nil {
 		return
 	}
+	file_sigils_v1_options_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

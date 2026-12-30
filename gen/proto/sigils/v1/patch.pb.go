@@ -1394,7 +1394,7 @@ var File_sigils_v1_patch_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_patch_proto_rawDesc = "" +
 	"\n" +
-	"\x15sigils/v1/patch.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xac\x02\n" +
+	"\x15sigils/v1/patch.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"\xac\x02\n" +
 	"\x05Patch\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
@@ -1520,18 +1520,28 @@ const file_sigils_v1_patch_proto_rawDesc = "" +
 	"\bbindings\x18\x01 \x03(\v2\x17.sigils.v1.PatchBindingR\bbindings\"+\n" +
 	"\x19DeletePatchBindingRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"\x1c\n" +
-	"\x1aDeletePatchBindingResponse2\xe8\x06\n" +
-	"\fPatchService\x12L\n" +
-	"\vCreatePatch\x12\x1d.sigils.v1.CreatePatchRequest\x1a\x1e.sigils.v1.CreatePatchResponse\x12C\n" +
-	"\bGetPatch\x12\x1a.sigils.v1.GetPatchRequest\x1a\x1b.sigils.v1.GetPatchResponse\x12L\n" +
-	"\vListPatches\x12\x1d.sigils.v1.ListPatchesRequest\x1a\x1e.sigils.v1.ListPatchesResponse\x12L\n" +
-	"\vUpdatePatch\x12\x1d.sigils.v1.UpdatePatchRequest\x1a\x1e.sigils.v1.UpdatePatchResponse\x12L\n" +
-	"\vDeletePatch\x12\x1d.sigils.v1.DeletePatchRequest\x1a\x1e.sigils.v1.DeletePatchResponse\x12R\n" +
-	"\rValidatePatch\x12\x1f.sigils.v1.ValidatePatchRequest\x1a .sigils.v1.ValidatePatchResponse\x12a\n" +
-	"\x12CreatePatchBinding\x12$.sigils.v1.CreatePatchBindingRequest\x1a%.sigils.v1.CreatePatchBindingResponse\x12a\n" +
-	"\x12UpdatePatchBinding\x12$.sigils.v1.UpdatePatchBindingRequest\x1a%.sigils.v1.UpdatePatchBindingResponse\x12^\n" +
-	"\x11ListPatchBindings\x12#.sigils.v1.ListPatchBindingsRequest\x1a$.sigils.v1.ListPatchBindingsResponse\x12a\n" +
-	"\x12DeletePatchBinding\x12$.sigils.v1.DeletePatchBindingRequest\x1a%.sigils.v1.DeletePatchBindingResponseB\x96\x01\n" +
+	"\x1aDeletePatchBindingResponse2\xd2\b\n" +
+	"\fPatchService\x12_\n" +
+	"\vCreatePatch\x12\x1d.sigils.v1.CreatePatchRequest\x1a\x1e.sigils.v1.CreatePatchResponse\"\x11\x8a\xb5\x18\r\n" +
+	"\x02\x01\x02 \x02*\x05patch\x12Y\n" +
+	"\bGetPatch\x12\x1a.sigils.v1.GetPatchRequest\x1a\x1b.sigils.v1.GetPatchResponse\"\x14\x8a\xb5\x18\x10\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\x05patch\x12b\n" +
+	"\vListPatches\x12\x1d.sigils.v1.ListPatchesRequest\x1a\x1e.sigils.v1.ListPatchesResponse\"\x14\x8a\xb5\x18\x10\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\x05patch\x12_\n" +
+	"\vUpdatePatch\x12\x1d.sigils.v1.UpdatePatchRequest\x1a\x1e.sigils.v1.UpdatePatchResponse\"\x11\x8a\xb5\x18\r\n" +
+	"\x02\x01\x02 \x02*\x05patch\x12_\n" +
+	"\vDeletePatch\x12\x1d.sigils.v1.DeletePatchRequest\x1a\x1e.sigils.v1.DeletePatchResponse\"\x11\x8a\xb5\x18\r\n" +
+	"\x02\x01\x02 \x02*\x05patch\x12h\n" +
+	"\rValidatePatch\x12\x1f.sigils.v1.ValidatePatchRequest\x1a .sigils.v1.ValidatePatchResponse\"\x14\x8a\xb5\x18\x10\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\x05patch\x12|\n" +
+	"\x12CreatePatchBinding\x12$.sigils.v1.CreatePatchBindingRequest\x1a%.sigils.v1.CreatePatchBindingResponse\"\x19\x8a\xb5\x18\x15\n" +
+	"\x02\x01\x02 \x02*\rpatch_binding\x12|\n" +
+	"\x12UpdatePatchBinding\x12$.sigils.v1.UpdatePatchBindingRequest\x1a%.sigils.v1.UpdatePatchBindingResponse\"\x19\x8a\xb5\x18\x15\n" +
+	"\x02\x01\x02 \x02*\rpatch_binding\x12|\n" +
+	"\x11ListPatchBindings\x12#.sigils.v1.ListPatchBindingsRequest\x1a$.sigils.v1.ListPatchBindingsResponse\"\x1c\x8a\xb5\x18\x18\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\rpatch_binding\x12|\n" +
+	"\x12DeletePatchBinding\x12$.sigils.v1.DeletePatchBindingRequest\x1a%.sigils.v1.DeletePatchBindingResponse\"\x19\x8a\xb5\x18\x15\n" +
+	"\x02\x01\x02 \x02*\rpatch_bindingB\x96\x01\n" +
 	"\rcom.sigils.v1B\n" +
 	"PatchProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
@@ -1624,6 +1634,7 @@ func file_sigils_v1_patch_proto_init() {
 	if File_sigils_v1_patch_proto != nil {
 		return
 	}
+	file_sigils_v1_options_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
