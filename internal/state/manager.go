@@ -522,7 +522,8 @@ func (m *Manager) RotateMasterKey(ctx context.Context) (string, int, error) {
 
 // ReconcileMasterKey completes activation of any pending or committed-but-unactivated
 // staged master key rotation (for example after a transient keyfile write error, a lost
-// commit acknowledgement, or a server restart).
+// commit acknowledgement, or a server restart), handling empty, single-key, and mixed-key
+// databases by checking durable RotateMasterKey audit records and cluster envelopes.
 func (m *Manager) ReconcileMasterKey(ctx context.Context) (string, error) {
 	m.rotateMu.Lock()
 	defer m.rotateMu.Unlock()
@@ -540,69 +541,85 @@ func (m *Manager) ReconcileMasterKey(ctx context.Context) (string, error) {
 		return pendingID, nil
 	}
 
-	// 2. Reconcile against persisted clusters: if all clusters share a single newer key
-	// present in the key ring (e.g., after a lost commit ACK or restart before activation),
-	// complete activation of that key.
+	// 2. Reconcile against durable rotation audit records AND persisted cluster envelopes
+	// so recovery works after restart even on empty (0-cluster) or mixed-key databases.
+	best := m.km.KeyID()
+	consider := func(cand string) {
+		if cand == "" || cand == best {
+			return
+		}
+		if rotator.IsKeyNewerThan(cand, best) {
+			best = cand
+		}
+	}
+
+	events, err := m.store.ListAuditEvents(ctx, store.AuditFilter{
+		Action:  "/sigils.v1.StateService/RotateMasterKey",
+		Outcome: "success",
+		Limit:   100,
+	})
+	if err != nil {
+		return m.km.KeyID(), err
+	}
+	for _, ev := range events {
+		consider(ev.ResourceID)
+		if ev.Detail != nil {
+			if id, ok := ev.Detail["new_key_id"].(string); ok {
+				consider(id)
+			}
+		}
+	}
+
 	clusters, err := m.store.ListClusters(ctx)
 	if err != nil {
 		return m.km.KeyID(), err
 	}
-	if len(clusters) == 0 {
-		return m.km.KeyID(), nil
+	for _, c := range clusters {
+		consider(c.SecretsKeyID)
 	}
-	candidate := clusters[0].SecretsKeyID
-	for _, c := range clusters[1:] {
-		if c.SecretsKeyID != candidate {
-			return m.km.KeyID(), nil
-		}
-	}
-	if candidate != "" && candidate != m.km.KeyID() && rotator.IsKeyNewerThanActive(candidate) {
-		if err := rotator.ActivateKey(ctx, candidate); err != nil {
+
+	if best != "" && best != m.km.KeyID() {
+		if err := rotator.ActivateKey(ctx, best); err != nil {
 			return m.km.KeyID(), err
 		}
-		return candidate, nil
+		return best, nil
 	}
 	return m.km.KeyID(), nil
 }
 
-// reconcileAmbiguousRotation inspects persisted store state after an ambiguous commit error
-// (e.g., dropped connection before commit ACK). It preserves the staged key whenever store
-// verification fails or any committed cluster/audit row references staged.KeyID(), activating
-// it when commit is confirmed, and only aborts when confirmed uncommitted.
-func (m *Manager) reconcileAmbiguousRotation(ctx context.Context, staged sigilscrypto.StagedKeyRotation, resumed bool) {
+// reconcileAmbiguousRotation inspects persisted store state after an unresolved commit error
+// outside WithTx (e.g., dropped connection before commit ACK). If a committed cluster or audit
+// row already references staged.KeyID(), it completes activation immediately. It NEVER aborts
+// or deletes the staged key on a negative lookup, because a delayed commit may still complete
+// after the lookup and deleting the key would cause permanent data loss.
+func (m *Manager) reconcileAmbiguousRotation(ctx context.Context, staged sigilscrypto.StagedKeyRotation, _ bool) {
 	if staged == nil {
 		return
 	}
 	clusters, err := m.store.ListClusters(ctx)
-	if err != nil {
-		// Store is unreachable — preserve the staged key on disk and in memory to prevent data loss.
-		return
-	}
-	for _, c := range clusters {
-		if c.SecretsKeyID == staged.KeyID() {
-			// The database transaction actually committed; complete activation (leaving key
-			// pending and durable if activation I/O fails).
-			_ = staged.Commit(ctx)
-			return
+	if err == nil {
+		for _, c := range clusters {
+			if c.SecretsKeyID == staged.KeyID() {
+				_ = staged.Commit(ctx)
+				return
+			}
 		}
 	}
 	events, err := m.store.ListAuditEvents(ctx, store.AuditFilter{
-		Action: "/sigils.v1.StateService/RotateMasterKey",
-		Limit:  20,
+		Action:  "/sigils.v1.StateService/RotateMasterKey",
+		Outcome: "success",
+		Limit:   20,
 	})
-	if err != nil {
-		// Cannot verify empty-DB commit state — preserve staged key fail-safely.
-		return
-	}
-	for _, ev := range events {
-		if ev.ResourceID == staged.KeyID() && ev.Outcome == "success" {
-			_ = staged.Commit(ctx)
-			return
+	if err == nil {
+		for _, ev := range events {
+			if ev.ResourceID == staged.KeyID() {
+				_ = staged.Commit(ctx)
+				return
+			}
 		}
 	}
-	if !resumed {
-		_ = staged.Abort(ctx)
-	}
+	// Retain staged.KeyID() in memory and on disk until rollback is positively established;
+	// never call staged.Abort() on an ambiguous commit.
 }
 
 func topoSortNodes(nodes []store.TopologyNode) []store.TopologyNode {

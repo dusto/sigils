@@ -261,13 +261,11 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 				attemptClosureOK bool
 			)
 			txErr := i.audit.store.WithTx(ctx, func(tx store.Store) error {
-				// Clean up any staged side effects from a prior retried attempt and reset all per-attempt state.
+				// A WithTx retry only runs after the previous attempt was definitively rolled back
+				// (e.g., SQLSTATE 40001/40P01). Always treat a retried attempt as a definite rollback
+				// without querying the outer store pool while this new tx holds a pool connection.
 				if attemptHooks != nil {
-					if attemptClosureOK {
-						attemptHooks.RunAmbiguous()
-					} else {
-						attemptHooks.RunRollback()
-					}
+					attemptHooks.RunRollback()
 				}
 				attemptResp = nil
 				attemptAuditEv = nil

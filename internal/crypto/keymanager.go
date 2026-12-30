@@ -97,6 +97,7 @@ type StagedKeyRotator interface {
 	ResumeStagedRotation(ctx context.Context, keyID string) (StagedKeyRotation, error)
 	ActivateKey(ctx context.Context, keyID string) error
 	HasKey(keyID string) bool
+	IsKeyNewerThan(candidateID, baseID string) bool
 	IsKeyNewerThanActive(keyID string) bool
 }
 
@@ -332,22 +333,34 @@ func (km *LocalKeyManager) HasKey(keyID string) bool {
 	return ok
 }
 
-// IsKeyNewerThanActive reports whether keyID exists in km and was created strictly after the active key.
-func (km *LocalKeyManager) IsKeyNewerThanActive(keyID string) bool {
+// IsKeyNewerThan reports whether candidateID exists in km and was created strictly after baseID
+// (or baseID is empty / absent from km).
+func (km *LocalKeyManager) IsKeyNewerThan(candidateID, baseID string) bool {
 	km.mu.RLock()
 	defer km.mu.RUnlock()
-	if keyID == "" || keyID == km.activeKeyID {
+	if candidateID == "" || candidateID == baseID {
 		return false
 	}
-	candTime, ok := km.createdAt[keyID]
+	candTime, ok := km.createdAt[candidateID]
 	if !ok {
 		return false
 	}
-	activeTime, ok := km.createdAt[km.activeKeyID]
+	if baseID == "" {
+		return true
+	}
+	baseTime, ok := km.createdAt[baseID]
 	if !ok {
 		return true
 	}
-	return candTime.After(activeTime)
+	return candTime.After(baseTime)
+}
+
+// IsKeyNewerThanActive reports whether keyID exists in km and was created strictly after the active key.
+func (km *LocalKeyManager) IsKeyNewerThanActive(keyID string) bool {
+	km.mu.RLock()
+	activeID := km.activeKeyID
+	km.mu.RUnlock()
+	return km.IsKeyNewerThan(keyID, activeID)
 }
 
 // ResumeStagedRotation returns a StagedKeyRotation handle for an already-staged keyID
