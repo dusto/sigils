@@ -28,6 +28,7 @@ import (
 	"github.com/dusto/sigils/internal/repository/postgres"
 	"github.com/dusto/sigils/internal/repository/sqlite"
 	"github.com/dusto/sigils/internal/server"
+	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
 )
@@ -305,12 +306,18 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			}
 			defer func() { _ = cleanupEnrichers() }()
 
+			stateMgr := state.NewManager(st, km, nil)
+			if _, err := stateMgr.ReconcileMasterKey(ctx); err != nil {
+				logger.Warn("failed to reconcile pending master key activation on startup", "error", err)
+			}
+
 			svcs := api.NewServices(api.Dependencies{
 				Store:          st,
 				KeyManager:     km,
 				CELEngine:      celEng,
 				EnricherRouter: enricherRouter,
 				TalosEngine:    talosEng,
+				StateManager:   stateMgr,
 				RenderAccess:   api.RenderAccessFromAuthorizer(authz),
 				OpAccess:       api.OpAccessFromAuthorizer(authz),
 				AuthHandler:    api.NewAuthHandler(st),

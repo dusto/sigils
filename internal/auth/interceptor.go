@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -123,14 +124,37 @@ func NewConnectInterceptor(chain *Chain, authz *Authorizer, audit *AuditLogger) 
 			return nil, fmt.Errorf("load RPC auth options: %w", err)
 		}
 	}
-	return &authInterceptor{chain: chain, authz: authz, audit: audit, rpcTable: table}, nil
+	return &authInterceptor{
+		chain:     chain,
+		authz:     authz,
+		audit:     audit,
+		rpcTable:  table,
+		procLocks: make(map[string]*sync.Mutex),
+	}, nil
 }
 
 type authInterceptor struct {
-	chain    *Chain
-	authz    *Authorizer
-	audit    *AuditLogger
-	rpcTable *rpcAuthTable
+	chain     *Chain
+	authz     *Authorizer
+	audit     *AuditLogger
+	rpcTable  *rpcAuthTable
+	procMu    sync.Mutex
+	procLocks map[string]*sync.Mutex
+}
+
+// lockProcedure acquires a per-procedure mutex so transactional-audit RPCs (such as
+// RotateMasterKey) execute strictly sequentially through DB commit, post-commit hooks,
+// and ambiguous-commit reconciliation without risking out-of-order activation.
+func (i *authInterceptor) lockProcedure(proc string) func() {
+	i.procMu.Lock()
+	mu, ok := i.procLocks[proc]
+	if !ok {
+		mu = &sync.Mutex{}
+		i.procLocks[proc] = mu
+	}
+	i.procMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 func (i *authInterceptor) defaultResourceType(proc string) string {
@@ -225,21 +249,29 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 		)
 
 		// For security-critical DB mutations declared via transactional_audit in proto,
-		// execute the handler and persist its success audit record inside the same store
-		// transaction so audit persistence failures roll back the mutation atomically (S-0012 R1, R4).
+		// serialize per-procedure through DB commit and post-commit hooks so concurrent
+		// rotations cannot activate keys out of order, and execute the handler + success
+		// audit_events insert in the same store transaction (S-0012 R1, R4).
 		if isCritical && requiresTransactionalAudit(policy, req.Any()) && i.audit.store != nil {
+			unlock := i.lockProcedure(proc)
 			var (
-				attemptResp    connect.AnyResponse
-				attemptAuditEv *store.AuditEvent
-				attemptHooks   *store.TxHooks
+				attemptResp      connect.AnyResponse
+				attemptAuditEv   *store.AuditEvent
+				attemptHooks     *store.TxHooks
+				attemptClosureOK bool
 			)
 			txErr := i.audit.store.WithTx(ctx, func(tx store.Store) error {
 				// Clean up any staged side effects from a prior retried attempt and reset all per-attempt state.
 				if attemptHooks != nil {
-					attemptHooks.RunRollback()
+					if attemptClosureOK {
+						attemptHooks.RunAmbiguous()
+					} else {
+						attemptHooks.RunRollback()
+					}
 				}
 				attemptResp = nil
 				attemptAuditEv = nil
+				attemptClosureOK = false
 				attemptHooks = store.NewTxHooks()
 
 				txCtx := store.WithTxHooks(store.WithTxStore(ctx, tx), attemptHooks)
@@ -268,20 +300,42 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 				}
 				attemptResp = r
 				attemptAuditEv = ev
+				attemptClosureOK = true
 				return nil
 			})
 			if txErr == nil {
-				if attemptHooks != nil {
-					if hookErr := attemptHooks.RunCommit(); hookErr != nil {
-						return nil, connect.NewError(connect.CodeInternal, hookErr)
-					}
-				}
+				// The database mutation and audit_events row have committed; emit the matching
+				// structured audit log before running post-commit hooks so logs never disagree
+				// with committed audit_events if a post-commit hook fails.
 				LogAuditEvent(i.audit.logger, attemptAuditEv)
+				var hookErr error
+				if attemptHooks != nil {
+					hookErr = attemptHooks.RunCommit()
+				}
+				unlock()
+				if hookErr != nil {
+					i.audit.logger.Error("post_commit_hook_failed",
+						"action", proc,
+						"issuer", principal.Issuer,
+						"subject", principal.Subject,
+						"resource_type", attemptAuditEv.ResourceType,
+						"resource_id", attemptAuditEv.ResourceID,
+						"error", hookErr,
+					)
+					return nil, connect.NewError(connect.CodeInternal, hookErr)
+				}
 				return attemptResp, nil
 			}
 			if attemptHooks != nil {
-				attemptHooks.RunRollback()
+				if attemptClosureOK {
+					// Commit outcome is ambiguous (e.g. connection dropped before commit ACK);
+					// reconcile against persisted store state rather than blindly deleting staged artifacts.
+					attemptHooks.RunAmbiguous()
+				} else {
+					attemptHooks.RunRollback()
+				}
 			}
+			unlock()
 			var hErr *criticalHandlerError
 			if !errors.As(txErr, &hErr) {
 				i.audit.logger.Error("audit_tx_failed",

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1476,4 +1477,496 @@ func TestRolledBackPolicyUpdateEmitsNoSuccessAuditLog(t *testing.T) {
 	if len(policies) != 0 {
 		t.Fatalf("expected 0 persisted policies after rollback, got %d", len(policies))
 	}
+}
+
+// lostAckTxStore commits the underlying SQLite transaction and then simulates a dropped
+// connection before the commit acknowledgement reaches the client. When unreachableAfterLoss
+// is true, subsequent ListClusters calls also fail until set back to false.
+type lostAckTxStore struct {
+	store.Store
+	dropNextCommitAck    bool
+	unreachableAfterLoss bool
+}
+
+func (s *lostAckTxStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
+	if err := s.Store.WithTx(ctx, fn); err != nil {
+		return err
+	}
+	if s.dropNextCommitAck {
+		s.dropNextCommitAck = false
+		return errors.New("connection reset by peer before commit acknowledgement")
+	}
+	return nil
+}
+
+func (s *lostAckTxStore) ListClusters(ctx context.Context) ([]*store.Cluster, error) {
+	if s.unreachableAfterLoss {
+		return nil, errors.New("database connection lost")
+	}
+	return s.Store.ListClusters(ctx)
+}
+
+func TestRotateMasterKeyAmbiguousCommitPreservesStagedKey(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name                 string
+		unreachableAfterLoss bool
+		wantActiveAfterRPC   bool
+	}{
+		{
+			name:                 "lost commit ACK with DB unreachable preserves staged key on disk and keeps cluster readable",
+			unreachableAfterLoss: true,
+			wantActiveAfterRPC:   false,
+		},
+		{
+			name:                 "lost commit ACK with DB reachable reconciles and activates committed staged key",
+			unreachableAfterLoss: false,
+			wantActiveAfterRPC:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			keyFilePath := filepath.Join(t.TempDir(), "sigils.key")
+			fileKM, err := sigilscrypto.LoadOrCreateKeyFile(keyFilePath)
+			if err != nil {
+				t.Fatalf("LoadOrCreateKeyFile: %v", err)
+			}
+			initialKeyID := fileKM.KeyID()
+
+			rawSt, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "lost-ack.db"))
+			if err != nil {
+				t.Fatalf("sqlite.Open: %v", err)
+			}
+			defer func() { _ = rawSt.Close() }()
+
+			flakySt := &lostAckTxStore{Store: rawSt}
+			adminTok, _, adminHash, _ := auth.GenerateServiceToken()
+			chain, err := auth.NewChain(ctx, flakySt, auth.Config{
+				StaticTokens: []auth.StaticBootstrapToken{{
+					TokenHash: adminHash,
+					Subject:   "admin-user",
+					Roles:     []string{"admin"},
+				}},
+			})
+			if err != nil {
+				t.Fatalf("NewChain: %v", err)
+			}
+			authz, err := auth.NewAuthorizer(flakySt, nil)
+			if err != nil {
+				t.Fatalf("NewAuthorizer: %v", err)
+			}
+			auditLogger := auth.NewAuditLogger(flakySt, nil)
+			ic, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
+			if err != nil {
+				t.Fatalf("NewConnectInterceptor: %v", err)
+			}
+
+			stateMgr := state.NewManager(flakySt, fileKM, nil)
+			svcs := api.NewServices(api.Dependencies{
+				Store:        flakySt,
+				KeyManager:   fileKM,
+				StateManager: stateMgr,
+				RenderAccess: api.RenderAccessFromAuthorizer(authz),
+				OpAccess:     api.OpAccessFromAuthorizer(authz),
+				AuthHandler:  api.NewAuthHandler(flakySt),
+				CredHandler:  api.NewCredentialHandler(flakySt, fileKM, nil, authz, nil),
+			})
+			mux := api.NewMux(svcs, connect.WithInterceptors(ic))
+			srv := newH2CTestServer(auth.HTTPContextMiddleware(mux))
+			defer srv.Close()
+
+			clustCli := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL, withBearerClientOpt(adminTok))
+			stateCli := sigilsv1connect.NewStateServiceClient(srv.Client(), srv.URL, withBearerClientOpt(adminTok))
+
+			cResp, err := clustCli.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+				Name:              "ack-cluster",
+				Endpoint:          "https://ack.k8s.internal:6443",
+				TalosVersion:      "v1.14.9",
+				KubernetesVersion: "v1.33.0",
+			}))
+			if err != nil {
+				t.Fatalf("CreateCluster: %v", err)
+			}
+			clusterID := cResp.Msg.GetCluster().GetId()
+
+			flakySt.dropNextCommitAck = true
+			flakySt.unreachableAfterLoss = tc.unreachableAfterLoss
+			_, err = stateCli.RotateMasterKey(ctx, connect.NewRequest(&sigilsv1.RotateMasterKeyRequest{}))
+			if connect.CodeOf(err) != connect.CodeInternal {
+				t.Fatalf("RotateMasterKey code=%v (err=%v), want CodeInternal", connect.CodeOf(err), err)
+			}
+
+			// The real SQLite transaction committed under the new staged key.
+			committedCluster, err := rawSt.GetCluster(ctx, clusterID)
+			if err != nil {
+				t.Fatalf("GetCluster: %v", err)
+			}
+			if committedCluster.SecretsKeyID == initialKeyID {
+				t.Fatalf("expected committed cluster to reference new staged key, still on %q", initialKeyID)
+			}
+
+			// Reload the keyfile from disk: the staged key MUST still exist and decrypt the cluster (no ErrUnknownKeyID!).
+			reloadedKM, err := sigilscrypto.LoadOrCreateKeyFile(keyFilePath)
+			if err != nil {
+				t.Fatalf("reload keyfile: %v", err)
+			}
+			if _, err := talos.OpenSecretsBundle(ctx, reloadedKM, committedCluster); err != nil {
+				t.Fatalf("OpenSecretsBundle after lost commit ACK failed (data loss!): %v", err)
+			}
+
+			if tc.wantActiveAfterRPC {
+				if fileKM.KeyID() != committedCluster.SecretsKeyID {
+					t.Fatalf("expected reachable reconciliation to activate %q, got %q", committedCluster.SecretsKeyID, fileKM.KeyID())
+				}
+				if reloadedKM.KeyID() != committedCluster.SecretsKeyID {
+					t.Fatalf("expected reloaded keyfile ActiveKeyID=%q, got %q", committedCluster.SecretsKeyID, reloadedKM.KeyID())
+				}
+			} else {
+				// Once DB reconnects, ReconcileMasterKey activates the committed staged key cleanly.
+				flakySt.unreachableAfterLoss = false
+				activeID, err := stateMgr.ReconcileMasterKey(ctx)
+				if err != nil {
+					t.Fatalf("ReconcileMasterKey: %v", err)
+				}
+				if activeID != committedCluster.SecretsKeyID || fileKM.KeyID() != committedCluster.SecretsKeyID {
+					t.Fatalf("expected reconciled active key %q, got activeID=%q km=%q", committedCluster.SecretsKeyID, activeID, fileKM.KeyID())
+				}
+			}
+		})
+	}
+}
+
+type hookAfterTxCommitStore struct {
+	store.Store
+	afterCommit func()
+}
+
+func (s *hookAfterTxCommitStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
+	if err := s.Store.WithTx(ctx, fn); err != nil {
+		return err
+	}
+	if s.afterCommit != nil {
+		cb := s.afterCommit
+		s.afterCommit = nil
+		cb()
+	}
+	return nil
+}
+
+type failOnceCommitRotator struct {
+	*sigilscrypto.LocalKeyManager
+	failNextCommit bool
+	commitDelay    time.Duration
+}
+
+type delayedOrFailingStagedRotation struct {
+	sigilscrypto.StagedKeyRotation
+	parent *failOnceCommitRotator
+}
+
+func (r *failOnceCommitRotator) StageRotateMasterKey(ctx context.Context) (sigilscrypto.StagedKeyRotation, error) {
+	inner, err := r.LocalKeyManager.StageRotateMasterKey(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &delayedOrFailingStagedRotation{StagedKeyRotation: inner, parent: r}, nil
+}
+
+func (s *delayedOrFailingStagedRotation) Commit(ctx context.Context) error {
+	if s.parent.commitDelay > 0 {
+		time.Sleep(s.parent.commitDelay)
+	}
+	if s.parent.failNextCommit {
+		s.parent.failNextCommit = false
+		return errors.New("simulated post-commit keyfile activation I/O failure")
+	}
+	return s.StagedKeyRotation.Commit(ctx)
+}
+
+func TestRotateMasterKeyPostCommitActivationFailureIsLoggedAndRecoverable(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name     string
+		recovery string // "retry_rpc" | "reconcile"
+	}{
+		{name: "recover failed activation by retrying RotateMasterKey RPC", recovery: "retry_rpc"},
+		{name: "recover failed activation via ReconcileMasterKey", recovery: "reconcile"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			keyDir := filepath.Join(t.TempDir(), "keys")
+			keyFilePath := filepath.Join(keyDir, "sigils.key")
+			fileKM, err := sigilscrypto.LoadOrCreateKeyFile(keyFilePath)
+			if err != nil {
+				t.Fatalf("LoadOrCreateKeyFile: %v", err)
+			}
+			initialKeyID := fileKM.KeyID()
+
+			rawSt, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "act-fail.db"))
+			if err != nil {
+				t.Fatalf("sqlite.Open: %v", err)
+			}
+			defer func() { _ = rawSt.Close() }()
+
+			// Trigger a genuine keyfile write failure inside LocalKeyManager.Commit() right after
+			// the SQLite transaction commits by making keyDir read-only for Commit().
+			hookedSt := &hookAfterTxCommitStore{Store: rawSt}
+
+			adminTok, _, adminHash, _ := auth.GenerateServiceToken()
+			chain, err := auth.NewChain(ctx, hookedSt, auth.Config{
+				StaticTokens: []auth.StaticBootstrapToken{{
+					TokenHash: adminHash,
+					Subject:   "admin-user",
+					Roles:     []string{"admin"},
+				}},
+			})
+			if err != nil {
+				t.Fatalf("NewChain: %v", err)
+			}
+			authz, err := auth.NewAuthorizer(hookedSt, nil)
+			if err != nil {
+				t.Fatalf("NewAuthorizer: %v", err)
+			}
+			var logBuf bytes.Buffer
+			auditLogger := auth.NewAuditLogger(hookedSt, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+			ic, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
+			if err != nil {
+				t.Fatalf("NewConnectInterceptor: %v", err)
+			}
+
+			stateMgr := state.NewManager(hookedSt, fileKM, nil)
+			svcs := api.NewServices(api.Dependencies{
+				Store:        hookedSt,
+				KeyManager:   fileKM,
+				StateManager: stateMgr,
+				RenderAccess: api.RenderAccessFromAuthorizer(authz),
+				OpAccess:     api.OpAccessFromAuthorizer(authz),
+				AuthHandler:  api.NewAuthHandler(hookedSt),
+				CredHandler:  api.NewCredentialHandler(hookedSt, fileKM, nil, authz, nil),
+			})
+			mux := api.NewMux(svcs, connect.WithInterceptors(ic))
+			srv := newH2CTestServer(auth.HTTPContextMiddleware(mux))
+			defer srv.Close()
+
+			clustCli := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL, withBearerClientOpt(adminTok))
+			stateCli := sigilsv1connect.NewStateServiceClient(srv.Client(), srv.URL, withBearerClientOpt(adminTok))
+
+			cResp, err := clustCli.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+				Name:              "act-cluster",
+				Endpoint:          "https://act.k8s.internal:6443",
+				TalosVersion:      "v1.14.9",
+				KubernetesVersion: "v1.33.0",
+			}))
+			if err != nil {
+				t.Fatalf("CreateCluster: %v", err)
+			}
+			clusterID := cResp.Msg.GetCluster().GetId()
+
+			logBuf.Reset()
+			// Right after DB commits, replace keyFilePath+".tmp" with a directory so LocalKeyManager.Commit()
+			// fails cleanly even if tests ever run as root.
+			blockerPath := keyFilePath + ".tmp"
+			hookedSt.afterCommit = func() {
+				_ = makeDirBlocker(blockerPath)
+			}
+			defer func() { _ = removeDirBlocker(blockerPath) }()
+
+			_, err = stateCli.RotateMasterKey(ctx, connect.NewRequest(&sigilsv1.RotateMasterKeyRequest{}))
+			if connect.CodeOf(err) != connect.CodeInternal {
+				t.Fatalf("RotateMasterKey code=%v (err=%v), want CodeInternal", connect.CodeOf(err), err)
+			}
+
+			// 1. Committed DB audit record AND matching structured audit log MUST both exist, plus error log.
+			events, err := rawSt.ListAuditEvents(ctx, store.AuditFilter{
+				Action: sigilsv1connect.StateServiceRotateMasterKeyProcedure,
+				Limit:  10,
+			})
+			if err != nil || len(events) != 1 || events[0].Outcome != "success" {
+				t.Fatalf("expected 1 committed success audit event, got %+v (err=%v)", events, err)
+			}
+			if !strings.Contains(logBuf.String(), `"msg":"audit"`) || !strings.Contains(logBuf.String(), `"outcome":"success"`) {
+				t.Fatalf("expected structured audit log matching committed audit_events row, got:\n%s", logBuf.String())
+			}
+			if !strings.Contains(logBuf.String(), `"msg":"post_commit_hook_failed"`) {
+				t.Fatalf("expected post_commit_hook_failed error log, got:\n%s", logBuf.String())
+			}
+
+			// 2. Staged key is tracked as pending activation and committed cluster remains decryptable.
+			pendingID := fileKM.PendingActivationKeyID()
+			if pendingID == "" || pendingID == initialKeyID {
+				t.Fatalf("expected non-empty PendingActivationKeyID != %q, got %q", initialKeyID, pendingID)
+			}
+			committedCluster, err := rawSt.GetCluster(ctx, clusterID)
+			if err != nil {
+				t.Fatalf("GetCluster: %v", err)
+			}
+			if committedCluster.SecretsKeyID != pendingID {
+				t.Fatalf("expected cluster SecretsKeyID %q, got %q", pendingID, committedCluster.SecretsKeyID)
+			}
+			if _, err := talos.OpenSecretsBundle(ctx, fileKM, committedCluster); err != nil {
+				t.Fatalf("OpenSecretsBundle with pending staged key failed: %v", err)
+			}
+
+			// 3. Remove keyfile blocker and recover cleanly.
+			if err := removeDirBlocker(blockerPath); err != nil {
+				t.Fatalf("remove blocker: %v", err)
+			}
+			switch tc.recovery {
+			case "retry_rpc":
+				retryResp, err := stateCli.RotateMasterKey(ctx, connect.NewRequest(&sigilsv1.RotateMasterKeyRequest{}))
+				if err != nil {
+					t.Fatalf("retry RotateMasterKey: %v", err)
+				}
+				if retryResp.Msg.GetNewKeyId() != pendingID {
+					t.Fatalf("expected retry to complete pending key %q, got %q", pendingID, retryResp.Msg.GetNewKeyId())
+				}
+			case "reconcile":
+				activeID, err := stateMgr.ReconcileMasterKey(ctx)
+				if err != nil {
+					t.Fatalf("ReconcileMasterKey: %v", err)
+				}
+				if activeID != pendingID {
+					t.Fatalf("expected ReconcileMasterKey to activate %q, got %q", pendingID, activeID)
+				}
+			}
+
+			if fileKM.KeyID() != pendingID || fileKM.PendingActivationKeyID() != "" {
+				t.Fatalf("post-recovery state mismatch: active=%q pending=%q want=%q", fileKM.KeyID(), fileKM.PendingActivationKeyID(), pendingID)
+			}
+			reloadedKM, err := sigilscrypto.LoadOrCreateKeyFile(keyFilePath)
+			if err != nil {
+				t.Fatalf("reload keyfile: %v", err)
+			}
+			if reloadedKM.KeyID() != pendingID {
+				t.Fatalf("reloaded keyfile ActiveKeyID=%q, want %q", reloadedKM.KeyID(), pendingID)
+			}
+			if _, err := talos.OpenSecretsBundle(ctx, reloadedKM, committedCluster); err != nil {
+				t.Fatalf("OpenSecretsBundle after recovery failed: %v", err)
+			}
+		})
+	}
+}
+
+func TestConcurrentRotateMasterKeyActivatesInCommitOrder(t *testing.T) {
+	ctx := context.Background()
+	keyFilePath := filepath.Join(t.TempDir(), "sigils.key")
+	baseKM, err := sigilscrypto.LoadOrCreateKeyFile(keyFilePath)
+	if err != nil {
+		t.Fatalf("LoadOrCreateKeyFile: %v", err)
+	}
+	// Inject a delay in staged Commit() so unserialized concurrent rotations would
+	// deterministically invert commit order vs activation order.
+	delayedKM := &failOnceCommitRotator{
+		LocalKeyManager: baseKM,
+		commitDelay:     40 * time.Millisecond,
+	}
+
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "concurrent-rot.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	adminTok, _, adminHash, _ := auth.GenerateServiceToken()
+	chain, err := auth.NewChain(ctx, st, auth.Config{
+		StaticTokens: []auth.StaticBootstrapToken{{
+			TokenHash: adminHash,
+			Subject:   "admin-user",
+			Roles:     []string{"admin"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewChain: %v", err)
+	}
+	authz, err := auth.NewAuthorizer(st, nil)
+	if err != nil {
+		t.Fatalf("NewAuthorizer: %v", err)
+	}
+	auditLogger := auth.NewAuditLogger(st, nil)
+	ic, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
+	if err != nil {
+		t.Fatalf("NewConnectInterceptor: %v", err)
+	}
+
+	svcs := api.NewServices(api.Dependencies{
+		Store:        st,
+		KeyManager:   delayedKM,
+		StateManager: state.NewManager(st, delayedKM, nil),
+		RenderAccess: api.RenderAccessFromAuthorizer(authz),
+		OpAccess:     api.OpAccessFromAuthorizer(authz),
+		AuthHandler:  api.NewAuthHandler(st),
+		CredHandler:  api.NewCredentialHandler(st, delayedKM, nil, authz, nil),
+	})
+	mux := api.NewMux(svcs, connect.WithInterceptors(ic))
+	srv := newH2CTestServer(auth.HTTPContextMiddleware(mux))
+	defer srv.Close()
+
+	clustCli := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL, withBearerClientOpt(adminTok))
+	stateCli := sigilsv1connect.NewStateServiceClient(srv.Client(), srv.URL, withBearerClientOpt(adminTok))
+
+	cResp, err := clustCli.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+		Name:              "conc-cluster",
+		Endpoint:          "https://conc.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+	}))
+	if err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	clusterID := cResp.Msg.GetCluster().GetId()
+
+	const workers = 4
+	errCh := make(chan error, workers)
+	idCh := make(chan string, workers)
+	start := make(chan struct{})
+	for range workers {
+		go func() {
+			<-start
+			resp, err := stateCli.RotateMasterKey(ctx, connect.NewRequest(&sigilsv1.RotateMasterKeyRequest{}))
+			if err != nil {
+				errCh <- err
+				return
+			}
+			idCh <- resp.Msg.GetNewKeyId()
+			errCh <- nil
+		}()
+	}
+	close(start)
+
+	for range workers {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent RotateMasterKey error: %v", err)
+		}
+	}
+	close(idCh)
+
+	cluster, err := st.GetCluster(ctx, clusterID)
+	if err != nil {
+		t.Fatalf("GetCluster: %v", err)
+	}
+	if cluster.SecretsKeyID != baseKM.KeyID() {
+		t.Fatalf("out-of-order activation detected: cluster SecretsKeyID=%q != active KeyID=%q", cluster.SecretsKeyID, baseKM.KeyID())
+	}
+	reloadedKM, err := sigilscrypto.LoadOrCreateKeyFile(keyFilePath)
+	if err != nil {
+		t.Fatalf("reload keyfile: %v", err)
+	}
+	if reloadedKM.KeyID() != cluster.SecretsKeyID {
+		t.Fatalf("reloaded keyfile ActiveKeyID=%q != cluster SecretsKeyID=%q", reloadedKM.KeyID(), cluster.SecretsKeyID)
+	}
+	if _, err := talos.OpenSecretsBundle(ctx, reloadedKM, cluster); err != nil {
+		t.Fatalf("OpenSecretsBundle after concurrent rotations failed: %v", err)
+	}
+}
+
+func makeDirBlocker(path string) error {
+	return os.MkdirAll(path, 0o700)
+}
+
+func removeDirBlocker(path string) error {
+	return os.RemoveAll(path)
 }

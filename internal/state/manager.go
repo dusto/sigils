@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
@@ -69,6 +70,7 @@ type Manager struct {
 	store      store.Store
 	km         sigilscrypto.KeyManager
 	signingKey *sigilscrypto.MLDSA87KeyPair
+	rotateMu   sync.Mutex
 }
 
 // NewManager constructs or executes NewManager.
@@ -383,22 +385,51 @@ func (m *Manager) Import(ctx context.Context, snapshotBytes []byte, checksum str
 }
 
 // RotateMasterKey generates a new active KeyManager key and re-wraps all cluster secrets bundles transactionally (S-0002 R2).
-// When KeyManager implements StagedKeyRotator, key activation is deferred until the governing store
-// transaction commits and aborted cleanly on rollback or retry (S-0012 R4).
+// When KeyManager implements StagedKeyRotator:
+//   - If a prior post-commit activation failed (PendingActivationKeyID != ""), rotation resumes
+//     and completes that pending key (re-wrapping any clusters not yet using it) instead of stranding it.
+//   - Key activation is deferred until the governing store transaction commits.
+//   - Definite pre-commit rollbacks abort newly staged keys, while ambiguous commit outcomes
+//     preserve staged keys unless reconciled as uncommitted against persisted store state (S-0012 R4).
 func (m *Manager) RotateMasterKey(ctx context.Context) (string, int, error) {
+	hasOuterTx := store.HasTxHooks(ctx)
+	if !hasOuterTx {
+		m.rotateMu.Lock()
+		defer m.rotateMu.Unlock()
+	}
+
 	if rotator, ok := m.km.(sigilscrypto.StagedKeyRotator); ok {
-		staged, err := rotator.StageRotateMasterKey(ctx)
-		if err != nil {
-			return "", 0, err
+		var (
+			staged  sigilscrypto.StagedKeyRotation
+			resumed bool
+			err     error
+		)
+		if pendingID := rotator.PendingActivationKeyID(); pendingID != "" {
+			staged, err = rotator.ResumeStagedRotation(ctx, pendingID)
+			if err != nil {
+				return "", 0, err
+			}
+			resumed = true
+		} else {
+			staged, err = rotator.StageRotateMasterKey(ctx)
+			if err != nil {
+				return "", 0, err
+			}
 		}
+
 		count := 0
+		closureOK := false
 		err = store.FromContext(ctx, m.store).WithTx(ctx, func(tx store.Store) error {
 			count = 0
+			closureOK = false
 			clusters, err := tx.ListClusters(ctx)
 			if err != nil {
 				return err
 			}
 			for _, c := range clusters {
+				if c.SecretsKeyID == staged.KeyID() {
+					continue
+				}
 				env, err := sigilscrypto.UnmarshalEnvelope(c.SecretsBundleEnc)
 				if err != nil {
 					return err
@@ -419,15 +450,28 @@ func (m *Manager) RotateMasterKey(ctx context.Context) (string, int, error) {
 				}
 				count++
 			}
+			closureOK = true
 			return nil
 		})
 		if err != nil {
-			_ = staged.Abort(ctx)
+			if !hasOuterTx && closureOK {
+				m.reconcileAmbiguousRotation(ctx, staged, resumed)
+			} else if !resumed {
+				_ = staged.Abort(ctx)
+			}
 			return "", 0, err
 		}
-		if !store.RegisterTxHooks(ctx,
+
+		var onRollback func()
+		if !resumed {
+			onRollback = func() { _ = staged.Abort(ctx) }
+		}
+		onAmbiguous := func() { m.reconcileAmbiguousRotation(ctx, staged, resumed) }
+
+		if !store.RegisterTxLifecycleHooks(ctx,
 			func() error { return staged.Commit(ctx) },
-			func() { _ = staged.Abort(ctx) },
+			onRollback,
+			onAmbiguous,
 		) {
 			if err := staged.Commit(ctx); err != nil {
 				return "", 0, err
@@ -474,6 +518,91 @@ func (m *Manager) RotateMasterKey(ctx context.Context) (string, int, error) {
 		return "", 0, err
 	}
 	return newKeyID, count, nil
+}
+
+// ReconcileMasterKey completes activation of any pending or committed-but-unactivated
+// staged master key rotation (for example after a transient keyfile write error, a lost
+// commit acknowledgement, or a server restart).
+func (m *Manager) ReconcileMasterKey(ctx context.Context) (string, error) {
+	m.rotateMu.Lock()
+	defer m.rotateMu.Unlock()
+
+	rotator, ok := m.km.(sigilscrypto.StagedKeyRotator)
+	if !ok {
+		return m.km.KeyID(), nil
+	}
+
+	// 1. Complete any explicit in-process pending activation first.
+	if pendingID := rotator.PendingActivationKeyID(); pendingID != "" {
+		if err := rotator.ActivateKey(ctx, pendingID); err != nil {
+			return m.km.KeyID(), err
+		}
+		return pendingID, nil
+	}
+
+	// 2. Reconcile against persisted clusters: if all clusters share a single newer key
+	// present in the key ring (e.g., after a lost commit ACK or restart before activation),
+	// complete activation of that key.
+	clusters, err := m.store.ListClusters(ctx)
+	if err != nil {
+		return m.km.KeyID(), err
+	}
+	if len(clusters) == 0 {
+		return m.km.KeyID(), nil
+	}
+	candidate := clusters[0].SecretsKeyID
+	for _, c := range clusters[1:] {
+		if c.SecretsKeyID != candidate {
+			return m.km.KeyID(), nil
+		}
+	}
+	if candidate != "" && candidate != m.km.KeyID() && rotator.IsKeyNewerThanActive(candidate) {
+		if err := rotator.ActivateKey(ctx, candidate); err != nil {
+			return m.km.KeyID(), err
+		}
+		return candidate, nil
+	}
+	return m.km.KeyID(), nil
+}
+
+// reconcileAmbiguousRotation inspects persisted store state after an ambiguous commit error
+// (e.g., dropped connection before commit ACK). It preserves the staged key whenever store
+// verification fails or any committed cluster/audit row references staged.KeyID(), activating
+// it when commit is confirmed, and only aborts when confirmed uncommitted.
+func (m *Manager) reconcileAmbiguousRotation(ctx context.Context, staged sigilscrypto.StagedKeyRotation, resumed bool) {
+	if staged == nil {
+		return
+	}
+	clusters, err := m.store.ListClusters(ctx)
+	if err != nil {
+		// Store is unreachable — preserve the staged key on disk and in memory to prevent data loss.
+		return
+	}
+	for _, c := range clusters {
+		if c.SecretsKeyID == staged.KeyID() {
+			// The database transaction actually committed; complete activation (leaving key
+			// pending and durable if activation I/O fails).
+			_ = staged.Commit(ctx)
+			return
+		}
+	}
+	events, err := m.store.ListAuditEvents(ctx, store.AuditFilter{
+		Action: "/sigils.v1.StateService/RotateMasterKey",
+		Limit:  20,
+	})
+	if err != nil {
+		// Cannot verify empty-DB commit state — preserve staged key fail-safely.
+		return
+	}
+	for _, ev := range events {
+		if ev.ResourceID == staged.KeyID() && ev.Outcome == "success" {
+			_ = staged.Commit(ctx)
+			return
+		}
+	}
+	if !resumed {
+		_ = staged.Abort(ctx)
+	}
 }
 
 func topoSortNodes(nodes []store.TopologyNode) []store.TopologyNode {
