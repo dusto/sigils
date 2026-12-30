@@ -1237,7 +1237,11 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 
 	var updated *store.Operation
 	var transitioned bool
+	var committedAuditEv *store.AuditEvent
 	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+		updated = nil
+		transitioned = false
+		committedAuditEv = nil
 		cur, gErr := tx.GetOperationForUpdate(ctx, op.ID)
 		if gErr != nil {
 			return gErr
@@ -1331,7 +1335,7 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 		}
 		// Persist an immutable audit event atomically in the same transaction as the
 		// reconciliation mutation so read-triggered state transitions never go unaudited (S-0009 R3).
-		if err := auth.RecordAuditEvent(ctx, tx, nil, &store.AuditEvent{
+		auditEv := &store.AuditEvent{
 			Issuer:       auditIssuer,
 			Subject:      auditSubject,
 			AuthMethod:   auditMethod,
@@ -1340,17 +1344,22 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 			ResourceID:   cur.ID,
 			Outcome:      "success",
 			Detail:       auditDetail,
-		}); err != nil {
+		}
+		if err := auth.PersistAuditEvent(ctx, tx, auditEv); err != nil {
 			return err
 		}
 		updated = cur
 		transitioned = true
+		committedAuditEv = auditEv
 		return nil
 	}); err != nil || updated == nil {
 		return op
 	}
 
 	if transitioned {
+		if committedAuditEv != nil {
+			auth.LogAuditEvent(nil, committedAuditEv)
+		}
 		h.broker.Publish(&sigilsv1.OperationEvent{
 			OperationId: updated.ID,
 			Status:      updated.Status,

@@ -539,16 +539,16 @@ const file_sigils_v1_state_proto_rawDesc = "" +
 	"\x06key_id\x18\x01 \x01(\tR\x05keyId\x12\x1d\n" +
 	"\n" +
 	"public_key\x18\x02 \x01(\fR\tpublicKey\x12\x1c\n" +
-	"\talgorithm\x18\x03 \x01(\tR\talgorithm2\xc0\x03\n" +
+	"\talgorithm\x18\x03 \x01(\tR\talgorithm2\xcd\x03\n" +
 	"\fStateService\x12\x83\x01\n" +
 	"\x16GetEncryptionPublicKey\x12(.sigils.v1.GetEncryptionPublicKeyRequest\x1a).sigils.v1.GetEncryptionPublicKeyResponse\"\x14\x8a\xb5\x18\x10\n" +
 	"\x03\x01\x02\x03\x18\x01 \x01*\x05state\x12^\n" +
 	"\vExportState\x12\x1d.sigils.v1.ExportStateRequest\x1a\x1e.sigils.v1.ExportStateResponse\"\x10\x8a\xb5\x18\f\n" +
-	"\x01\x01 \x03*\x05state\x12^\n" +
-	"\vImportState\x12\x1d.sigils.v1.ImportStateRequest\x1a\x1e.sigils.v1.ImportStateResponse\"\x10\x8a\xb5\x18\f\n" +
-	"\x01\x01 \x03*\x05state\x12j\n" +
-	"\x0fRotateMasterKey\x12!.sigils.v1.RotateMasterKeyRequest\x1a\".sigils.v1.RotateMasterKeyResponse\"\x10\x8a\xb5\x18\f\n" +
-	"\x01\x01 \x03*\x05stateB\x96\x01\n" +
+	"\x01\x01 \x03*\x05state\x12i\n" +
+	"\vImportState\x12\x1d.sigils.v1.ImportStateRequest\x1a\x1e.sigils.v1.ImportStateResponse\"\x1b\x8a\xb5\x18\x17\n" +
+	"\x01\x01 \x03*\x05stateP\x01Z\adry_run\x12l\n" +
+	"\x0fRotateMasterKey\x12!.sigils.v1.RotateMasterKeyRequest\x1a\".sigils.v1.RotateMasterKeyResponse\"\x12\x8a\xb5\x18\x0e\n" +
+	"\x01\x01 \x03*\x05stateP\x01B\x96\x01\n" +
 	"\rcom.sigils.v1B\n" +
 	"StateProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"

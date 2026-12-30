@@ -15,7 +15,7 @@
   - **Service bearer token** (`Authorization: Bearer <service-token>`): prefixed opaque token, Argon2id/SHA-384 hashed at rest.
   - **mTLS client certificate** (`CN` → Subject, `O` → Groups, SAN email → Email): authenticates direct mTLS clients, or acts as a trusted proxy transport check (e.g., Envoy/mesh mTLS) while delegating caller identity to a forwarded internal JWT.
 - **Declarative RPC RBAC & Audit Method Options (`proto/sigils/v1/options.proto` — `S-0012 R1`–`R4`):**
-  - Every `sigils.v1` RPC annotates `google.protobuf.MethodOptions` with `(sigils.v1.rpc_auth)` (`RpcAuthOptions`) specifying `allowed_roles` (`Role` enum) or `allow_any_authenticated`, `read_only`, `audit_policy` (`ON_FAILURE`, `ALWAYS`, `SECURITY_CRITICAL`), default `resource_type`, optional `conditional_mutation_field` / `conditional_mutation_allowed_roles` / `conditional_mutation_audit_policy`, and optional `note`.
+  - Every `sigils.v1` RPC annotates `google.protobuf.MethodOptions` with `(sigils.v1.rpc_auth)` (`RpcAuthOptions`) specifying `allowed_roles` (`Role` enum) or `allow_any_authenticated`, `read_only`, `audit_policy` (`ON_FAILURE`, `ALWAYS`, `SECURITY_CRITICAL`), default `resource_type`, optional `conditional_mutation_field` / `conditional_mutation_allowed_roles` / `conditional_mutation_audit_policy`, optional `transactional_audit` / `transactional_audit_skip_field`, and optional `note`.
   - The server loads and validates all `sigils.v1` method options once at startup and fails closed (`CodePermissionDenied`) on any unknown or unannotated procedure (outside explicit public gRPC health and reflection endpoints).
 
 ## Services & RPCs

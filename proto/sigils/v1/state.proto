@@ -73,6 +73,8 @@ service StateService {
       read_only: false
       audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
       resource_type: "state"
+      transactional_audit: true
+      transactional_audit_skip_field: "dry_run"
     };
   }
   rpc RotateMasterKey(RotateMasterKeyRequest) returns (RotateMasterKeyResponse) {
@@ -81,6 +83,7 @@ service StateService {
       read_only: false
       audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
       resource_type: "state"
+      transactional_audit: true
     };
   }
 }

@@ -29,17 +29,23 @@ func NewAuditLogger(s store.Store, logger *slog.Logger) *AuditLogger {
 	return &AuditLogger{store: s, logger: logger}
 }
 
-// RecordAuditEvent emits a structured audit log entry and persists ev using s (which
-// may be an active transactional Store inside WithTx) (S-0009 R3).
-func RecordAuditEvent(ctx context.Context, s store.Store, logger *slog.Logger, ev *store.AuditEvent) error {
-	if logger == nil {
-		logger = slog.Default()
-	}
+// PrepareAuditEvent fills default timestamp and remote address fields on ev.
+func PrepareAuditEvent(ctx context.Context, ev *store.AuditEvent) {
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
 	}
 	if ev.RemoteAddr == "" {
 		ev.RemoteAddr = RemoteAddrFromContext(ctx)
+	}
+}
+
+// LogAuditEvent emits the structured slog entry for a persisted/committed audit event (S-0009 R3).
+func LogAuditEvent(logger *slog.Logger, ev *store.AuditEvent) {
+	if ev == nil {
+		return
+	}
+	if logger == nil {
+		logger = slog.Default()
 	}
 	logger.Info("audit",
 		"action", ev.Action,
@@ -51,7 +57,37 @@ func RecordAuditEvent(ctx context.Context, s store.Store, logger *slog.Logger, e
 		"outcome", ev.Outcome,
 		"remote_addr", ev.RemoteAddr,
 	)
+}
+
+// PersistAuditEvent prepares and inserts ev into s without emitting a structured log yet.
+// Call LogAuditEvent only after the governing store transaction commits.
+func PersistAuditEvent(ctx context.Context, s store.Store, ev *store.AuditEvent) error {
+	PrepareAuditEvent(ctx, ev)
 	return s.InsertAuditEvent(ctx, ev)
+}
+
+// RecordAuditEvent persists ev using s and emits its structured audit log entry only after
+// persistence succeeds (S-0009 R3).
+func RecordAuditEvent(ctx context.Context, s store.Store, logger *slog.Logger, ev *store.AuditEvent) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if err := PersistAuditEvent(ctx, s, ev); err != nil {
+		logger.Error("audit_persist_failed",
+			"action", ev.Action,
+			"issuer", ev.Issuer,
+			"subject", ev.Subject,
+			"auth_method", ev.AuthMethod,
+			"resource_type", ev.ResourceType,
+			"resource_id", ev.ResourceID,
+			"intended_outcome", ev.Outcome,
+			"remote_addr", ev.RemoteAddr,
+			"error", err,
+		)
+		return err
+	}
+	LogAuditEvent(logger, ev)
+	return nil
 }
 
 // Record implements AuditLogger.Record.
@@ -59,7 +95,7 @@ func (a *AuditLogger) Record(ctx context.Context, ev *store.AuditEvent) error {
 	return a.RecordWithStore(ctx, a.store, ev)
 }
 
-// RecordWithStore emits a structured audit log and persists ev via s (e.g. an active tx).
+// RecordWithStore persists ev via s and emits its structured audit log only after persistence succeeds.
 func (a *AuditLogger) RecordWithStore(ctx context.Context, s store.Store, ev *store.AuditEvent) error {
 	if s == nil {
 		s = a.store
@@ -116,28 +152,15 @@ func (i *authInterceptor) effectiveAuditPolicy(proc string, reqMsg any) sigilsv1
 	return policy.auditPolicy
 }
 
-// requiresTransactionalAudit reports whether a security-critical RPC performs persistent
-// store mutations that must commit atomically with its audit_events record (S-0012 R4).
-func requiresTransactionalAudit(proc string, reqMsg any) bool {
-	switch proc {
-	case "/sigils.v1.AuthService/CreateServiceToken",
-		"/sigils.v1.AuthService/RevokeServiceToken",
-		"/sigils.v1.AuthService/UpsertClusterPolicy",
-		"/sigils.v1.AuthService/DeleteClusterPolicy",
-		"/sigils.v1.ClusterService/ImportCluster",
-		"/sigils.v1.StateService/RotateMasterKey":
-		return true
-	case "/sigils.v1.StateService/ImportState":
-		if m, ok := reqMsg.(*sigilsv1.ImportStateRequest); ok && m.GetDryRun() {
-			return false
-		}
-		return true
-	default:
-		return false
-	}
+// criticalHandlerError wraps a handler error returned inside a transactional-audit WithTx
+// callback while preserving Unwrap() so storage backends (such as PostgreSQL SERIALIZABLE
+// retry loops) still see retryable underlying errors like SQLSTATE 40001 / 40P01.
+type criticalHandlerError struct {
+	err error
 }
 
-var errCriticalHandlerRollback = errors.New("security-critical handler error rollback")
+func (e *criticalHandlerError) Error() string { return e.err.Error() }
+func (e *criticalHandlerError) Unwrap() error { return e.err }
 
 // WrapUnary implements authInterceptor.WrapUnary.
 func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
@@ -147,7 +170,11 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 			return next(ctx, req)
 		}
 
-		defaultResType := i.defaultResourceType(proc)
+		policy := i.rpcTable.lookup(proc)
+		defaultResType := ""
+		if policy != nil {
+			defaultResType = policy.resourceType
+		}
 		auditPolicy := i.effectiveAuditPolicy(proc, req.Any())
 		isCritical := auditPolicy == sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL
 		resType, resID, reqDetail := extractAuditMetadata(defaultResType, req.Any(), nil)
@@ -197,27 +224,36 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 			callErr error
 		)
 
-		// For security-critical DB mutations, execute the handler and persist its success
-		// audit record inside the same store transaction so an audit persistence failure
-		// rolls back the mutation atomically (S-0012 R4).
-		if isCritical && requiresTransactionalAudit(proc, req.Any()) && i.audit.store != nil {
+		// For security-critical DB mutations declared via transactional_audit in proto,
+		// execute the handler and persist its success audit record inside the same store
+		// transaction so audit persistence failures roll back the mutation atomically (S-0012 R1, R4).
+		if isCritical && requiresTransactionalAudit(policy, req.Any()) && i.audit.store != nil {
 			var (
-				txAuditErr  error
-				auditLogged bool
+				attemptResp    connect.AnyResponse
+				attemptAuditEv *store.AuditEvent
+				attemptHooks   *store.TxHooks
 			)
 			txErr := i.audit.store.WithTx(ctx, func(tx store.Store) error {
-				txCtx := store.WithTxStore(ctx, tx)
-				resp, callErr = next(txCtx, req)
-				if callErr != nil {
-					return errCriticalHandlerRollback
+				// Clean up any staged side effects from a prior retried attempt and reset all per-attempt state.
+				if attemptHooks != nil {
+					attemptHooks.RunRollback()
+				}
+				attemptResp = nil
+				attemptAuditEv = nil
+				attemptHooks = store.NewTxHooks()
+
+				txCtx := store.WithTxHooks(store.WithTxStore(ctx, tx), attemptHooks)
+				r, err := next(txCtx, req)
+				if err != nil {
+					return &criticalHandlerError{err: err}
 				}
 				var respMsg any
-				if resp != nil {
-					respMsg = resp.Any()
+				if r != nil {
+					respMsg = r.Any()
 				}
 				txResType, txResID, detail := extractAuditMetadata(defaultResType, req.Any(), respMsg)
 				i.enrichAuditDetailWithStore(txCtx, tx, req.Any(), detail)
-				if err := i.audit.RecordWithStore(txCtx, tx, &store.AuditEvent{
+				ev := &store.AuditEvent{
 					Issuer:       principal.Issuer,
 					Subject:      principal.Subject,
 					AuthMethod:   principal.AuthMethod,
@@ -226,22 +262,40 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 					ResourceID:   txResID,
 					Outcome:      "success",
 					Detail:       detail,
-				}); err != nil {
-					txAuditErr = err
+				}
+				if err := PersistAuditEvent(txCtx, tx, ev); err != nil {
 					return err
 				}
-				auditLogged = true
+				attemptResp = r
+				attemptAuditEv = ev
 				return nil
 			})
-			if txErr != nil && !errors.Is(txErr, errCriticalHandlerRollback) {
-				if txAuditErr != nil {
-					return nil, connect.NewError(connect.CodeInternal, txAuditErr)
+			if txErr == nil {
+				if attemptHooks != nil {
+					if hookErr := attemptHooks.RunCommit(); hookErr != nil {
+						return nil, connect.NewError(connect.CodeInternal, hookErr)
+					}
 				}
+				LogAuditEvent(i.audit.logger, attemptAuditEv)
+				return attemptResp, nil
+			}
+			if attemptHooks != nil {
+				attemptHooks.RunRollback()
+			}
+			var hErr *criticalHandlerError
+			if !errors.As(txErr, &hErr) {
+				i.audit.logger.Error("audit_tx_failed",
+					"action", proc,
+					"issuer", principal.Issuer,
+					"subject", principal.Subject,
+					"resource_type", resType,
+					"resource_id", resID,
+					"error", txErr,
+				)
 				return nil, connect.NewError(connect.CodeInternal, txErr)
 			}
-			if auditLogged {
-				return resp, nil
-			}
+			resp = nil
+			callErr = hErr.err
 		} else {
 			resp, callErr = next(ctx, req)
 		}

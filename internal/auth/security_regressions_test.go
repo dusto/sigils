@@ -1,9 +1,11 @@
 package auth_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	pluginv1 "github.com/dusto/sigils/gen/proto/sigils/plugin/v1"
 	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
@@ -547,9 +550,63 @@ func TestSecurityCriticalMutationsRollBackOnAuditFailure(t *testing.T) {
 			},
 		},
 		{
-			name: "RotateMasterKey rolls back cluster key rewrap on audit failure",
+			name: "RotateMasterKey rolls back cluster key rewrap and active key on audit failure",
 			run: func(t *testing.T, env *testEnv) {
-				cResp, err := env.clustCli.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+				keyFilePath := filepath.Join(t.TempDir(), "sigils.key")
+				fileKM, err := sigilscrypto.LoadOrCreateKeyFile(keyFilePath)
+				if err != nil {
+					t.Fatalf("LoadOrCreateKeyFile: %v", err)
+				}
+				initialKeyID := fileKM.KeyID()
+
+				// Build a dedicated server wired to the file-backed LocalKeyManager so we assert
+				// both in-memory KeyID() and persisted keyfile state on rollback AND on commit.
+				rawSt, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "rot-file.db"))
+				if err != nil {
+					t.Fatalf("sqlite.Open: %v", err)
+				}
+				defer func() { _ = rawSt.Close() }()
+				failFlag := false
+				st := &toggleAuditFailStore{Store: rawSt, failAudit: &failFlag}
+
+				adminTok, _, adminHash, _ := auth.GenerateServiceToken()
+				chain, err := auth.NewChain(ctx, st, auth.Config{
+					StaticTokens: []auth.StaticBootstrapToken{{
+						TokenHash: adminHash,
+						Subject:   "admin-user",
+						Roles:     []string{"admin"},
+					}},
+				})
+				if err != nil {
+					t.Fatalf("NewChain: %v", err)
+				}
+				authz, err := auth.NewAuthorizer(st, nil)
+				if err != nil {
+					t.Fatalf("NewAuthorizer: %v", err)
+				}
+				var logBuf bytes.Buffer
+				auditLogger := auth.NewAuditLogger(st, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+				ic, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
+				if err != nil {
+					t.Fatalf("NewConnectInterceptor: %v", err)
+				}
+				svcs := api.NewServices(api.Dependencies{
+					Store:        st,
+					KeyManager:   fileKM,
+					StateManager: state.NewManager(st, fileKM, nil),
+					RenderAccess: api.RenderAccessFromAuthorizer(authz),
+					OpAccess:     api.OpAccessFromAuthorizer(authz),
+					AuthHandler:  api.NewAuthHandler(st),
+					CredHandler:  api.NewCredentialHandler(st, fileKM, nil, authz, nil),
+				})
+				mux := api.NewMux(svcs, connect.WithInterceptors(ic))
+				srv := newH2CTestServer(auth.HTTPContextMiddleware(mux))
+				defer srv.Close()
+
+				clustCli := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL, withBearerClientOpt(adminTok))
+				stateCli := sigilsv1connect.NewStateServiceClient(srv.Client(), srv.URL, withBearerClientOpt(adminTok))
+
+				cResp, err := clustCli.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
 					Name:              "rot-cluster",
 					Endpoint:          "https://rot.k8s.internal:6443",
 					TalosVersion:      "v1.14.9",
@@ -558,22 +615,75 @@ func TestSecurityCriticalMutationsRollBackOnAuditFailure(t *testing.T) {
 				if err != nil {
 					t.Fatalf("CreateCluster: %v", err)
 				}
-				before, err := env.rawStore.GetCluster(ctx, cResp.Msg.GetCluster().GetId())
+				before, err := rawSt.GetCluster(ctx, cResp.Msg.GetCluster().GetId())
 				if err != nil {
 					t.Fatalf("GetCluster before: %v", err)
 				}
 
-				*env.failAudit = true
-				_, err = env.stateCli.RotateMasterKey(ctx, connect.NewRequest(&sigilsv1.RotateMasterKeyRequest{}))
+				logBuf.Reset()
+				failFlag = true
+				_, err = stateCli.RotateMasterKey(ctx, connect.NewRequest(&sigilsv1.RotateMasterKeyRequest{}))
 				if connect.CodeOf(err) != connect.CodeInternal {
 					t.Fatalf("RotateMasterKey code=%v (err=%v), want CodeInternal", connect.CodeOf(err), err)
 				}
-				after, err := env.rawStore.GetCluster(ctx, before.ID)
+
+				// 1. Cluster envelope rolled back.
+				after, err := rawSt.GetCluster(ctx, before.ID)
 				if err != nil {
 					t.Fatalf("GetCluster after: %v", err)
 				}
-				if after.SecretsKeyID != before.SecretsKeyID {
-					t.Fatalf("expected cluster SecretsKeyID %q to roll back, got %q", before.SecretsKeyID, after.SecretsKeyID)
+				if after.SecretsKeyID != initialKeyID {
+					t.Fatalf("expected cluster SecretsKeyID %q to roll back, got %q", initialKeyID, after.SecretsKeyID)
+				}
+				// 2. Active master key in memory did NOT change.
+				if fileKM.KeyID() != initialKeyID {
+					t.Fatalf("expected KeyManager.KeyID() to remain %q after audit rollback, got %q", initialKeyID, fileKM.KeyID())
+				}
+				// 3. Reloaded keyfile from disk still has initialKeyID active and no leaked staged key.
+				reloadedKM, err := sigilscrypto.LoadOrCreateKeyFile(keyFilePath)
+				if err != nil {
+					t.Fatalf("reload keyfile: %v", err)
+				}
+				if reloadedKM.KeyID() != initialKeyID {
+					t.Fatalf("expected reloaded keyfile KeyID()=%q after rollback, got %q", initialKeyID, reloadedKM.KeyID())
+				}
+				// 4. Zero RotateMasterKey audit events persisted AND zero success logs emitted.
+				events, err := rawSt.ListAuditEvents(ctx, store.AuditFilter{
+					Action: sigilsv1connect.StateServiceRotateMasterKeyProcedure,
+					Limit:  10,
+				})
+				if err != nil {
+					t.Fatalf("ListAuditEvents: %v", err)
+				}
+				if len(events) != 0 {
+					t.Fatalf("expected 0 RotateMasterKey audit events after rollback, got %d", len(events))
+				}
+				if strings.Contains(logBuf.String(), `"outcome":"success"`) {
+					t.Fatalf("unexpected success audit log emitted for rolled-back RotateMasterKey:\n%s", logBuf.String())
+				}
+
+				// 5. Re-enabling audit lets RotateMasterKey commit cleanly, activating the new key.
+				failFlag = false
+				rotResp, err := stateCli.RotateMasterKey(ctx, connect.NewRequest(&sigilsv1.RotateMasterKeyRequest{}))
+				if err != nil {
+					t.Fatalf("RotateMasterKey commit: %v", err)
+				}
+				newKeyID := rotResp.Msg.GetNewKeyId()
+				if newKeyID == "" || newKeyID == initialKeyID {
+					t.Fatalf("expected distinct newKeyID, got %q (initial %q)", newKeyID, initialKeyID)
+				}
+				if fileKM.KeyID() != newKeyID {
+					t.Fatalf("expected active KeyID %q after commit, got %q", newKeyID, fileKM.KeyID())
+				}
+				reloadedAfterCommit, err := sigilscrypto.LoadOrCreateKeyFile(keyFilePath)
+				if err != nil {
+					t.Fatalf("reload keyfile after commit: %v", err)
+				}
+				if reloadedAfterCommit.KeyID() != newKeyID {
+					t.Fatalf("expected reloaded keyfile KeyID %q after commit, got %q", newKeyID, reloadedAfterCommit.KeyID())
+				}
+				if !strings.Contains(logBuf.String(), `"outcome":"success"`) {
+					t.Fatalf("expected post-commit success audit log, got:\n%s", logBuf.String())
 				}
 			},
 		},
@@ -1098,5 +1208,272 @@ func TestOperationReadReconciliationMutationsAreAudited(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// retryingTxStore simulates PostgreSQL SERIALIZABLE WithTx retry behavior (SQLSTATE 40001/40P01)
+// around a real SQLite store so we can deterministically test both commit-time conflicts and
+// handler-returned retryable errors.
+type retryingTxStore struct {
+	store.Store
+	commitConflictsRemaining int
+	attempts                 int
+}
+
+func isSimulatedPGConflict(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == "40001" || pgErr.Code == "40P01")
+}
+
+func (s *retryingTxStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
+	for attempt := 0; attempt < 5; attempt++ {
+		s.attempts++
+		var forceConflict bool
+		err := s.Store.WithTx(ctx, func(tx store.Store) error {
+			if err := fn(tx); err != nil {
+				return err
+			}
+			if s.commitConflictsRemaining > 0 {
+				s.commitConflictsRemaining--
+				forceConflict = true
+				return &pgconn.PgError{Code: "40001", Message: "simulated serialization conflict on commit"}
+			}
+			return nil
+		})
+		if err == nil {
+			return nil
+		}
+		if forceConflict || isSimulatedPGConflict(err) {
+			continue
+		}
+		return err
+	}
+	return errors.New("exhausted simulated retries")
+}
+
+type fakeUnaryReq struct {
+	connect.AnyRequest
+	proc   string
+	msg    any
+	header http.Header
+}
+
+func (r *fakeUnaryReq) Any() any            { return r.msg }
+func (r *fakeUnaryReq) Spec() connect.Spec  { return connect.Spec{Procedure: r.proc} }
+func (r *fakeUnaryReq) Header() http.Header { return r.header }
+
+func TestTransactionalAuditRetriesAndPostCommitLogging(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name              string
+		commitConflicts   int
+		handler           func(attempt int, tx store.Store) (connect.AnyResponse, error)
+		wantCode          connect.Code
+		wantAttempts      int
+		wantSuccessLogs   int
+		wantAuditOutcomes []string
+	}{
+		{
+			name:            "attempt 1 commit conflict followed by attempt 2 handler failure preserves error and audits failure without success log",
+			commitConflicts: 1,
+			handler: func(attempt int, _ store.Store) (connect.AnyResponse, error) {
+				if attempt == 1 {
+					return connect.NewResponse(&sigilsv1.UpsertClusterPolicyResponse{
+						Policy: &sigilsv1.ClusterAccessPolicy{Id: "pol-1", Name: "pol-1"},
+					}), nil
+				}
+				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("policy rejected on retry"))
+			},
+			wantCode:          connect.CodeInvalidArgument,
+			wantAttempts:      2,
+			wantSuccessLogs:   0,
+			wantAuditOutcomes: []string{"error"},
+		},
+		{
+			name:            "handler returning retryable PostgreSQL 40001 error unwraps cleanly for WithTx retry and logs success once",
+			commitConflicts: 0,
+			handler: func(attempt int, _ store.Store) (connect.AnyResponse, error) {
+				if attempt == 1 {
+					return nil, connect.NewError(connect.CodeInternal, &pgconn.PgError{Code: "40001", Message: "serialization_failure"})
+				}
+				return connect.NewResponse(&sigilsv1.UpsertClusterPolicyResponse{
+					Policy: &sigilsv1.ClusterAccessPolicy{Id: "pol-2", Name: "pol-2"},
+				}), nil
+			},
+			wantCode:          0,
+			wantAttempts:      2,
+			wantSuccessLogs:   1,
+			wantAuditOutcomes: []string{"success"},
+		},
+		{
+			name:            "commit conflict followed by successful retry emits exactly one post-commit success log",
+			commitConflicts: 1,
+			handler: func(_ int, _ store.Store) (connect.AnyResponse, error) {
+				return connect.NewResponse(&sigilsv1.UpsertClusterPolicyResponse{
+					Policy: &sigilsv1.ClusterAccessPolicy{Id: "pol-3", Name: "pol-3"},
+				}), nil
+			},
+			wantCode:          0,
+			wantAttempts:      2,
+			wantSuccessLogs:   1,
+			wantAuditOutcomes: []string{"success"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rawSt, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "retry.db"))
+			if err != nil {
+				t.Fatalf("sqlite.Open: %v", err)
+			}
+			defer func() { _ = rawSt.Close() }()
+
+			retrySt := &retryingTxStore{
+				Store:                    rawSt,
+				commitConflictsRemaining: tc.commitConflicts,
+			}
+
+			adminTok, _, adminHash, err := auth.GenerateServiceToken()
+			if err != nil {
+				t.Fatalf("GenerateServiceToken: %v", err)
+			}
+			chain, err := auth.NewChain(ctx, retrySt, auth.Config{
+				StaticTokens: []auth.StaticBootstrapToken{{
+					TokenHash: adminHash,
+					Subject:   "admin-user",
+					Roles:     []string{"admin"},
+				}},
+			})
+			if err != nil {
+				t.Fatalf("NewChain: %v", err)
+			}
+			authz, err := auth.NewAuthorizer(retrySt, nil)
+			if err != nil {
+				t.Fatalf("NewAuthorizer: %v", err)
+			}
+			var logBuf bytes.Buffer
+			auditLogger := auth.NewAuditLogger(retrySt, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+			ic, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
+			if err != nil {
+				t.Fatalf("NewConnectInterceptor: %v", err)
+			}
+
+			callCount := 0
+			wrapped := ic.WrapUnary(func(hCtx context.Context, _ connect.AnyRequest) (connect.AnyResponse, error) {
+				callCount++
+				return tc.handler(callCount, store.FromContext(hCtx, retrySt))
+			})
+			hdr := make(http.Header)
+			hdr.Set("Authorization", "Bearer "+adminTok)
+			resp, err := wrapped(ctx, &fakeUnaryReq{
+				proc: sigilsv1connect.AuthServiceUpsertClusterPolicyProcedure,
+				msg: &sigilsv1.UpsertClusterPolicyRequest{
+					Policy: &sigilsv1.ClusterAccessPolicy{Name: "p1"},
+				},
+				header: hdr,
+			})
+
+			if tc.wantCode != 0 {
+				if connect.CodeOf(err) != tc.wantCode {
+					t.Fatalf("code=%v (err=%v, resp=%v), want %v", connect.CodeOf(err), err, resp, tc.wantCode)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if retrySt.attempts != tc.wantAttempts {
+				t.Fatalf("tx attempts=%d, want %d", retrySt.attempts, tc.wantAttempts)
+			}
+
+			successLogs := strings.Count(logBuf.String(), `"outcome":"success"`)
+			if successLogs != tc.wantSuccessLogs {
+				t.Fatalf("success audit log count=%d, want %d\nlogs:\n%s", successLogs, tc.wantSuccessLogs, logBuf.String())
+			}
+
+			events, err := rawSt.ListAuditEvents(ctx, store.AuditFilter{
+				Action: sigilsv1connect.AuthServiceUpsertClusterPolicyProcedure,
+				Limit:  20,
+			})
+			if err != nil {
+				t.Fatalf("ListAuditEvents: %v", err)
+			}
+			var outcomes []string
+			for _, ev := range events {
+				outcomes = append(outcomes, ev.Outcome)
+			}
+			if !slices.Equal(outcomes, tc.wantAuditOutcomes) {
+				t.Fatalf("persisted audit outcomes=%v, want %v", outcomes, tc.wantAuditOutcomes)
+			}
+		})
+	}
+}
+
+func TestRolledBackPolicyUpdateEmitsNoSuccessAuditLog(t *testing.T) {
+	ctx := context.Background()
+	rawSt, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "nolog-rollback.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = rawSt.Close() }()
+
+	failAudit := true
+	st := &toggleAuditFailStore{Store: rawSt, failAudit: &failAudit}
+	adminTok, _, adminHash, _ := auth.GenerateServiceToken()
+	chain, err := auth.NewChain(ctx, st, auth.Config{
+		StaticTokens: []auth.StaticBootstrapToken{{
+			TokenHash: adminHash,
+			Subject:   "admin-user",
+			Roles:     []string{"admin"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewChain: %v", err)
+	}
+	authz, err := auth.NewAuthorizer(st, nil)
+	if err != nil {
+		t.Fatalf("NewAuthorizer: %v", err)
+	}
+	var logBuf bytes.Buffer
+	auditLogger := auth.NewAuditLogger(st, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	ic, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
+	if err != nil {
+		t.Fatalf("NewConnectInterceptor: %v", err)
+	}
+
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	svcs := api.NewServices(api.Dependencies{
+		Store:        st,
+		KeyManager:   km,
+		RenderAccess: api.RenderAccessFromAuthorizer(authz),
+		OpAccess:     api.OpAccessFromAuthorizer(authz),
+		AuthHandler:  api.NewAuthHandler(st),
+		CredHandler:  api.NewCredentialHandler(st, km, nil, authz, nil),
+	})
+	mux := api.NewMux(svcs, connect.WithInterceptors(ic))
+	srv := newH2CTestServer(auth.HTTPContextMiddleware(mux))
+	defer srv.Close()
+
+	authCli := sigilsv1connect.NewAuthServiceClient(srv.Client(), srv.URL, withBearerClientOpt(adminTok))
+	_, err = authCli.UpsertClusterPolicy(ctx, connect.NewRequest(&sigilsv1.UpsertClusterPolicyRequest{
+		Policy: &sigilsv1.ClusterAccessPolicy{
+			Name:             "rolled-back-policy",
+			GroupName:        "devs",
+			ClusterIdPattern: "*",
+			ManagementRoles:  []string{"viewer"},
+		},
+	}))
+	if connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("UpsertClusterPolicy code=%v (err=%v), want CodeInternal", connect.CodeOf(err), err)
+	}
+	if strings.Contains(logBuf.String(), `"outcome":"success"`) {
+		t.Fatalf("expected zero outcome=success logs on rolled-back UpsertClusterPolicy, got:\n%s", logBuf.String())
+	}
+	policies, err := rawSt.ListClusterAccessPolicies(ctx)
+	if err != nil {
+		t.Fatalf("ListClusterAccessPolicies: %v", err)
+	}
+	if len(policies) != 0 {
+		t.Fatalf("expected 0 persisted policies after rollback, got %d", len(policies))
 	}
 }

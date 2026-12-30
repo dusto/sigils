@@ -1572,12 +1572,12 @@ const file_sigils_v1_cluster_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8f\x01\n" +
 	"\x1ePreviewSelectorMatchesResponse\x122\n" +
 	"\amatches\x18\x01 \x03(\v2\x18.sigils.v1.SelectorMatchR\amatches\x129\n" +
-	"\tconflicts\x18\x02 \x03(\v2\x1b.sigils.v1.SelectorConflictR\tconflicts2\xb0\a\n" +
+	"\tconflicts\x18\x02 \x03(\v2\x1b.sigils.v1.SelectorConflictR\tconflicts2\xb2\a\n" +
 	"\x0eClusterService\x12g\n" +
 	"\rCreateCluster\x12\x1f.sigils.v1.CreateClusterRequest\x1a .sigils.v1.CreateClusterResponse\"\x13\x8a\xb5\x18\x0f\n" +
-	"\x02\x01\x02 \x02*\acluster\x12\x90\x01\n" +
-	"\rImportCluster\x12\x1f.sigils.v1.ImportClusterRequest\x1a .sigils.v1.ImportClusterResponse\"<\x8a\xb5\x188\n" +
-	"\x02\x01\x02 \x03*\aclusterJ'Imports cluster secrets.Bundle material\x12a\n" +
+	"\x02\x01\x02 \x02*\acluster\x12\x92\x01\n" +
+	"\rImportCluster\x12\x1f.sigils.v1.ImportClusterRequest\x1a .sigils.v1.ImportClusterResponse\">\x8a\xb5\x18:\n" +
+	"\x02\x01\x02 \x03*\aclusterJ'Imports cluster secrets.Bundle materialP\x01\x12a\n" +
 	"\n" +
 	"GetCluster\x12\x1c.sigils.v1.GetClusterRequest\x1a\x1d.sigils.v1.GetClusterResponse\"\x16\x8a\xb5\x18\x12\n" +
 	"\x03\x01\x02\x03\x18\x01 \x01*\acluster\x12g\n" +

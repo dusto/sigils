@@ -26,6 +26,9 @@ type rpcMethodPolicy struct {
 	condAllowedRoles      map[string]struct{}
 	condAuditPolicy       sigilsv1.AuditPolicy
 	note                  string
+	transactionalAudit    bool
+	txAuditSkipField      protoreflect.FieldDescriptor
+	txAuditInputMsg       protoreflect.MessageDescriptor
 }
 
 type rpcAuthTable struct {
@@ -139,6 +142,34 @@ func parseMethodAuthPolicy(svc protoreflect.ServiceDescriptor, m protoreflect.Me
 		auditPolicy:           auditPolicy,
 		resourceType:          resourceType,
 		note:                  strings.TrimSpace(ext.GetNote()),
+		transactionalAudit:    ext.GetTransactionalAudit(),
+	}
+
+	skipFieldName := strings.TrimSpace(ext.GetTransactionalAuditSkipField())
+	if policy.transactionalAudit {
+		if m.IsStreamingClient() || m.IsStreamingServer() {
+			return nil, fmt.Errorf("RPC %s cannot set transactional_audit on a streaming RPC", proc)
+		}
+		if ext.GetReadOnly() {
+			return nil, fmt.Errorf("RPC %s cannot set transactional_audit on a read_only RPC", proc)
+		}
+		if auditPolicy != sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL {
+			return nil, fmt.Errorf("RPC %s transactional_audit requires AUDIT_POLICY_SECURITY_CRITICAL (got %v)", proc, auditPolicy)
+		}
+		if skipFieldName != "" {
+			inputDesc := m.Input()
+			sfd := inputDesc.Fields().ByName(protoreflect.Name(skipFieldName))
+			if sfd == nil {
+				return nil, fmt.Errorf("RPC %s transactional_audit_skip_field %q not found on request message %s", proc, skipFieldName, inputDesc.FullName())
+			}
+			if sfd.Kind() != protoreflect.BoolKind || sfd.IsList() || sfd.IsMap() {
+				return nil, fmt.Errorf("RPC %s transactional_audit_skip_field %q on %s must be a scalar bool field (got %v)", proc, skipFieldName, inputDesc.FullName(), sfd.Kind())
+			}
+			policy.txAuditSkipField = sfd
+			policy.txAuditInputMsg = inputDesc
+		}
+	} else if skipFieldName != "" {
+		return nil, fmt.Errorf("RPC %s sets transactional_audit_skip_field without transactional_audit=true", proc)
 	}
 
 	condFieldName := strings.TrimSpace(ext.GetConditionalMutationField())
@@ -254,4 +285,22 @@ func isConditionalMutation(policy *rpcMethodPolicy, reqMsg any) bool {
 		return true
 	}
 	return ref.Get(policy.condField).Bool()
+}
+
+// requiresTransactionalAudit reports whether the RPC declares transactional_audit in its
+// sigils.v1.rpc_auth options and is not skipped by transactional_audit_skip_field (S-0012 R1, R4).
+func requiresTransactionalAudit(policy *rpcMethodPolicy, reqMsg any) bool {
+	if policy == nil || !policy.transactionalAudit {
+		return false
+	}
+	if policy.txAuditSkipField == nil {
+		return true
+	}
+	if pm, ok := reqMsg.(proto.Message); ok && pm != nil {
+		ref := pm.ProtoReflect()
+		if ref.IsValid() && ref.Descriptor().FullName() == policy.txAuditInputMsg.FullName() && ref.Get(policy.txAuditSkipField).Bool() {
+			return false
+		}
+	}
+	return true
 }

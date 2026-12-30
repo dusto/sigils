@@ -166,9 +166,19 @@ type RpcAuthOptions struct {
 	ConditionalMutationAuditPolicy AuditPolicy `protobuf:"varint,8,opt,name=conditional_mutation_audit_policy,json=conditionalMutationAuditPolicy,proto3,enum=sigils.v1.AuditPolicy" json:"conditional_mutation_audit_policy,omitempty"`
 	// Optional human-readable note documenting secondary handler-level authorization
 	// guards (e.g., AuthorizeConfigRender, AuthorizeCredentialMint, AuthorizeOperationAccess).
-	Note          string `protobuf:"bytes,9,opt,name=note,proto3" json:"note,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Note string `protobuf:"bytes,9,opt,name=note,proto3" json:"note,omitempty"`
+	// When true (valid only on non-read-only unary RPCs with AUDIT_POLICY_SECURITY_CRITICAL),
+	// the auth interceptor executes the handler and persists its success audit_events record
+	// within the same store transaction so audit persistence failures roll back the mutation
+	// atomically (S-0012 R4).
+	TransactionalAudit bool `protobuf:"varint,10,opt,name=transactional_audit,json=transactionalAudit,proto3" json:"transactional_audit,omitempty"`
+	// Optional proto field name of a scalar boolean field on the unary request message
+	// (e.g., "dry_run" on ImportStateRequest) that, when true, skips the outer audit
+	// transaction because the request commits no database mutations. Valid only when
+	// transactional_audit is true.
+	TransactionalAuditSkipField string `protobuf:"bytes,11,opt,name=transactional_audit_skip_field,json=transactionalAuditSkipField,proto3" json:"transactional_audit_skip_field,omitempty"`
+	unknownFields               protoimpl.UnknownFields
+	sizeCache                   protoimpl.SizeCache
 }
 
 func (x *RpcAuthOptions) Reset() {
@@ -264,6 +274,20 @@ func (x *RpcAuthOptions) GetNote() string {
 	return ""
 }
 
+func (x *RpcAuthOptions) GetTransactionalAudit() bool {
+	if x != nil {
+		return x.TransactionalAudit
+	}
+	return false
+}
+
+func (x *RpcAuthOptions) GetTransactionalAuditSkipField() string {
+	if x != nil {
+		return x.TransactionalAuditSkipField
+	}
+	return ""
+}
+
 var file_sigils_v1_options_proto_extTypes = []protoimpl.ExtensionInfo{
 	{
 		ExtendedType:  (*descriptorpb.MethodOptions)(nil),
@@ -285,7 +309,7 @@ var File_sigils_v1_options_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_options_proto_rawDesc = "" +
 	"\n" +
-	"\x17sigils/v1/options.proto\x12\tsigils.v1\x1a google/protobuf/descriptor.proto\"\x8e\x04\n" +
+	"\x17sigils/v1/options.proto\x12\tsigils.v1\x1a google/protobuf/descriptor.proto\"\x84\x05\n" +
 	"\x0eRpcAuthOptions\x124\n" +
 	"\rallowed_roles\x18\x01 \x03(\x0e2\x0f.sigils.v1.RoleR\fallowedRoles\x126\n" +
 	"\x17allow_any_authenticated\x18\x02 \x01(\bR\x15allowAnyAuthenticated\x12\x1b\n" +
@@ -295,7 +319,10 @@ const file_sigils_v1_options_proto_rawDesc = "" +
 	"\x1aconditional_mutation_field\x18\x06 \x01(\tR\x18conditionalMutationField\x12\\\n" +
 	"\"conditional_mutation_allowed_roles\x18\a \x03(\x0e2\x0f.sigils.v1.RoleR\x1fconditionalMutationAllowedRoles\x12a\n" +
 	"!conditional_mutation_audit_policy\x18\b \x01(\x0e2\x16.sigils.v1.AuditPolicyR\x1econditionalMutationAuditPolicy\x12\x12\n" +
-	"\x04note\x18\t \x01(\tR\x04note*j\n" +
+	"\x04note\x18\t \x01(\tR\x04note\x12/\n" +
+	"\x13transactional_audit\x18\n" +
+	" \x01(\bR\x12transactionalAudit\x12C\n" +
+	"\x1etransactional_audit_skip_field\x18\v \x01(\tR\x1btransactionalAuditSkipField*j\n" +
 	"\x04Role\x12\x14\n" +
 	"\x10ROLE_UNSPECIFIED\x10\x00\x12\x0e\n" +
 	"\n" +

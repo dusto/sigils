@@ -64,6 +64,18 @@ message RpcAuthOptions {
   // Optional human-readable note documenting secondary handler-level authorization
   // guards (e.g., AuthorizeConfigRender, AuthorizeCredentialMint, AuthorizeOperationAccess).
   string note = 9;
+
+  // When true (valid only on non-read-only unary RPCs with AUDIT_POLICY_SECURITY_CRITICAL),
+  // the auth interceptor executes the handler and persists its success audit_events record
+  // within the same store transaction so audit persistence failures roll back the mutation
+  // atomically (S-0012 R4).
+  bool transactional_audit = 10;
+
+  // Optional proto field name of a scalar boolean field on the unary request message
+  // (e.g., "dry_run" on ImportStateRequest) that, when true, skips the outer audit
+  // transaction because the request commits no database mutations. Valid only when
+  // transactional_audit is true.
+  string transactional_audit_skip_field = 11;
 }
 
 extend google.protobuf.MethodOptions {

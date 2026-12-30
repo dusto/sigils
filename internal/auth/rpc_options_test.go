@@ -400,6 +400,93 @@ func TestParseMethodAuthPolicyValidation(t *testing.T) {
 			},
 			wantErrSub: "must be AUDIT_POLICY_ALWAYS or AUDIT_POLICY_SECURITY_CRITICAL",
 		},
+		{
+			name:   "valid transactional_audit with skip field",
+			setExt: true,
+			opts: &sigilsv1.RpcAuthOptions{
+				AllowedRoles:                []sigilsv1.Role{sigilsv1.Role_ROLE_ADMIN},
+				ReadOnly:                    false,
+				AuditPolicy:                 sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL,
+				ResourceType:                "state",
+				TransactionalAudit:          true,
+				TransactionalAuditSkipField: "mutate",
+			},
+		},
+		{
+			name:   "transactional_audit without AUDIT_POLICY_SECURITY_CRITICAL rejected",
+			setExt: true,
+			opts: &sigilsv1.RpcAuthOptions{
+				AllowedRoles:       []sigilsv1.Role{sigilsv1.Role_ROLE_ADMIN},
+				ReadOnly:           false,
+				AuditPolicy:        sigilsv1.AuditPolicy_AUDIT_POLICY_ALWAYS,
+				ResourceType:       "state",
+				TransactionalAudit: true,
+			},
+			wantErrSub: "transactional_audit requires AUDIT_POLICY_SECURITY_CRITICAL",
+		},
+		{
+			name:   "transactional_audit on read_only RPC rejected",
+			setExt: true,
+			opts: &sigilsv1.RpcAuthOptions{
+				AllowedRoles:       []sigilsv1.Role{sigilsv1.Role_ROLE_ADMIN},
+				ReadOnly:           true,
+				AuditPolicy:        sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL,
+				ResourceType:       "state",
+				TransactionalAudit: true,
+			},
+			wantErrSub: "cannot set transactional_audit on a read_only RPC",
+		},
+		{
+			name:         "transactional_audit on streaming RPC rejected",
+			setExt:       true,
+			serverStream: true,
+			opts: &sigilsv1.RpcAuthOptions{
+				AllowedRoles:       []sigilsv1.Role{sigilsv1.Role_ROLE_ADMIN},
+				ReadOnly:           false,
+				AuditPolicy:        sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL,
+				ResourceType:       "state",
+				TransactionalAudit: true,
+			},
+			wantErrSub: "cannot set transactional_audit on a streaming RPC",
+		},
+		{
+			name:   "transactional_audit_skip_field without transactional_audit rejected",
+			setExt: true,
+			opts: &sigilsv1.RpcAuthOptions{
+				AllowedRoles:                []sigilsv1.Role{sigilsv1.Role_ROLE_ADMIN},
+				ReadOnly:                    false,
+				AuditPolicy:                 sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL,
+				ResourceType:                "state",
+				TransactionalAuditSkipField: "mutate",
+			},
+			wantErrSub: "sets transactional_audit_skip_field without transactional_audit=true",
+		},
+		{
+			name:   "transactional_audit_skip_field nonexistent rejected",
+			setExt: true,
+			opts: &sigilsv1.RpcAuthOptions{
+				AllowedRoles:                []sigilsv1.Role{sigilsv1.Role_ROLE_ADMIN},
+				ReadOnly:                    false,
+				AuditPolicy:                 sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL,
+				ResourceType:                "state",
+				TransactionalAudit:          true,
+				TransactionalAuditSkipField: "no_such_field",
+			},
+			wantErrSub: "not found on request message",
+		},
+		{
+			name:   "transactional_audit_skip_field non-bool rejected",
+			setExt: true,
+			opts: &sigilsv1.RpcAuthOptions{
+				AllowedRoles:                []sigilsv1.Role{sigilsv1.Role_ROLE_ADMIN},
+				ReadOnly:                    false,
+				AuditPolicy:                 sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL,
+				ResourceType:                "state",
+				TransactionalAudit:          true,
+				TransactionalAuditSkipField: "label",
+			},
+			wantErrSub: "must be a scalar bool field",
+		},
 	}
 
 	for _, tc := range tests {

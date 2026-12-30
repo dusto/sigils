@@ -79,6 +79,21 @@ type KeyManager interface {
 	RewrapEnvelope(ctx context.Context, env *Envelope) (*Envelope, error)
 }
 
+// StagedKeyRotation holds a freshly generated master key that can re-wrap envelopes without
+// switching the active key until Commit is called, and can be cleanly discarded via Abort.
+type StagedKeyRotation interface {
+	KeyID() string
+	RewrapEnvelope(ctx context.Context, env *Envelope) (*Envelope, error)
+	Commit(ctx context.Context) error
+	Abort(ctx context.Context) error
+}
+
+// StagedKeyRotator is an optional KeyManager extension supporting two-phase master key
+// rotation so database re-wrapping and audit persistence commit before the new key becomes active.
+type StagedKeyRotator interface {
+	StageRotateMasterKey(ctx context.Context) (StagedKeyRotation, error)
+}
+
 type keyFileRecord struct {
 	ActiveKeyID string               `json:"active_key_id"`
 	Keys        map[string]storedKey `json:"keys"`
@@ -256,6 +271,119 @@ func (km *LocalKeyManager) Open(ctx context.Context, env *Envelope) ([]byte, err
 		return nil, fmt.Errorf("decrypt envelope ciphertext: %w", err)
 	}
 	return plaintext, nil
+}
+
+// StageRotateMasterKey generates and durably stages a new ML-KEM-1024 master key without
+// changing activeKeyID until Commit is called. If the caller's database/audit transaction
+// rolls back, Abort removes the staged key from memory and disk while leaving the previous
+// active key intact (S-0002 R2, S-0012 R4).
+func (km *LocalKeyManager) StageRotateMasterKey(_ context.Context) (StagedKeyRotation, error) {
+	dk, err := mlkem.GenerateKey1024()
+	if err != nil {
+		return nil, fmt.Errorf("generate ML-KEM-1024 key: %w", err)
+	}
+	newID := "mlkem1024-" + uuid.NewString()
+	now := time.Now().UTC()
+
+	km.mu.Lock()
+	defer km.mu.Unlock()
+	if km.filePath != "" {
+		// Persist the staged key under Keys while preserving the existing ActiveKeyID so
+		// crash recovery can still decrypt envelopes if the DB commits before Commit() runs.
+		rec := km.buildRecordLocked(km.activeKeyID, map[string]*mlkem.DecapsulationKey1024{newID: dk}, map[string]time.Time{newID: now}, "")
+		if err := km.persistRecordLocked(rec); err != nil {
+			return nil, err
+		}
+	}
+	km.keys[newID] = dk
+	km.createdAt[newID] = now
+	return &localStagedRotation{
+		km:    km,
+		keyID: newID,
+		dk:    dk,
+	}, nil
+}
+
+type localStagedRotation struct {
+	km     *LocalKeyManager
+	keyID  string
+	dk     *mlkem.DecapsulationKey1024
+	mu     sync.Mutex
+	closed bool
+}
+
+func (s *localStagedRotation) KeyID() string { return s.keyID }
+
+func (s *localStagedRotation) RewrapEnvelope(ctx context.Context, env *Envelope) (*Envelope, error) {
+	plaintext, err := s.km.Open(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	defer zeroBytes(plaintext)
+
+	dek := make([]byte, dekSize)
+	if _, err := io.ReadFull(rand.Reader, dek); err != nil {
+		return nil, fmt.Errorf("generate DEK: %w", err)
+	}
+	defer zeroBytes(dek)
+
+	wrappedDEK, err := wrapDEKWithMLKEMPub(s.dk.EncapsulationKey(), s.keyID, dek)
+	if err != nil {
+		return nil, err
+	}
+	return sealWithDEK(s.keyID, wrappedDEK, dek, plaintext)
+}
+
+func (s *localStagedRotation) Commit(_ context.Context) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.mu.Unlock()
+
+	s.km.mu.Lock()
+	defer s.km.mu.Unlock()
+	if _, ok := s.km.keys[s.keyID]; !ok {
+		return fmt.Errorf("%w: staged key %s", ErrUnknownKeyID, s.keyID)
+	}
+	if s.km.filePath != "" {
+		rec := s.km.buildRecordLocked(s.keyID, nil, nil, "")
+		if err := s.km.persistRecordLocked(rec); err != nil {
+			return err
+		}
+	}
+	s.km.activeKeyID = s.keyID
+	return nil
+}
+
+func (s *localStagedRotation) Abort(_ context.Context) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.mu.Unlock()
+
+	s.km.mu.Lock()
+	defer s.km.mu.Unlock()
+	if s.km.activeKeyID == s.keyID {
+		return nil
+	}
+	if _, ok := s.km.keys[s.keyID]; !ok {
+		return nil
+	}
+	if s.km.filePath != "" {
+		rec := s.km.buildRecordLocked(s.km.activeKeyID, nil, nil, s.keyID)
+		if err := s.km.persistRecordLocked(rec); err != nil {
+			return err
+		}
+	}
+	delete(s.km.keys, s.keyID)
+	delete(s.km.createdAt, s.keyID)
+	return nil
 }
 
 // RotateMasterKey generates a new ML-KEM-1024 master key, persists the updated keyfile if configured,

@@ -383,13 +383,66 @@ func (m *Manager) Import(ctx context.Context, snapshotBytes []byte, checksum str
 }
 
 // RotateMasterKey generates a new active KeyManager key and re-wraps all cluster secrets bundles transactionally (S-0002 R2).
+// When KeyManager implements StagedKeyRotator, key activation is deferred until the governing store
+// transaction commits and aborted cleanly on rollback or retry (S-0012 R4).
 func (m *Manager) RotateMasterKey(ctx context.Context) (string, int, error) {
+	if rotator, ok := m.km.(sigilscrypto.StagedKeyRotator); ok {
+		staged, err := rotator.StageRotateMasterKey(ctx)
+		if err != nil {
+			return "", 0, err
+		}
+		count := 0
+		err = store.FromContext(ctx, m.store).WithTx(ctx, func(tx store.Store) error {
+			count = 0
+			clusters, err := tx.ListClusters(ctx)
+			if err != nil {
+				return err
+			}
+			for _, c := range clusters {
+				env, err := sigilscrypto.UnmarshalEnvelope(c.SecretsBundleEnc)
+				if err != nil {
+					return err
+				}
+				rewrapped, err := staged.RewrapEnvelope(ctx, env)
+				if err != nil {
+					return fmt.Errorf("rewrap cluster %q: %w", c.Name, err)
+				}
+				encBytes, err := rewrapped.Marshal()
+				if err != nil {
+					return err
+				}
+				c.SecretsBundleEnc = encBytes
+				c.SecretsNonce = rewrapped.Nonce
+				c.SecretsKeyID = rewrapped.KeyID
+				if err := tx.UpdateCluster(ctx, c); err != nil {
+					return err
+				}
+				count++
+			}
+			return nil
+		})
+		if err != nil {
+			_ = staged.Abort(ctx)
+			return "", 0, err
+		}
+		if !store.RegisterTxHooks(ctx,
+			func() error { return staged.Commit(ctx) },
+			func() { _ = staged.Abort(ctx) },
+		) {
+			if err := staged.Commit(ctx); err != nil {
+				return "", 0, err
+			}
+		}
+		return staged.KeyID(), count, nil
+	}
+
 	newKeyID, err := m.km.RotateMasterKey(ctx)
 	if err != nil {
 		return "", 0, err
 	}
 	count := 0
 	err = store.FromContext(ctx, m.store).WithTx(ctx, func(tx store.Store) error {
+		count = 0
 		clusters, err := tx.ListClusters(ctx)
 		if err != nil {
 			return err

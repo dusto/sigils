@@ -165,6 +165,7 @@ service ClusterService {
       audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
       resource_type: "cluster"
       note: "Imports cluster secrets.Bundle material"
+      transactional_audit: true
     };
   }
   rpc GetCluster(GetClusterRequest) returns (GetClusterResponse) {

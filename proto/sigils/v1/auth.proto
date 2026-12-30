@@ -134,6 +134,7 @@ service AuthService {
       read_only: false
       audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
       resource_type: "service_token"
+      transactional_audit: true
     };
   }
   rpc ListServiceTokens(ListServiceTokensRequest) returns (ListServiceTokensResponse) {
@@ -150,6 +151,7 @@ service AuthService {
       read_only: false
       audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
       resource_type: "service_token"
+      transactional_audit: true
     };
   }
   rpc UpsertClusterPolicy(UpsertClusterPolicyRequest) returns (UpsertClusterPolicyResponse) {
@@ -158,6 +160,7 @@ service AuthService {
       read_only: false
       audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
       resource_type: "cluster_access_policy"
+      transactional_audit: true
     };
   }
   rpc ListClusterPolicies(ListClusterPoliciesRequest) returns (ListClusterPoliciesResponse) {
@@ -174,6 +177,7 @@ service AuthService {
       read_only: false
       audit_policy: AUDIT_POLICY_SECURITY_CRITICAL
       resource_type: "cluster_access_policy"
+      transactional_audit: true
     };
   }
   rpc ListAuditEvents(ListAuditEventsRequest) returns (ListAuditEventsResponse) {
