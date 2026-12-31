@@ -1018,6 +1018,12 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 						case "SUCCEEDED":
 							m.SyncStatus = "in_sync"
 							m.ApplyingOwner = ""
+							// The executor rendered and applied this hash from current state, so it is
+							// the desired hash; otherwise in_sync would pair with a stale desired hash
+							// (e.g. after label edits) until the next reconcile sweep.
+							if h := req.Msg.GetAppliedConfigHash(); h != "" {
+								m.DesiredConfigHash = h
+							}
 						case "FAILED":
 							m.SyncStatus = "apply_failed"
 							m.ApplyingOwner = ""

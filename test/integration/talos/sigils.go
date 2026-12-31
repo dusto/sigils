@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -249,21 +250,35 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 // WaitOperation polls OperationsService.GetOperation until op reaches a terminal status.
 func (s *Sigils) WaitOperation(ctx context.Context, t testing.TB, opID string, timeout time.Duration) *sigilsv1.Operation {
 	t.Helper()
+	op, err := s.AwaitOperation(ctx, opID, timeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return op
+}
+
+// AwaitOperation is the goroutine-safe form of WaitOperation: it returns an error instead of
+// failing the test, so it can be used from errgroup workers.
+func (s *Sigils) AwaitOperation(ctx context.Context, opID string, timeout time.Duration) (*sigilsv1.Operation, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		resp, err := s.Operations.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: opID}))
 		if err != nil {
-			t.Fatalf("GetOperation(%s): %v", opID, err)
+			return nil, fmt.Errorf("GetOperation(%s): %w", opID, err)
 		}
 		op := resp.Msg.GetOperation()
 		switch op.GetStatus() {
 		case "SUCCEEDED", "FAILED", "CANCELLED":
-			return op
+			return op, nil
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("operation %s (%s) still %s after %s: %s", opID, op.GetKind(), op.GetStatus(), timeout, op.GetProgressJson())
+			return nil, fmt.Errorf("operation %s (%s) still %s after %s: %s", opID, op.GetKind(), op.GetStatus(), timeout, op.GetProgressJson())
 		}
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 }
 

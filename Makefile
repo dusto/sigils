@@ -9,7 +9,7 @@ LDFLAGS := -s -w \
 	-X 'github.com/dusto/sigils/internal/version.GIT_BRANCH=$(GIT_REF)' \
 	-X 'github.com/dusto/sigils/internal/version.GIT_BUILD=$(GIT_BUILD)'
 
-.PHONY: build build-linux build-darwin generate test check build-docker test-integration-smoke
+.PHONY: build build-linux build-darwin generate test check build-docker test-integration-smoke test-integration-multi test-integration-ha
 
 build: build-linux
 
@@ -33,6 +33,14 @@ INTEGRATION_GO_TEST := CGO_ENABLED=0 go test -tags integration -count=1 -timeout
 
 test-integration-smoke:
 	SIGILS_IT_CP_COUNT=1 SIGILS_IT_WORKER_COUNT=0 $(INTEGRATION_GO_TEST) -run 'TestSingleNode' ./test/integration/talos/
+
+# 1 control plane + 2 workers: enricher chain, selectors, ReconcileCluster + WatchOperation.
+test-integration-multi:
+	SIGILS_IT_CP_COUNT=1 SIGILS_IT_WORKER_COUNT=2 $(INTEGRATION_GO_TEST) -run 'TestMultiNode' ./test/integration/talos/
+
+# 3 control planes + 1 worker: adds the etcd quorum guard, pause, and EtcdLeave checks.
+test-integration-ha:
+	SIGILS_IT_CP_COUNT=3 SIGILS_IT_WORKER_COUNT=1 $(INTEGRATION_GO_TEST) -run 'TestMultiNode' ./test/integration/talos/
 
 check:
 	scripts/gen-adr-index.sh docs/adr --check

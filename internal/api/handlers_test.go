@@ -2078,3 +2078,111 @@ func TestOperationsDispatchCapturesExecutorAndIdentityAtomicallyAcrossReload(t *
 		})
 	}
 }
+
+func TestSucceededApplyReportRecordsAppliedHashAsDesired(t *testing.T) {
+	ctx := context.Background()
+	const staleDesired = "sha384:stale"
+	tests := []struct {
+		name        string
+		dryRun      bool
+		appliedHash string
+		wantApplied string
+		wantDesired string
+		wantSync    string
+	}{
+		{
+			name:        "applied hash replaces stale desired hash",
+			appliedHash: "sha384:fresh",
+			wantApplied: "sha384:fresh",
+			wantDesired: "sha384:fresh",
+			wantSync:    "in_sync",
+		},
+		{
+			name:        "success without applied hash keeps desired hash",
+			wantApplied: "",
+			wantDesired: staleDesired,
+			wantSync:    "in_sync",
+		},
+		{
+			name:        "dry run never records applied or desired hash",
+			dryRun:      true,
+			appliedHash: "sha384:fresh",
+			wantApplied: "",
+			wantDesired: staleDesired,
+			wantSync:    "out_of_sync",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &spyExecutor{status: "RUNNING"}
+			st, _, srv, svcs := newTestControlPlane(t, exec)
+			svcs.Operations.SetRemoteExecutor(true)
+			clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+			machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+			ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+			if _, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+				Name:              "desired-hash",
+				Endpoint:          "https://desired-hash.internal:6443",
+				TalosVersion:      "v1.14.9",
+				KubernetesVersion: "v1.33.0",
+				WorkerSelector:    map[string]string{"env": "desired"},
+			})); err != nil {
+				t.Fatalf("CreateCluster: %v", err)
+			}
+			mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+				Name:              "desired-w1",
+				ManagementAddress: "10.9.2.1",
+				ManualLabels:      map[string]string{"env": "desired"},
+			}))
+			if err != nil {
+				t.Fatalf("CreateMachine: %v", err)
+			}
+			mID := mResp.Msg.GetMachine().GetId()
+			m, err := st.GetMachine(ctx, mID)
+			if err != nil {
+				t.Fatalf("GetMachine: %v", err)
+			}
+			m.DesiredConfigHash = staleDesired
+			m.SyncStatus = "out_of_sync"
+			if err := st.UpdateMachine(ctx, m); err != nil {
+				t.Fatalf("UpdateMachine: %v", err)
+			}
+
+			// ReconcileCluster dispatches without re-rendering each machine, so the persisted
+			// desired hash is whatever the last render recorded.
+			cl, err := clusters.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Name: "desired-hash"}))
+			if err != nil {
+				t.Fatalf("GetCluster: %v", err)
+			}
+			apply, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+				ClusterId: cl.Msg.GetCluster().GetId(),
+				ApplyMode: "NO_REBOOT",
+				DryRun:    tc.dryRun,
+			}))
+			if err != nil {
+				t.Fatalf("ReconcileCluster: %v", err)
+			}
+			if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+				OperationId:       apply.Msg.GetOperation().GetId(),
+				MachineId:         mID,
+				Status:            "SUCCEEDED",
+				Step:              "apply_config",
+				AppliedConfigHash: tc.appliedHash,
+			})); err != nil {
+				t.Fatalf("ReportOperationProgress: %v", err)
+			}
+
+			after, err := st.GetMachine(ctx, mID)
+			if err != nil {
+				t.Fatalf("GetMachine: %v", err)
+			}
+			if after.AppliedConfigHash != tc.wantApplied || after.DesiredConfigHash != tc.wantDesired {
+				t.Fatalf("hashes: applied=%q desired=%q, want applied=%q desired=%q", after.AppliedConfigHash, after.DesiredConfigHash, tc.wantApplied, tc.wantDesired)
+			}
+			if tc.wantSync != "" && after.SyncStatus != tc.wantSync {
+				t.Fatalf("sync_status = %q, want %q", after.SyncStatus, tc.wantSync)
+			}
+		})
+	}
+}

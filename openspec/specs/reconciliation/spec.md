@@ -13,6 +13,10 @@ operate without an external orchestrator.
 - **WHEN** `ApplyMachineConfig` is invoked with `insecure_maintenance_mode = true` against a node booted in Talos Maintenance Mode
 - **THEN** the local executor connects outbound to `management_address:50000`, pushes the rendered multi-doc config, and updates `applied_config_hash` and `sync_status = "in_sync"`
 
+#### Scenario: Successful apply records the applied hash as desired
+- **WHEN** an executor reports a non-dry-run per-machine `SUCCEEDED` with `applied_config_hash` (for example from `ReconcileCluster` after label edits)
+- **THEN** the machine's `desired_config_hash` is set to the same hash, so `in_sync` never pairs with a stale desired hash; dry runs record neither hash
+
 #### Scenario: In-place MoveMachine without compute reprovisioning
 - **WHEN** `MoveMachine` targets an unlocked `managed_by = "sigils"` machine
 - **THEN** the executor drains the node, leaves etcd if control plane, issues Talos `Reset` into Maintenance Mode, updates cluster membership, and applies the destination cluster's config outbound
