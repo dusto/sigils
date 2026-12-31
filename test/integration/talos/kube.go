@@ -88,9 +88,11 @@ func NewKubeClient(kubeconfigYAML []byte) (*KubeClient, error) {
 
 // KubeNode is the subset of v1.Node the tests assert on.
 type KubeNode struct {
-	Name   string
-	Labels map[string]string
-	Ready  bool
+	Name           string
+	Labels         map[string]string
+	Annotations    map[string]string
+	Ready          bool
+	KubeletVersion string
 }
 
 // ListNodes lists v1.Node objects.
@@ -111,10 +113,14 @@ func (k *KubeClient) ListNodes(ctx context.Context) ([]KubeNode, error) {
 	var list struct {
 		Items []struct {
 			Metadata struct {
-				Name   string            `json:"name"`
-				Labels map[string]string `json:"labels"`
+				Name        string            `json:"name"`
+				Labels      map[string]string `json:"labels"`
+				Annotations map[string]string `json:"annotations"`
 			} `json:"metadata"`
 			Status struct {
+				NodeInfo struct {
+					KubeletVersion string `json:"kubeletVersion"`
+				} `json:"nodeInfo"`
 				Conditions []struct {
 					Type   string `json:"type"`
 					Status string `json:"status"`
@@ -127,7 +133,12 @@ func (k *KubeClient) ListNodes(ctx context.Context) ([]KubeNode, error) {
 	}
 	out := make([]KubeNode, 0, len(list.Items))
 	for _, it := range list.Items {
-		n := KubeNode{Name: it.Metadata.Name, Labels: it.Metadata.Labels}
+		n := KubeNode{
+			Name:           it.Metadata.Name,
+			Labels:         it.Metadata.Labels,
+			Annotations:    it.Metadata.Annotations,
+			KubeletVersion: it.Status.NodeInfo.KubeletVersion,
+		}
 		for _, c := range it.Status.Conditions {
 			if c.Type == "Ready" && c.Status == "True" {
 				n.Ready = true

@@ -64,43 +64,57 @@ func ContainerRecord(e *Env, n *Node, topologyPath string, facts map[string]any)
 
 // ContainerCompatPatch is bound by label_selector (sigils.io/runtime=container) rather than being
 // hardcoded in Sigils core, keeping core provider-agnostic (S-0004 R1). It targets the Talos v1.14+
-// multi-doc Kubernetes config: kubelet settings live in KubeletConfig and apiserver SANs in
-// KubeAPIServerConfig (setting the legacy v1alpha1 .machine.kubelet fails render validation).
+// multi-doc Kubernetes config: kubelet settings live in KubeletConfig (setting the legacy v1alpha1
+// .machine.kubelet fails render validation).
 //
 // failSwapOn=false lets kubelet start on hosts with swap (Linux laptops, WSL2, Docker Desktop VMs).
 // In portmap mode host-side clients dial 127.0.0.1:<mapped-port>, so 127.0.0.1 must be in the apid
-// and kube-apiserver certificate SANs.
+// certificate SANs (all nodes) and the kube-apiserver SANs (ContainerAPIServerCompatPatch).
 func ContainerCompatPatch(mode string) string {
 	var b strings.Builder
 	if mode == NetworkModePortmap {
 		b.WriteString("machine:\n  certSANs:\n    - 127.0.0.1\n---\n")
-		b.WriteString("apiVersion: v1alpha1\nkind: KubeAPIServerConfig\ncertExtraSANs:\n  - 127.0.0.1\n---\n")
 	}
 	b.WriteString("apiVersion: v1alpha1\nkind: KubeletConfig\nconfig:\n  failSwapOn: false\n")
 	return b.String()
 }
 
-// BindContainerCompatPatch creates the container-compat patch with a global label_selector binding.
+// ContainerAPIServerCompatPatch adds 127.0.0.1 to the kube-apiserver SANs in portmap mode. Talos only
+// allows KubeAPIServerConfig on control planes, so it is bound with target_role=controlplane.
+const ContainerAPIServerCompatPatch = "apiVersion: v1alpha1\nkind: KubeAPIServerConfig\ncertExtraSANs:\n  - 127.0.0.1\n"
+
+// BindContainerCompatPatch creates the container-compat patch(es) with global label_selector bindings.
 func BindContainerCompatPatch(ctx context.Context, t testing.TB, s *Sigils, mode string) {
 	t.Helper()
-	p, err := s.Patches.CreatePatch(ctx, connect.NewRequest(&sigilsv1.CreatePatchRequest{
-		Name:        "00-container-compat",
-		Description: "Talos PLATFORM=container host compatibility (swap, loopback SANs in portmap mode)",
-		Format:      "strategic",
-		RenderMode:  "static",
-		Stage:       "all",
-		Content:     ContainerCompatPatch(mode),
-	}))
-	if err != nil {
-		t.Fatalf("CreatePatch container-compat: %v", err)
+	patches := []struct{ name, description, content, role string }{
+		{"00-container-compat", "Talos PLATFORM=container host compatibility (swap, loopback apid SAN in portmap mode)", ContainerCompatPatch(mode), ""},
 	}
-	if _, err := s.Patches.CreatePatchBinding(ctx, connect.NewRequest(&sigilsv1.CreatePatchBindingRequest{
-		PatchId:   p.Msg.GetPatch().GetId(),
-		ScopeKind: "label_selector",
-		Selector:  map[string]string{RuntimeLabel: RuntimeValue},
-		Priority:  1,
-	})); err != nil {
-		t.Fatalf("CreatePatchBinding container-compat: %v", err)
+	if mode == NetworkModePortmap {
+		patches = append(patches, struct{ name, description, content, role string }{
+			"01-container-compat-apiserver", "Loopback kube-apiserver SAN for portmap mode", ContainerAPIServerCompatPatch, "controlplane",
+		})
+	}
+	for _, cp := range patches {
+		p, err := s.Patches.CreatePatch(ctx, connect.NewRequest(&sigilsv1.CreatePatchRequest{
+			Name:        cp.name,
+			Description: cp.description,
+			Format:      "strategic",
+			RenderMode:  "static",
+			Stage:       "all",
+			Content:     cp.content,
+		}))
+		if err != nil {
+			t.Fatalf("CreatePatch %s: %v", cp.name, err)
+		}
+		if _, err := s.Patches.CreatePatchBinding(ctx, connect.NewRequest(&sigilsv1.CreatePatchBindingRequest{
+			PatchId:    p.Msg.GetPatch().GetId(),
+			ScopeKind:  "label_selector",
+			Selector:   map[string]string{RuntimeLabel: RuntimeValue},
+			TargetRole: cp.role,
+			Priority:   1,
+		})); err != nil {
+			t.Fatalf("CreatePatchBinding %s: %v", cp.name, err)
+		}
 	}
 }
 
@@ -125,7 +139,8 @@ func (s *Sigils) MintKube(ctx context.Context, t testing.TB, clusterID string, g
 	resp, err := s.Credentials.MintKubeconfig(ctx, connect.NewRequest(&sigilsv1.MintKubeconfigRequest{
 		ClusterId: clusterID,
 		Groups:    groups,
-		Ttl:       durationpb.New(15 * time.Minute),
+		// Admin max is 1h; live waits (bootstrap + several Ready/label waits) can exceed 15m.
+		Ttl: durationpb.New(time.Hour),
 	}))
 	if err != nil {
 		t.Fatalf("MintKubeconfig(%v): %v", groups, err)
@@ -211,7 +226,7 @@ func retryableBootstrapErr(msg string) bool {
 	if strings.Contains(msg, "already") {
 		return false
 	}
-	for _, s := range []string{"unavailable", "not ready", "connection refused", "deadline exceeded", "etcd", "preparing", "eof"} {
+	for _, s := range []string{"unavailable", "not ready", "connection refused", "deadline exceeded", "etcd", "preparing", "eof", "not available yet"} {
 		if strings.Contains(msg, s) {
 			return true
 		}
@@ -288,23 +303,35 @@ func WaitReadyNodes(ctx context.Context, t testing.TB, kube *KubeClient, names [
 // KubeNodeConfig labels asynchronously after registration). A wanted value of "" asserts absence.
 func WaitNodeLabels(ctx context.Context, t testing.TB, kube *KubeClient, want map[string]map[string]string, timeout time.Duration) []KubeNode {
 	t.Helper()
+	return waitNodeMeta(ctx, t, kube, "label", func(n KubeNode) map[string]string { return n.Labels }, want, timeout)
+}
+
+// WaitNodeAnnotations is WaitNodeLabels for v1.Node annotations (KubeNodeConfig.annotations).
+func WaitNodeAnnotations(ctx context.Context, t testing.TB, kube *KubeClient, want map[string]map[string]string, timeout time.Duration) []KubeNode {
+	t.Helper()
+	return waitNodeMeta(ctx, t, kube, "annotation", func(n KubeNode) map[string]string { return n.Annotations }, want, timeout)
+}
+
+func waitNodeMeta(ctx context.Context, t testing.TB, kube *KubeClient, what string, field func(KubeNode) map[string]string, want map[string]map[string]string, timeout time.Duration) []KubeNode {
+	t.Helper()
 	nodes, err := kube.WaitNodes(ctx, timeout, func(ns []KubeNode) error {
 		byName := map[string]KubeNode{}
 		for _, n := range ns {
 			byName[n.Name] = n
 		}
-		for name, labels := range want {
+		for name, kv := range want {
 			n, ok := byName[name]
 			if !ok {
 				return fmt.Errorf("node %s not registered", name)
 			}
-			for k, v := range labels {
-				got, present := n.Labels[k]
+			got := field(n)
+			for k, v := range kv {
+				g, present := got[k]
 				if v == "" && present {
-					return fmt.Errorf("node %s must not carry label %s (=%q)", name, k, got)
+					return fmt.Errorf("node %s must not carry %s %s (=%q)", name, what, k, g)
 				}
-				if v != "" && got != v {
-					return fmt.Errorf("node %s label %s = %q, want %q (labels=%v)", name, k, got, v, n.Labels)
+				if v != "" && g != v {
+					return fmt.Errorf("node %s %s %s = %q, want %q (%ss=%v)", name, what, k, g, v, what, got)
 				}
 			}
 		}

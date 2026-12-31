@@ -12,7 +12,18 @@ Design and slice plan: [`openspec/changes/live-talos-integration-tests/`](../../
 make test-integration-smoke      # 1 control plane: Maintenance Mode -> enrich -> apply -> bootstrap -> Day-2
 make test-integration-multi      # 1 CP + 2 workers: webhook -> static enricher chain, selectors, ReconcileCluster
 make test-integration-ha         # 3 CP + 1 worker: multi + etcd quorum guard (pause / unpause / EtcdLeave)
+make test-integration-scenarios  # topology/pool/label precedence, multi-cluster isolation + state migrate, USERDATA + Boot HTTP
+make test-integration-k8s-upgrade  # opt-in live UpgradeKubernetes (v1.37.0 -> v1.37.1 by default; bridge mode)
 ```
+
+| Test | Nodes | Covers |
+|------|-------|--------|
+| `TestSingleNodeMaintenanceBootstrapAndDay2` | 1 CP | Maintenance Mode, enrich + CEL, apply, bootstrap, minted credentials + RBAC, Day-2 `auto_no_reboot`, CLI |
+| `TestMultiNodeEnrichmentChainAndReconcile` | `CP_COUNT` + `WORKER_COUNT` | webhook → static enricher chain, selectors, `ReconcileCluster` + `WatchOperation`, etcd quorum guard (≥ 3 CP) |
+| `TestTopologyPatchMatrixAndLabelPrecedence` | 1 CP + 2 W | `site / cab-pair / cabinet`, `include_descendants`, templates, Stage 4 < 6a < 6b, 5-tier labels, secondary links |
+| `TestMultiClusterIsolationAndStateMigration` | 2 × 1 CP | isolated bundles, Stage 5 selector scoping, overlap rejection, `state migrate` with zero drift |
+| `TestStagedUserDataAndBootHTTPProvisioning` | 1 CP + 2 W | Stage-1 `USERDATA` + `auto_post_bootstrap`, Boot HTTP `503 Retry-After` → `200` |
+| `TestKubernetesUpgradeLive` (opt-in) | 1 CP | `UpgradeKubernetes` end to end, convergence without reboot |
 
 `SIGILS_IT_CP_COUNT` / `SIGILS_IT_WORKER_COUNT` resize `TestMultiNode*` directly (HA checks run whenever there are
 at least 3 control planes).
@@ -48,6 +59,12 @@ CGO_ENABLED=0 go test -tags integration -count=1 -timeout 45m -v -run TestSingle
 |------|---------|------|-------|--------|
 | Linux (Fedora, cgroup v2) | docker 29 rootful | `bridge` | 2 multi (1 CP + 2 W) | pass, ~107s (nodes Ready 1.5–2m after bootstrap; CP ~750 MiB, workers ~250 MiB) |
 | Linux (Fedora, cgroup v2) | docker 29 rootful | `bridge` | 2 HA (3 CP + 1 W) | pass, ~80s (CPs 560–730 MiB, worker ~300 MiB) |
+| Linux (Fedora, cgroup v2) | docker 29 rootful | `portmap` (forced) | 2 multi (1 CP + 2 W) | pass, ~107s |
+| Linux (Fedora, cgroup v2) | docker 29 rootful | `bridge` / `portmap` | 3 topology matrix (1 CP + 2 W) | pass, ~107–140s (CP ~700 MiB, workers 300–430 MiB) |
+| Linux (Fedora, cgroup v2) | docker 29 rootful | `bridge` | 3 isolation + migrate (2 × 1 CP) | pass, ~105–127s; SQLite → SQLite and SQLite → PostgreSQL 17 |
+| Linux (Fedora, cgroup v2) | docker 29 rootful | `bridge` / `portmap` | 3 USERDATA + Boot HTTP (1 CP + 2 W) | pass, ~136s |
+| Linux (Fedora, cgroup v2) | docker 29 rootful | `bridge` | 3 K8s upgrade (opt-in, 1 CP) | pass, ~281s (`v1.37.0 → v1.37.1` took ~3m) |
+| Linux (Fedora, cgroup v2) | docker 29 rootful | `bridge` | 1 smoke, `SIGILS_IT_STORE=postgres` | pass, ~109s |
 
 ## Knobs
 
@@ -61,6 +78,8 @@ CGO_ENABLED=0 go test -tags integration -count=1 -timeout 45m -v -run TestSingle
 | `SIGILS_IT_STORE` | `sqlite` | `sqlite` or `postgres` (uses `SIGILS_TEST_POSTGRES_DSN`; tables are **truncated**, so use a dedicated database) |
 | `SIGILS_IT_KEEP_ON_FAIL` | unset | `1` keeps containers and the network after a failure for debugging |
 | `SIGILS_IT_INCLUDE_K8S_UPGRADE` | unset | `1` enables the slow live `UpgradeKubernetes` test |
+| `SIGILS_IT_K8S_UPGRADE_FROM` / `_TO` | `1.37.0` / Talos default (`1.37.1`) | Kubernetes versions for the upgrade test |
+| `SIGILS_TEST_POSTGRES_DSN` (with `SIGILS_IT_STORE=sqlite`) | unset | Migration test imports into this PostgreSQL database (truncated) instead of a second SQLite |
 
 ## Debugging
 
