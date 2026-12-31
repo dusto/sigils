@@ -97,11 +97,11 @@ type ServerConfigFile struct {
 // BuildEnricherRouter constructs an EnricherRouter from declarative server enricher configs
 // (built-in static_file/http_webhook/dns, remote grpc, and Unix-socket subprocess plugins — S-0008 R1, R2).
 func BuildEnricherRouter(ctx context.Context, st store.Store, cel *inventory.CELEngine, cfgs []EnricherConfig) (*inventory.EnricherRouter, func() error, error) {
-	return buildEnricherRouterWithFiles(ctx, st, cel, cfgs, nil)
+	return buildEnricherRouterWithFiles(ctx, ctx, st, cel, cfgs, nil)
 }
 
-func buildEnricherRouterWithFiles(ctx context.Context, st store.Store, cel *inventory.CELEngine, cfgs []EnricherConfig, preRead map[string][]byte) (*inventory.EnricherRouter, func() error, error) {
-	enrichers, cleanup, err := buildEnrichersWithFiles(ctx, ctx, cfgs, preRead)
+func buildEnricherRouterWithFiles(lifeCtx, startupCtx context.Context, st store.Store, cel *inventory.CELEngine, cfgs []EnricherConfig, preRead map[string][]byte) (*inventory.EnricherRouter, func() error, error) {
+	enrichers, cleanup, err := buildEnrichersWithFiles(lifeCtx, startupCtx, cfgs, preRead)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -489,9 +489,17 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			}
 			auditLogger := auth.NewAuditLogger(st, logger)
 
-			enricherRouter, cleanupEnrichers, err := buildEnricherRouterWithFiles(ctx, st, celEng, fileCfg.Enrichers, initialWatchedFiles)
+			// Keep startup-created subprocess enrichers alive across SIGTERM / ShutdownDelay / request drain,
+			// matching reloaded subprocess enrichers; only their initial startup wait uses the signal ctx.
+			subprocLifeCtx, cancelSubprocLife := context.WithCancel(context.Background())
+			enricherRouter, rawCleanupEnrichers, err := buildEnricherRouterWithFiles(subprocLifeCtx, ctx, st, celEng, fileCfg.Enrichers, initialWatchedFiles)
 			if err != nil {
+				cancelSubprocLife()
 				return fmt.Errorf("init enrichers: %w", err)
+			}
+			cleanupEnrichers := func() error {
+				cancelSubprocLife()
+				return rawCleanupEnrichers()
 			}
 
 			stateMgr := state.NewManager(st, km, nil)
@@ -677,6 +685,8 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 					CredHandler:         credHandler,
 					EnricherRouter:      enricherRouter,
 					CleanupEnrichers:    cleanupEnrichers,
+					SubprocLifeCtx:      subprocLifeCtx,
+					SubprocLifeCancel:   cancelSubprocLife,
 					OpsHandler:          svcs.Operations,
 					BootHandler:         srv.BootHandler(),
 					ReconcileUpdates:    reconcileUpdates,

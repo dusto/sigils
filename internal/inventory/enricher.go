@@ -223,7 +223,8 @@ func (r *EnricherRouter) pruneRetired() {
 }
 
 // Close cancels any remaining in-flight enrichments, retires active and superseded generations,
-// and ensures all cleanup callbacks complete within a bounded wait.
+// and bounds total shutdown waiting by closeTimeout (returning context.DeadlineExceeded if
+// an enrichment or cleanup callback exceeds the close budget).
 func (r *EnricherRouter) Close() error {
 	if r.closeCancel != nil {
 		r.closeCancel()
@@ -245,29 +246,35 @@ func (r *EnricherRouter) Close() error {
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	timedOut := false
 
+	for _, g := range gens {
+		if g != nil {
+			g.retire(nil)
+		}
+	}
+
+	timedOut := false
 	var err error
 	for _, g := range gens {
 		if g == nil {
 			continue
 		}
-		g.retire(nil)
 		if timedOut {
 			g.forceCleanup(nil)
-			<-g.doneCh
-		} else {
-			select {
-			case <-g.doneCh:
-			case <-timer.C:
-				timedOut = true
-				g.forceCleanup(nil)
-				<-g.doneCh
-			}
+			continue
 		}
-		g.mu.Lock()
-		err = errors.Join(err, g.cleanErr)
-		g.mu.Unlock()
+		select {
+		case <-g.doneCh:
+			g.mu.Lock()
+			err = errors.Join(err, g.cleanErr)
+			g.mu.Unlock()
+		case <-timer.C:
+			timedOut = true
+			g.forceCleanup(nil)
+		}
+	}
+	if timedOut {
+		err = errors.Join(err, fmt.Errorf("enricher router close timed out after %s: %w", timeout, context.DeadlineExceeded))
 	}
 	return err
 }

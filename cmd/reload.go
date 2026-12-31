@@ -132,6 +132,8 @@ type reloadControllerConfig struct {
 	CredHandler         *api.CredentialHandler
 	EnricherRouter      *inventory.EnricherRouter
 	CleanupEnrichers    func() error
+	SubprocLifeCtx      context.Context
+	SubprocLifeCancel   context.CancelFunc
 	OpsHandler          *api.OperationsHandler
 	BootHandler         *boothttp.Handler
 	ReconcileUpdates    chan local.ReconcileSettings
@@ -176,7 +178,10 @@ func newReloadController(cfg reloadControllerConfig) *reloadController {
 	if cfg.Debounce <= 0 {
 		cfg.Debounce = defaultReloadDebounce
 	}
-	subprocCtx, subprocCancel := context.WithCancel(context.Background())
+	subprocCtx, subprocCancel := cfg.SubprocLifeCtx, cfg.SubprocLifeCancel
+	if subprocCtx == nil || subprocCancel == nil {
+		subprocCtx, subprocCancel = context.WithCancel(context.Background())
+	}
 	rc := &reloadController{
 		cfg:                cfg,
 		subprocCtx:         subprocCtx,

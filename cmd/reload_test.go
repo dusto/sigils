@@ -1448,3 +1448,62 @@ func TestFSNotifyReRegistersReplacedWatchedDirectoryWithPollingDisabled(t *testi
 		t.Fatalf("reloadController.Run did not exit on cancel")
 	}
 }
+
+func TestStartupSubprocessEnricherSurvivesSIGTERMUntilDrainFinishes(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	st, err := sqlite.Open(context.Background(), filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	celEng, _ := inventory.NewCELEngine()
+
+	m := &store.Machine{Name: "drain-node"}
+	if err := st.CreateMachine(context.Background(), m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	// Simulate cmd/server.go: signalCtx cancels on SIGTERM, while subprocLifeCtx lives until post-drain cleanup.
+	signalCtx, cancelSignal := context.WithCancel(context.Background())
+	defer cancelSignal()
+	subprocLifeCtx, cancelSubprocLife := context.WithCancel(context.Background())
+	defer cancelSubprocLife()
+
+	router, rawCleanup, err := buildEnricherRouterWithFiles(subprocLifeCtx, signalCtx, st, celEng, []EnricherConfig{{
+		Name:   "startup-subproc",
+		Type:   "subprocess",
+		Binary: exe,
+		Args:   []string{"-test.run=^TestHelperCmdSubprocessEnricher$", "--"},
+		Env:    []string{"SIGILS_TEST_CMD_SUBPROCESS_ENRICHER=startup-v1"},
+	}}, nil)
+	if err != nil {
+		t.Fatalf("buildEnricherRouterWithFiles: %v", err)
+	}
+	defer func() {
+		cancelSubprocLife()
+		_ = rawCleanup()
+	}()
+
+	// Cancel signalCtx (simulating SIGTERM during --shutdown-delay / in-flight RPC drain).
+	cancelSignal()
+	time.Sleep(100 * time.Millisecond)
+
+	// Startup-created subprocess MUST remain alive to serve draining requests.
+	res, err := router.EnrichMachine(context.Background(), m.ID, false)
+	if err != nil {
+		t.Fatalf("EnrichMachine during SIGTERM drain failed (startup subprocess killed prematurely?): %v", err)
+	}
+	if got := res.Machine.AutoLabels["enricher_version"]; got != "startup-v1" {
+		t.Fatalf("expected enricher_version=startup-v1 during drain, got %q", got)
+	}
+
+	// Post-drain cleanup MUST terminate the subprocess cleanly.
+	cancelSubprocLife()
+	if err := rawCleanup(); err != nil {
+		t.Fatalf("post-drain cleanup failed: %v", err)
+	}
+}

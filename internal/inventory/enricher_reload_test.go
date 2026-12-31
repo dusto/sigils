@@ -2,6 +2,7 @@ package inventory_test
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -231,14 +232,14 @@ func TestEnricherRouterCloseCancelsAndBoundsHungEnricher(t *testing.T) {
 		router := inventory.NewEnricherRouter(st, celEng)
 		router.SetCloseTimeout(100 * time.Millisecond)
 
-		var cleaned atomic.Bool
+		cleanDone := make(chan struct{})
 		e := &uncooperativeEnricher{
 			startedCh: make(chan struct{}),
 			unblockCh: make(chan struct{}),
 		}
 		defer close(e.unblockCh)
 		router.ReplaceEnrichers([]inventory.Enricher{e}, func() error {
-			cleaned.Store(true)
+			close(cleanDone)
 			return nil
 		})
 
@@ -248,14 +249,53 @@ func TestEnricherRouterCloseCancelsAndBoundsHungEnricher(t *testing.T) {
 		<-e.startedCh
 
 		start := time.Now()
-		if err := router.Close(); err != nil {
-			t.Fatalf("router.Close: %v", err)
+		err = router.Close()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded when uncooperative enricher outlives close timeout, got %v", err)
 		}
 		if elapsed := time.Since(start); elapsed > time.Second {
 			t.Fatalf("router.Close did not bound wait on uncooperative enricher (%s)", elapsed)
 		}
-		if !cleaned.Load() {
+		select {
+		case <-cleanDone:
+		case <-time.After(time.Second):
 			t.Fatalf("expected forced cleanup to run after close timeout")
+		}
+	})
+
+	t.Run("returns timeout error when cleanup callback exceeds close timeout", func(t *testing.T) {
+		st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+		if err != nil {
+			t.Fatalf("sqlite.Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		celEng, _ := inventory.NewCELEngine()
+
+		router := inventory.NewEnricherRouter(st, celEng)
+		router.SetCloseTimeout(25 * time.Millisecond)
+
+		cleanupStarted := make(chan struct{})
+		releaseCleanup := make(chan struct{})
+		defer close(releaseCleanup)
+		router.ReplaceEnrichers([]inventory.Enricher{&blockingEnricher{name: "e1", labelVal: "v1"}}, func() error {
+			close(cleanupStarted)
+			<-releaseCleanup
+			return nil
+		})
+
+		start := time.Now()
+		err = router.Close()
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded when cleanup callback blocks past close timeout, got %v", err)
+		}
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("router.Close blocked past close timeout (%s) waiting on slow cleanup callback", elapsed)
+		}
+		select {
+		case <-cleanupStarted:
+		case <-time.After(time.Second):
+			t.Fatalf("expected cleanup callback to have started")
 		}
 	})
 }
