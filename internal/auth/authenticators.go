@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -192,12 +193,30 @@ func isTrustedProxyPeer(ctx context.Context, trustedProxies []string) bool {
 type chainState struct {
 	authenticators []Authenticator
 	mtlsCfg        MTLSConfig
+	staticPolicies []store.ClusterAccessPolicy
+}
+
+// PreparedChain holds a validated, immutable authentication-and-policy snapshot ready to be
+// atomically published into a Chain without torn reads between authenticators and RBAC policies (S-0013 R3).
+type PreparedChain struct {
+	state *chainState
+}
+
+// PrepareChain validates and compiles authenticators together with declarative static RBAC policies
+// into a single immutable snapshot that can be published via Chain.ApplyPrepared.
+func PrepareChain(ctx context.Context, s store.Store, cfg Config) (*PreparedChain, error) {
+	st, err := buildChainState(ctx, s, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedChain{state: st}, nil
 }
 
 // Chain executes configured authenticators in operator-defined order (default: service_token -> jwt -> mtls)
-// and supports lock-free atomic hot-reload via Reload (S-0009 R1, S-0013 R3).
+// and supports lock-free atomic hot-reload of authenticators and matched static RBAC policies (S-0009 R1, S-0013 R3).
 type Chain struct {
-	state atomic.Pointer[chainState]
+	writeMu sync.Mutex
+	state   atomic.Pointer[chainState]
 }
 
 // NewChain constructs or handles NewChain.
@@ -211,15 +230,49 @@ func NewChain(ctx context.Context, s store.Store, cfg Config) (*Chain, error) {
 	return chain, nil
 }
 
-// Reload validates and compiles a replacement authenticator chain and atomically swaps it in.
-// On error, the previously active chain remains in effect (S-0013 R3).
+// ApplyPrepared atomically swaps a previously prepared authenticator-and-policy snapshot into the live Chain.
+func (c *Chain) ApplyPrepared(p *PreparedChain) {
+	if c == nil || p == nil || p.state == nil {
+		return
+	}
+	c.writeMu.Lock()
+	c.state.Store(p.state)
+	c.writeMu.Unlock()
+}
+
+// Reload validates and compiles a replacement authenticator chain (and its declarative policies)
+// and atomically swaps it in. On error, the previously active chain remains in effect (S-0013 R3).
 func (c *Chain) Reload(ctx context.Context, s store.Store, cfg Config) error {
-	st, err := buildChainState(ctx, s, cfg)
+	prepared, err := PrepareChain(ctx, s, cfg)
 	if err != nil {
 		return err
 	}
-	c.state.Store(st)
+	c.ApplyPrepared(prepared)
 	return nil
+}
+
+func (c *Chain) snapshot() *chainState {
+	if c == nil {
+		return nil
+	}
+	return c.state.Load()
+}
+
+func (c *Chain) setStaticPolicies(policies []store.ClusterAccessPolicy) {
+	if c == nil {
+		return
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	cur := c.state.Load()
+	next := &chainState{
+		staticPolicies: append([]store.ClusterAccessPolicy(nil), policies...),
+	}
+	if cur != nil {
+		next.authenticators = cur.authenticators
+		next.mtlsCfg = cur.mtlsCfg
+	}
+	c.state.Store(next)
 }
 
 func buildChainState(ctx context.Context, s store.Store, cfg Config) (*chainState, error) {
@@ -236,7 +289,10 @@ func buildChainState(ctx context.Context, s store.Store, cfg Config) (*chainStat
 	if len(order) == 0 {
 		order = []string{"service_token", "jwt", "mtls"}
 	}
-	st := &chainState{mtlsCfg: cfg.MTLS}
+	st := &chainState{
+		mtlsCfg:        cfg.MTLS,
+		staticPolicies: append([]store.ClusterAccessPolicy(nil), cfg.Policies...),
+	}
 	for _, name := range order {
 		if a, ok := byName[name]; ok {
 			st.authenticators = append(st.authenticators, a)
@@ -255,9 +311,7 @@ func (j *jwtAdapter) Authenticate(ctx context.Context, hdr http.Header) (*Princi
 	return j.ja.Authenticate(ctx, hdr)
 }
 
-// Authenticate runs each configured authenticator in order and returns the first verified Principal.
-func (c *Chain) Authenticate(ctx context.Context, hdr http.Header) (*Principal, error) {
-	st := c.state.Load()
+func authenticateWithState(ctx context.Context, st *chainState, hdr http.Header) (*Principal, error) {
 	if st == nil {
 		return nil, ErrUnauthenticated
 	}
@@ -276,4 +330,9 @@ func (c *Chain) Authenticate(ctx context.Context, hdr http.Header) (*Principal, 
 		return nil, fmt.Errorf("%w: %w", ErrUnauthenticated, lastErr)
 	}
 	return nil, ErrUnauthenticated
+}
+
+// Authenticate runs each configured authenticator in order and returns the first verified Principal.
+func (c *Chain) Authenticate(ctx context.Context, hdr http.Header) (*Principal, error) {
+	return authenticateWithState(ctx, c.snapshot(), hdr)
 }

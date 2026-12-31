@@ -15,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -960,4 +962,171 @@ func TestCallbackAuthorizationSingleConnPoolDoesNotStall(t *testing.T) {
 		}
 		runSingleConnCallbackAuthTest(t, pgStore)
 	})
+}
+
+func TestAtomicAuthAndPolicySnapshotAcrossReload(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "atomic-auth.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pubDER, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
+
+	// Config V1: maps claim "v1_groups" and grants admin ONLY to "role-a".
+	// Config V2: maps claim "v2_groups" and grants admin ONLY to "role-b".
+	// A token with v1_groups=["role-b"] and v2_groups=["role-a"] MUST be denied under
+	// BOTH V1 and V2; only a torn auth/policy read could ever falsely grant admin!
+	cfgV1 := auth.Config{
+		JWTIssuers: []auth.JWTIssuerConfig{{
+			Name:         "internal",
+			Mode:         auth.JWTModeStaticKeys,
+			Issuer:       "https://issuer.local",
+			PublicKeyPEM: pubPEM,
+			AllowedAlgs:  []string{"ES384"},
+			GroupsClaim:  "v1_groups",
+		}},
+		Policies: []store.ClusterAccessPolicy{{
+			Name:            "v1-admin",
+			Issuer:          "https://issuer.local",
+			GroupName:       "role-a",
+			ManagementRoles: []string{"admin"},
+		}},
+	}
+	cfgV2 := auth.Config{
+		JWTIssuers: []auth.JWTIssuerConfig{{
+			Name:         "internal",
+			Mode:         auth.JWTModeStaticKeys,
+			Issuer:       "https://issuer.local",
+			PublicKeyPEM: pubPEM,
+			AllowedAlgs:  []string{"ES384"},
+			GroupsClaim:  "v2_groups",
+		}},
+		Policies: []store.ClusterAccessPolicy{{
+			Name:            "v2-admin",
+			Issuer:          "https://issuer.local",
+			GroupName:       "role-b",
+			ManagementRoles: []string{"admin"},
+		}},
+	}
+
+	chain, err := auth.NewChain(ctx, st, cfgV1)
+	if err != nil {
+		t.Fatalf("NewChain: %v", err)
+	}
+	authz, err := auth.NewAuthorizer(st, cfgV1.Policies)
+	if err != nil {
+		t.Fatalf("NewAuthorizer: %v", err)
+	}
+	authz.BindChain(chain)
+
+	prepV1, err := auth.PrepareChain(ctx, st, cfgV1)
+	if err != nil {
+		t.Fatalf("PrepareChain V1: %v", err)
+	}
+	prepV2, err := auth.PrepareChain(ctx, st, cfgV2)
+	if err != nil {
+		t.Fatalf("PrepareChain V2: %v", err)
+	}
+
+	auditLogger := auth.NewAuditLogger(st, nil)
+	interceptor, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
+	if err != nil {
+		t.Fatalf("NewConnectInterceptor: %v", err)
+	}
+	svcs := api.NewServices(api.Dependencies{
+		Store:        st,
+		KeyManager:   km,
+		RenderAccess: api.RenderAccessFromAuthorizer(authz),
+		OpAccess:     api.OpAccessFromAuthorizer(authz),
+		AuthHandler:  api.NewAuthHandler(st),
+	})
+	srv := httptest.NewServer(auth.HTTPContextMiddleware(api.NewMux(svcs, connect.WithInterceptors(interceptor))))
+	defer srv.Close()
+
+	// Cross-claim token: denied under V1 AND denied under V2.
+	crossJWT := signTestJWT(t, key, "k1", map[string]any{
+		"iss":       "https://issuer.local",
+		"sub":       "mallory",
+		"v1_groups": []string{"role-b"},
+		"v2_groups": []string{"role-a"},
+		"iat":       time.Now().Add(-time.Minute).Unix(),
+		"exp":       time.Now().Add(time.Hour).Unix(),
+	})
+	// Legitimate admin token: authorized under V1 AND authorized under V2.
+	legitJWT := signTestJWT(t, key, "k1", map[string]any{
+		"iss":       "https://issuer.local",
+		"sub":       "alice",
+		"v1_groups": []string{"role-a"},
+		"v2_groups": []string{"role-b"},
+		"iat":       time.Now().Add(-time.Minute).Unix(),
+		"exp":       time.Now().Add(time.Hour).Unix(),
+	})
+
+	clusterClient := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+	authClient := sigilsv1connect.NewAuthServiceClient(srv.Client(), srv.URL)
+
+	var (
+		stopReload  atomic.Bool
+		falseGrants atomic.Int32
+		legitDenies atomic.Int32
+		wg          sync.WaitGroup
+	)
+
+	// Rapidly flip between V1 and V2 while concurrent RPCs authenticate and authorize.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; !stopReload.Load(); i++ {
+			if i%2 == 0 {
+				chain.ApplyPrepared(prepV2)
+			} else {
+				chain.ApplyPrepared(prepV1)
+			}
+		}
+	}()
+
+	const workers = 6
+	const iters = 25
+	var reqWG sync.WaitGroup
+	for w := range workers {
+		reqWG.Add(1)
+		go func(worker int) {
+			defer reqWG.Done()
+			for j := range iters {
+				if worker%2 == 0 {
+					req := connect.NewRequest(&sigilsv1.DeleteClusterRequest{Id: "nonexistent"})
+					req.Header().Set("Authorization", "Bearer "+crossJWT)
+					_, err := clusterClient.DeleteCluster(ctx, req)
+					if connect.CodeOf(err) != connect.CodePermissionDenied {
+						falseGrants.Add(1)
+					}
+				} else {
+					req := connect.NewRequest(&sigilsv1.ListAuditEventsRequest{Limit: 1})
+					req.Header().Set("Authorization", "Bearer "+legitJWT)
+					if _, err := authClient.ListAuditEvents(ctx, req); err != nil {
+						legitDenies.Add(1)
+					}
+				}
+				_ = j
+			}
+		}(w)
+	}
+	reqWG.Wait()
+	stopReload.Store(true)
+	wg.Wait()
+
+	if got := falseGrants.Load(); got != 0 {
+		t.Fatalf("torn auth/policy snapshot granted unauthorized access %d times", got)
+	}
+	if got := legitDenies.Load(); got != 0 {
+		t.Fatalf("torn auth/policy snapshot denied legitimate admin %d times", got)
+	}
 }

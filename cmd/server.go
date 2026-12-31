@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -95,14 +97,56 @@ type ServerConfigFile struct {
 // BuildEnricherRouter constructs an EnricherRouter from declarative server enricher configs
 // (built-in static_file/http_webhook/dns, remote grpc, and Unix-socket subprocess plugins — S-0008 R1, R2).
 func BuildEnricherRouter(ctx context.Context, st store.Store, cel *inventory.CELEngine, cfgs []EnricherConfig) (*inventory.EnricherRouter, func() error, error) {
-	enrichers, cleanup, err := buildEnrichers(ctx, ctx, cfgs)
+	return buildEnricherRouterWithFiles(ctx, st, cel, cfgs, nil)
+}
+
+func buildEnricherRouterWithFiles(ctx context.Context, st store.Store, cel *inventory.CELEngine, cfgs []EnricherConfig, preRead map[string][]byte) (*inventory.EnricherRouter, func() error, error) {
+	enrichers, cleanup, err := buildEnrichersWithFiles(ctx, ctx, cfgs, preRead)
 	if err != nil {
 		return nil, nil, err
 	}
-	return inventory.NewEnricherRouter(st, cel, enrichers...), cleanup, nil
+	router := inventory.NewEnricherRouter(st, cel)
+	router.ReplaceEnrichers(enrichers, cleanup)
+	return router, router.Close, nil
 }
 
-func buildEnrichers(lifeCtx, startupCtx context.Context, cfgs []EnricherConfig) ([]inventory.Enricher, func() error, error) {
+func readPreReadOrFile(path string, preRead map[string][]byte) ([]byte, error) {
+	p := strings.TrimSpace(path)
+	if raw, ok := preRead[p]; ok {
+		return raw, nil
+	}
+	return os.ReadFile(p)
+}
+
+func materializeAuthConfig(cfg auth.Config, preRead map[string][]byte) (auth.Config, error) {
+	if len(preRead) == 0 || len(cfg.JWTIssuers) == 0 {
+		return cfg, nil
+	}
+	out := cfg
+	out.JWTIssuers = append([]auth.JWTIssuerConfig(nil), cfg.JWTIssuers...)
+	for i := range out.JWTIssuers {
+		iss := &out.JWTIssuers[i]
+		if p := strings.TrimSpace(iss.PublicKeyFile); p != "" && len(iss.PublicKeyPEM) == 0 {
+			if raw, ok := preRead[p]; ok {
+				if len(bytes.TrimSpace(raw)) == 0 {
+					return auth.Config{}, fmt.Errorf("init JWT issuer %q: read public_key_file %s: file is empty", iss.Issuer, p)
+				}
+				iss.PublicKeyPEM = raw
+			}
+		}
+		if p := strings.TrimSpace(iss.JWKSFile); p != "" && len(iss.JWKSBytes) == 0 {
+			if raw, ok := preRead[p]; ok {
+				if len(bytes.TrimSpace(raw)) == 0 {
+					return auth.Config{}, fmt.Errorf("init JWT issuer %q: read jwks_file %s: file is empty", iss.Issuer, p)
+				}
+				iss.JWKSBytes = raw
+			}
+		}
+	}
+	return out, nil
+}
+
+func buildEnrichersWithFiles(lifeCtx, startupCtx context.Context, cfgs []EnricherConfig, preRead map[string][]byte) ([]inventory.Enricher, func() error, error) {
 	var (
 		enrichers []inventory.Enricher
 		subprocs  []*plugin.SubprocessPlugin
@@ -144,10 +188,43 @@ func buildEnrichers(lifeCtx, startupCtx context.Context, cfgs []EnricherConfig) 
 			var tlsOpts *sigilscrypto.TLSOptions
 			if cfg.CAFile != "" || cfg.CertFile != "" || cfg.KeyFile != "" || cfg.PQCOnly {
 				tlsOpts = &sigilscrypto.TLSOptions{
-					RootCAFile: cfg.CAFile,
-					CertFile:   cfg.CertFile,
-					KeyFile:    cfg.KeyFile,
-					PQCOnly:    cfg.PQCOnly,
+					PQCOnly: cfg.PQCOnly,
+				}
+				if strings.TrimSpace(cfg.CAFile) != "" {
+					caBytes, err := readPreReadOrFile(cfg.CAFile, preRead)
+					if err != nil {
+						_ = cleanup()
+						return nil, nil, fmt.Errorf("enricher %q (grpc): read ca_file %s: %w", name, cfg.CAFile, err)
+					}
+					if len(bytes.TrimSpace(caBytes)) == 0 {
+						_ = cleanup()
+						return nil, nil, fmt.Errorf("enricher %q (grpc): read ca_file %s: file is empty", name, cfg.CAFile)
+					}
+					tlsOpts.RootCAPEM = caBytes
+				}
+				hasCert := strings.TrimSpace(cfg.CertFile) != ""
+				hasKey := strings.TrimSpace(cfg.KeyFile) != ""
+				if hasCert != hasKey {
+					_ = cleanup()
+					return nil, nil, fmt.Errorf("enricher %q (grpc): both cert_file and key_file must be provided", name)
+				}
+				if hasCert {
+					certBytes, err := readPreReadOrFile(cfg.CertFile, preRead)
+					if err != nil {
+						_ = cleanup()
+						return nil, nil, fmt.Errorf("enricher %q (grpc): read cert_file %s: %w", name, cfg.CertFile, err)
+					}
+					keyBytes, err := readPreReadOrFile(cfg.KeyFile, preRead)
+					if err != nil {
+						_ = cleanup()
+						return nil, nil, fmt.Errorf("enricher %q (grpc): read key_file %s: %w", name, cfg.KeyFile, err)
+					}
+					pair, err := tls.X509KeyPair(certBytes, keyBytes)
+					if err != nil {
+						_ = cleanup()
+						return nil, nil, fmt.Errorf("enricher %q (grpc): load client TLS keypair: %w", name, err)
+					}
+					tlsOpts.Certificates = []tls.Certificate{pair}
 				}
 			}
 			re, err := plugin.NewRemoteEnricher(plugin.ClientConfig{
@@ -271,18 +348,26 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			tlsClientCA, tlsClientCAPinned := resolveFlagOrEnvPinned(cmd, "tls-client-ca", tlsClientCA, "SIGILS_TLS_CLIENT_CA")
 
 			var (
-				fileCfg    ServerConfigFile
-				fileCfgRaw []byte
+				fileCfg             ServerConfigFile
+				fileCfgRaw          []byte
+				initialWatchedFiles map[string][]byte
 			)
 			if configFile != "" {
-				raw, err := os.ReadFile(configFile)
+				configPath := strings.TrimSpace(configFile)
+				raw, err := os.ReadFile(configPath)
 				if err != nil {
-					return fmt.Errorf("read server config %s: %w", configFile, err)
+					return fmt.Errorf("read server config %s: %w", configPath, err)
 				}
 				if err := yaml.Unmarshal(raw, &fileCfg); err != nil {
-					return fmt.Errorf("parse server config %s: %w", configFile, err)
+					return fmt.Errorf("parse server config %s: %w", configPath, err)
 				}
 				fileCfgRaw = raw
+				_, initialWatchedFiles, err = computeFilesFingerprint(configWatchedFiles(configPath, fileCfg), map[string][]byte{
+					configPath: raw,
+				})
+				if err != nil {
+					return fmt.Errorf("read server config watched files: %w", err)
+				}
 			}
 
 			var bootstrapTokens []auth.StaticBootstrapToken
@@ -332,6 +417,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				flagReconcileInterval:    reconcileInterval,
 				bootCIDRsOverride:        bootCIDRs,
 				bootAutoDiscoverOverride: bootAutoDiscover,
+				bootListenPin:            bootHTTPListen != "",
 				tlsCertPin:               tlsCertPinned,
 				flagTLSCert:              tlsCert,
 				tlsKeyPin:                tlsKeyPinned,
@@ -403,7 +489,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			}
 			auditLogger := auth.NewAuditLogger(st, logger)
 
-			enricherRouter, cleanupEnrichers, err := BuildEnricherRouter(ctx, st, celEng, fileCfg.Enrichers)
+			enricherRouter, cleanupEnrichers, err := buildEnricherRouterWithFiles(ctx, st, celEng, fileCfg.Enrichers, initialWatchedFiles)
 			if err != nil {
 				return fmt.Errorf("init enrichers: %w", err)
 			}
@@ -507,11 +593,17 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			}
 
 			// Always install authentication, RBAC, and fail-closed audit interceptors (S-0009 R1..R3).
-			chain, err := auth.NewChain(ctx, st, fileCfg.Auth)
+			startupAuthCfg, err := materializeAuthConfig(fileCfg.Auth, initialWatchedFiles)
 			if err != nil {
 				_ = cleanupEnrichers()
 				return fmt.Errorf("init auth chain: %w", err)
 			}
+			chain, err := auth.NewChain(ctx, st, startupAuthCfg)
+			if err != nil {
+				_ = cleanupEnrichers()
+				return fmt.Errorf("init auth chain: %w", err)
+			}
+			authz.BindChain(chain)
 			interceptor, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
 			if err != nil {
 				_ = cleanupEnrichers()
@@ -569,28 +661,29 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 
 			if configFile != "" || tlsReloader != nil {
 				reloadCtrl = newReloadController(reloadControllerConfig{
-					ConfigFile:         configFile,
-					InitialCfg:         fileCfg,
-					InitialConfigRaw:   fileCfgRaw,
-					BootstrapTokens:    bootstrapTokens,
-					Overrides:          overrides,
-					ActiveExecutorMode: mode,
-					BootEnabled:        bootEnabled,
-					BootListen:         bootAddr,
-					Store:              st,
-					CELEngine:          celEng,
-					Chain:              chain,
-					Authorizer:         authz,
-					CredHandler:        credHandler,
-					EnricherRouter:     enricherRouter,
-					CleanupEnrichers:   cleanupEnrichers,
-					OpsHandler:         svcs.Operations,
-					BootHandler:        srv.BootHandler(),
-					ReconcileUpdates:   reconcileUpdates,
-					TLSReloader:        srv.TLSReloader(),
-					ReloadInterval:     effectiveReloadInterval,
-					Logger:             logger,
-					Registry:           registry,
+					ConfigFile:          configFile,
+					InitialCfg:          fileCfg,
+					InitialConfigRaw:    fileCfgRaw,
+					InitialWatchedFiles: initialWatchedFiles,
+					BootstrapTokens:     bootstrapTokens,
+					Overrides:           overrides,
+					ActiveExecutorMode:  mode,
+					BootEnabled:         bootEnabled,
+					BootListen:          bootAddr,
+					Store:               st,
+					CELEngine:           celEng,
+					Chain:               chain,
+					Authorizer:          authz,
+					CredHandler:         credHandler,
+					EnricherRouter:      enricherRouter,
+					CleanupEnrichers:    cleanupEnrichers,
+					OpsHandler:          svcs.Operations,
+					BootHandler:         srv.BootHandler(),
+					ReconcileUpdates:    reconcileUpdates,
+					TLSReloader:         srv.TLSReloader(),
+					ReloadInterval:      effectiveReloadInterval,
+					Logger:              logger,
+					Registry:            registry,
 				})
 				defer func() { _ = reloadCtrl.Close() }()
 			} else {

@@ -400,9 +400,15 @@ boot_http:
 
 	// Set ReloadInterval=0 so ONLY fsnotify events trigger automatic reloads (proving fsnotify works!).
 	rc := newReloadController(reloadControllerConfig{
-		ConfigFile:         cfgPath,
-		InitialCfg:         initCfg,
-		BootstrapTokens:    bootstrapTokens,
+		ConfigFile:      cfgPath,
+		InitialCfg:      initCfg,
+		BootstrapTokens: bootstrapTokens,
+		Overrides: reloadCLIOverrides{
+			tlsCertPin:  true,
+			flagTLSCert: filepath.Join(tlsDir, "tls.crt"),
+			tlsKeyPin:   true,
+			flagTLSKey:  filepath.Join(tlsDir, "tls.key"),
+		},
 		ActiveExecutorMode: "local",
 		BootEnabled:        true,
 		BootListen:         ":8888",
@@ -881,5 +887,367 @@ func TestReloadConfigFingerprintsParsedBytesNotRereadFile(t *testing.T) {
 	bootHandler.ServeHTTP(rec3, req3)
 	if rec3.Code != http.StatusBadRequest {
 		t.Fatalf("expected v3 token to be active after second reload, got %d", rec3.Code)
+	}
+}
+
+func TestReloadConfigDisablingBootHTTPPreservesActiveGuards(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	talosEng := talos.NewEngine(st, km)
+
+	bootHandler, err := boothttp.NewHandler(st, talosEng, boothttp.Options{
+		Enabled:           true,
+		CIDRAllowlist:     []string{"10.0.0.0/8"},
+		ProvisioningToken: "secret-v1",
+	})
+	if err != nil {
+		t.Fatalf("boothttp.NewHandler: %v", err)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "server.yaml")
+	yamlV1 := "boot_http:\n  enabled: true\n  listen: \":8888\"\n  cidr_allowlist: [\"10.0.0.0/8\"]\n  provisioning_token: secret-v1\nreconcile:\n  disabled: false\n"
+	_ = os.WriteFile(cfgPath, []byte(yamlV1), 0o600)
+
+	var initCfg ServerConfigFile
+	initCfg.BootHTTP.Enabled = true
+	initCfg.BootHTTP.Listen = ":8888"
+	initCfg.BootHTTP.CIDRAllowlist = []string{"10.0.0.0/8"}
+	initCfg.BootHTTP.ProvisioningToken = "secret-v1"
+
+	rc := newReloadController(reloadControllerConfig{
+		ConfigFile:       cfgPath,
+		InitialCfg:       initCfg,
+		InitialConfigRaw: []byte(yamlV1),
+		BootEnabled:      true,
+		BootListen:       ":8888",
+		Store:            st,
+		BootHandler:      bootHandler,
+	})
+	defer func() { _ = rc.Close() }()
+
+	// Remove the entire boot_http section (disabling it in YAML while the listener stays open until restart).
+	yamlV2 := "reconcile:\n  disabled: true\n"
+	_ = os.WriteFile(cfgPath, []byte(yamlV2), 0o600)
+	if reloaded, err := rc.ReloadConfig(ctx, false); err != nil || !reloaded {
+		t.Fatalf("ReloadConfig removing boot_http: reloaded=%v err=%v", reloaded, err)
+	}
+
+	assertGuardsIntact := func(stage string) {
+		t.Helper()
+		// Disallowed CIDR MUST still receive 403.
+		reqBadIP := httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
+		reqBadIP.RemoteAddr = "192.168.1.5:1234"
+		reqBadIP.Header.Set("X-Sigils-Provisioning-Token", "secret-v1")
+		recBadIP := httptest.NewRecorder()
+		bootHandler.ServeHTTP(recBadIP, reqBadIP)
+		if recBadIP.Code != http.StatusForbidden {
+			t.Fatalf("%s: expected disallowed CIDR to stay blocked (403), got %d", stage, recBadIP.Code)
+		}
+		// Missing token on allowed CIDR MUST still receive 401.
+		reqNoTok := httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
+		reqNoTok.RemoteAddr = "10.0.0.5:1234"
+		recNoTok := httptest.NewRecorder()
+		bootHandler.ServeHTTP(recNoTok, reqNoTok)
+		if recNoTok.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: expected missing provisioning token to stay rejected (401), got %d", stage, recNoTok.Code)
+		}
+	}
+	assertGuardsIntact("after first reload disabling boot_http")
+
+	// Perform a second reload while boot_http remains removed; guards MUST STILL stay intact!
+	yamlV3 := "reconcile:\n  disabled: false\n"
+	_ = os.WriteFile(cfgPath, []byte(yamlV3), 0o600)
+	if reloaded, err := rc.ReloadConfig(ctx, false); err != nil || !reloaded {
+		t.Fatalf("second ReloadConfig with boot_http absent: reloaded=%v err=%v", reloaded, err)
+	}
+	assertGuardsIntact("after second reload with boot_http still absent")
+}
+
+func TestStartupWatchedFileRotationDetectedByReloadController(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfgDir := t.TempDir()
+	pubKeyPath := filepath.Join(cfgDir, "jwt.pub")
+	cfgPath := filepath.Join(cfgDir, "server.yaml")
+
+	pubKey1, jwt1 := generateTestECDSAKeyAndJWT(t, "https://issuer.local", "alice")
+	pubKey2, jwt2 := generateTestECDSAKeyAndJWT(t, "https://issuer.local", "bob")
+
+	yamlCfg := `
+auth:
+  jwt_issuers:
+    - name: internal
+      mode: static_keys
+      issuer: https://issuer.local
+      public_key_file: ` + pubKeyPath + `
+      allowed_algs: ["ES384"]
+`
+	writeK8sMountVersion(t, cfgDir, "..v1", map[string][]byte{
+		"server.yaml": []byte(yamlCfg),
+		"jwt.pub":     pubKey1,
+	})
+
+	// Simulate cmd/server.go startup: read config + referenced files ONCE before building Chain.
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile server.yaml: %v", err)
+	}
+	var initCfg ServerConfigFile
+	initCfg.Auth.JWTIssuers = []auth.JWTIssuerConfig{{
+		Name:          "internal",
+		Mode:          auth.JWTModeStaticKeys,
+		Issuer:        "https://issuer.local",
+		PublicKeyFile: pubKeyPath,
+		AllowedAlgs:   []string{"ES384"},
+	}}
+	_, initialWatchedFiles, err := computeFilesFingerprint(configWatchedFiles(cfgPath, initCfg), map[string][]byte{
+		cfgPath: rawCfg,
+	})
+	if err != nil {
+		t.Fatalf("computeFilesFingerprint startup: %v", err)
+	}
+	startupAuth, err := materializeAuthConfig(initCfg.Auth, initialWatchedFiles)
+	if err != nil {
+		t.Fatalf("materializeAuthConfig: %v", err)
+	}
+	chain, err := auth.NewChain(ctx, st, startupAuth)
+	if err != nil {
+		t.Fatalf("auth.NewChain: %v", err)
+	}
+
+	// Rotate jwt.pub on disk AFTER Chain was built with pubKey1 and BEFORE newReloadController runs!
+	writeK8sMountVersion(t, cfgDir, "..v2", map[string][]byte{
+		"server.yaml": []byte(yamlCfg),
+		"jwt.pub":     pubKey2,
+	})
+
+	rc := newReloadController(reloadControllerConfig{
+		ConfigFile:          cfgPath,
+		InitialCfg:          initCfg,
+		InitialConfigRaw:    rawCfg,
+		InitialWatchedFiles: initialWatchedFiles,
+		Store:               st,
+		Chain:               chain,
+	})
+	defer func() { _ = rc.Close() }()
+
+	hdr := func(tok string) http.Header {
+		h := http.Header{}
+		h.Set("Authorization", "Bearer "+tok)
+		return h
+	}
+	if _, err := chain.Authenticate(ctx, hdr(jwt1)); err != nil {
+		t.Fatalf("expected jwt1 to authenticate before reload: %v", err)
+	}
+	if _, err := chain.Authenticate(ctx, hdr(jwt2)); err == nil {
+		t.Fatalf("expected jwt2 to fail before reload")
+	}
+
+	// Non-forced reload MUST detect the startup-window jwt.pub rotation instead of missing it!
+	reloaded, err := rc.ReloadConfig(ctx, false)
+	if err != nil || !reloaded {
+		t.Fatalf("expected ReloadConfig to detect jwt.pub rotation during startup, got reloaded=%v err=%v", reloaded, err)
+	}
+	if _, err := chain.Authenticate(ctx, hdr(jwt2)); err != nil {
+		t.Fatalf("expected jwt2 to authenticate after reload: %v", err)
+	}
+}
+
+func TestReloadConfigRejectsDroppingYAMLTLSKeypair(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	talosEng := talos.NewEngine(st, km)
+
+	tlsDir := t.TempDir()
+	cert1, key1 := generateTestTLSCertKey(t, 10)
+	certPath := filepath.Join(tlsDir, "tls.crt")
+	keyPath := filepath.Join(tlsDir, "tls.key")
+	_ = os.WriteFile(certPath, cert1, 0o600)
+	_ = os.WriteFile(keyPath, key1, 0o600)
+
+	tlsReloader, err := sigilscrypto.NewServerTLSReloader(sigilscrypto.TLSOptions{
+		CertFile: certPath,
+		KeyFile:  keyPath,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewServerTLSReloader: %v", err)
+	}
+	bootHandler, err := boothttp.NewHandler(st, talosEng, boothttp.Options{
+		Enabled:           true,
+		ProvisioningToken: "token-v1",
+	})
+	if err != nil {
+		t.Fatalf("boothttp.NewHandler: %v", err)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "server.yaml")
+	yamlV1 := "tls:\n  cert_file: " + certPath + "\n  key_file: " + keyPath + "\nboot_http:\n  enabled: true\n  provisioning_token: token-v1\n"
+	_ = os.WriteFile(cfgPath, []byte(yamlV1), 0o600)
+
+	var initCfg ServerConfigFile
+	initCfg.TLS.CertFile = certPath
+	initCfg.TLS.KeyFile = keyPath
+	initCfg.BootHTTP.Enabled = true
+	initCfg.BootHTTP.ProvisioningToken = "token-v1"
+
+	reg := prometheus.NewRegistry()
+	rc := newReloadController(reloadControllerConfig{
+		ConfigFile:       cfgPath,
+		InitialCfg:       initCfg,
+		InitialConfigRaw: []byte(yamlV1),
+		BootEnabled:      true,
+		BootListen:       ":8888",
+		Store:            st,
+		BootHandler:      bootHandler,
+		TLSReloader:      tlsReloader,
+		Registry:         reg,
+	})
+	defer func() { _ = rc.Close() }()
+
+	// Drop BOTH cert_file and key_file on an active YAML-configured TLS listener.
+	yamlV2 := "tls:\n  require_client_cert: true\nboot_http:\n  enabled: true\n  provisioning_token: token-v2\n"
+	_ = os.WriteFile(cfgPath, []byte(yamlV2), 0o600)
+
+	if reloaded, err := rc.ReloadConfig(ctx, false); err == nil || reloaded {
+		t.Fatalf("expected ReloadConfig to fail when both YAML TLS paths are dropped, got reloaded=%v err=%v", reloaded, err)
+	}
+	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "error"); got != 1 {
+		t.Fatalf("expected config reload error counter=1, got %v", got)
+	}
+	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got != 0 {
+		t.Fatalf("expected config reload success counter=0, got %v", got)
+	}
+	// Boot HTTP token MUST remain token-v1 (atomic rejection).
+	req := httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
+	req.Header.Set("X-Sigils-Provisioning-Token", "token-v2")
+	rec := httptest.NewRecorder()
+	bootHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected token-v2 to remain rejected after failed TLS-drop reload, got %d", rec.Code)
+	}
+}
+
+func TestFSNotifyWatchesCandidateTLSDirectoryAfterFailedReloadWithPollingDisabled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfgDir := t.TempDir()
+	tlsDir1 := t.TempDir()
+	tlsDir2 := t.TempDir()
+
+	cert1, key1 := generateTestTLSCertKey(t, 10)
+	cert2, key2 := generateTestTLSCertKey(t, 48)
+	cert1Path := filepath.Join(tlsDir1, "tls.crt")
+	key1Path := filepath.Join(tlsDir1, "tls.key")
+	_ = os.WriteFile(cert1Path, cert1, 0o600)
+	_ = os.WriteFile(key1Path, key1, 0o600)
+
+	cert2Path := filepath.Join(tlsDir2, "tls.crt")
+	key2Path := filepath.Join(tlsDir2, "tls.key")
+	// Start tlsDir2 with an empty cert file so the initial reload fails.
+	_ = os.WriteFile(cert2Path, nil, 0o600)
+	_ = os.WriteFile(key2Path, key2, 0o600)
+
+	tlsReloader, err := sigilscrypto.NewServerTLSReloader(sigilscrypto.TLSOptions{
+		CertFile: cert1Path,
+		KeyFile:  key1Path,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewServerTLSReloader: %v", err)
+	}
+	prevExp := tlsReloader.LeafNotAfter()
+
+	cfgPath := filepath.Join(cfgDir, "server.yaml")
+	yamlV1 := "tls:\n  cert_file: " + cert1Path + "\n  key_file: " + key1Path + "\n"
+	writeK8sMountVersion(t, cfgDir, "..v1", map[string][]byte{"server.yaml": []byte(yamlV1)})
+
+	var initCfg ServerConfigFile
+	initCfg.TLS.CertFile = cert1Path
+	initCfg.TLS.KeyFile = key1Path
+
+	reg := prometheus.NewRegistry()
+	rc := newReloadController(reloadControllerConfig{
+		ConfigFile:       cfgPath,
+		InitialCfg:       initCfg,
+		InitialConfigRaw: []byte(yamlV1),
+		Store:            st,
+		TLSReloader:      tlsReloader,
+		ReloadInterval:   0, // polling disabled: ONLY fsnotify can trigger recovery!
+		Debounce:         50 * time.Millisecond,
+		Registry:         reg,
+	})
+	defer func() { _ = rc.Close() }()
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- rc.Run(ctx)
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	// Point server.yaml to tlsDir2 (currently invalid empty cert); reload MUST fail and start watching tlsDir2.
+	yamlV2 := "tls:\n  cert_file: " + cert2Path + "\n  key_file: " + key2Path + "\n"
+	writeK8sMountVersion(t, cfgDir, "..v2", map[string][]byte{"server.yaml": []byte(yamlV2)})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if counterMetricValue(t, reg, "sigils_config_reloads_total", "error") >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "error"); got < 1 {
+		t.Fatalf("expected initial reload to tlsDir2 to fail with error metric >= 1, got %v", got)
+	}
+
+	// Fix tlsDir2/tls.crt WITHOUT touching server.yaml and with ReloadInterval=0.
+	// Because tlsDir2 is watched as a candidate directory, fsnotify MUST detect the fix and succeed!
+	_ = os.WriteFile(cert2Path, cert2, 0o600)
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if counterMetricValue(t, reg, "sigils_config_reloads_total", "success") >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got < 1 {
+		t.Fatalf("expected fsnotify on candidate tlsDir2 to trigger recovery reload with polling disabled, got success=%v", got)
+	}
+	if !tlsReloader.LeafNotAfter().After(prevExp) {
+		t.Fatalf("expected TLS leaf expiry to advance after candidate dir recovery: prev=%v cur=%v", prevExp, tlsReloader.LeafNotAfter())
+	}
+	if watched := tlsReloader.WatchedFiles(); len(watched) != 2 || watched[0] != cert2Path {
+		t.Fatalf("expected TLSReloader to watch %s after recovery, got %v", cert2Path, watched)
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("reloadController.Run exited with error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("reloadController.Run did not exit on cancel")
 	}
 }

@@ -203,7 +203,10 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 		isCritical := auditPolicy == sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL
 		resType, resID, reqDetail := extractAuditMetadata(defaultResType, req.Any(), nil)
 
-		principal, err := i.chain.Authenticate(ctx, req.Header())
+		// Capture one atomic auth-and-policy snapshot for the entire RPC so authentication
+		// and authorization can never evaluate against mismatched reload generations.
+		authSnap := i.chain.snapshot()
+		principal, err := authenticateWithState(ctx, authSnap, req.Header())
 		if err != nil {
 			detail := cloneAuditDetail(reqDetail)
 			detail["error"] = "authentication failed"
@@ -221,6 +224,9 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 		}
 
 		ctx = WithPrincipal(ctx, principal)
+		if i.authz.isBoundTo(i.chain) && authSnap != nil {
+			ctx = withStaticPoliciesSnapshot(ctx, authSnap.staticPolicies)
+		}
 		matchedRoles, err := i.authz.authorizeRPCRequestRoles(ctx, principal, proc, req.Any())
 		if err != nil {
 			detail := cloneAuditDetail(reqDetail)
@@ -418,7 +424,8 @@ func (i *authInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc
 		auditPolicy := i.effectiveAuditPolicy(proc, nil)
 		isCritical := auditPolicy == sigilsv1.AuditPolicy_AUDIT_POLICY_SECURITY_CRITICAL
 
-		principal, err := i.chain.Authenticate(ctx, conn.RequestHeader())
+		authSnap := i.chain.snapshot()
+		principal, err := authenticateWithState(ctx, authSnap, conn.RequestHeader())
 		if err != nil {
 			auditErr := i.audit.Record(ctx, &store.AuditEvent{
 				Action:       proc,
@@ -432,6 +439,9 @@ func (i *authInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc
 			return connect.NewError(connect.CodeUnauthenticated, ErrUnauthenticated)
 		}
 		ctx = WithPrincipal(ctx, principal)
+		if i.authz.isBoundTo(i.chain) && authSnap != nil {
+			ctx = withStaticPoliciesSnapshot(ctx, authSnap.staticPolicies)
+		}
 		matchedRoles, err := i.authz.authorizeRPCRequestRoles(ctx, principal, proc, nil)
 		if err != nil {
 			auditErr := i.audit.Record(ctx, &store.AuditEvent{

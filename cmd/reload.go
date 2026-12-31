@@ -101,6 +101,7 @@ type reloadCLIOverrides struct {
 	flagReconcileInterval    time.Duration
 	bootCIDRsOverride        []string
 	bootAutoDiscoverOverride bool
+	bootListenPin            bool
 	tlsCertPin               bool
 	flagTLSCert              string
 	tlsKeyPin                bool
@@ -115,29 +116,30 @@ type reloadCLIOverrides struct {
 }
 
 type reloadControllerConfig struct {
-	ConfigFile         string
-	InitialCfg         ServerConfigFile
-	InitialConfigRaw   []byte
-	BootstrapTokens    []auth.StaticBootstrapToken
-	Overrides          reloadCLIOverrides
-	ActiveExecutorMode string
-	BootEnabled        bool
-	BootListen         string
-	Store              store.Store
-	CELEngine          *inventory.CELEngine
-	Chain              *auth.Chain
-	Authorizer         *auth.Authorizer
-	CredHandler        *api.CredentialHandler
-	EnricherRouter     *inventory.EnricherRouter
-	CleanupEnrichers   func() error
-	OpsHandler         *api.OperationsHandler
-	BootHandler        *boothttp.Handler
-	ReconcileUpdates   chan local.ReconcileSettings
-	TLSReloader        *sigilscrypto.ServerTLSReloader
-	ReloadInterval     time.Duration
-	Debounce           time.Duration
-	Logger             *slog.Logger
-	Registry           *prometheus.Registry
+	ConfigFile          string
+	InitialCfg          ServerConfigFile
+	InitialConfigRaw    []byte
+	InitialWatchedFiles map[string][]byte
+	BootstrapTokens     []auth.StaticBootstrapToken
+	Overrides           reloadCLIOverrides
+	ActiveExecutorMode  string
+	BootEnabled         bool
+	BootListen          string
+	Store               store.Store
+	CELEngine           *inventory.CELEngine
+	Chain               *auth.Chain
+	Authorizer          *auth.Authorizer
+	CredHandler         *api.CredentialHandler
+	EnricherRouter      *inventory.EnricherRouter
+	CleanupEnrichers    func() error
+	OpsHandler          *api.OperationsHandler
+	BootHandler         *boothttp.Handler
+	ReconcileUpdates    chan local.ReconcileSettings
+	TLSReloader         *sigilscrypto.ServerTLSReloader
+	ReloadInterval      time.Duration
+	Debounce            time.Duration
+	Logger              *slog.Logger
+	Registry            *prometheus.Registry
 }
 
 // reloadController watches configuration and TLS/mTLS files using cross-platform fsnotify
@@ -149,16 +151,18 @@ type reloadController struct {
 	subprocCtx    context.Context
 	subprocCancel context.CancelFunc
 
-	mu                sync.Mutex
-	currentCfg        ServerConfigFile
-	configFingerprint string
-	enricherFP        string
-	remoteExecutorFP  string
-	cleanupEnrichers  func() error
-	watchedDirs       map[string]struct{}
-	metrics           *reloadMetrics
-	logger            *slog.Logger
-	debounce          time.Duration
+	mu                 sync.Mutex
+	currentCfg         ServerConfigFile
+	bootYAMLWasEnabled bool
+	configFingerprint  string
+	enricherFP         string
+	remoteExecutorFP   string
+	cleanupEnrichers   func() error
+	pendingWatchFiles  []string
+	watchedDirs        map[string]struct{}
+	metrics            *reloadMetrics
+	logger             *slog.Logger
+	debounce           time.Duration
 
 	// afterConfigRead is an optional test hook invoked immediately after reading ConfigFile
 	// and before computing watched-file fingerprints.
@@ -174,22 +178,36 @@ func newReloadController(cfg reloadControllerConfig) *reloadController {
 	}
 	subprocCtx, subprocCancel := context.WithCancel(context.Background())
 	rc := &reloadController{
-		cfg:              cfg,
-		subprocCtx:       subprocCtx,
-		subprocCancel:    subprocCancel,
-		currentCfg:       cfg.InitialCfg,
-		cleanupEnrichers: cfg.CleanupEnrichers,
-		watchedDirs:      make(map[string]struct{}),
-		metrics:          newReloadMetrics(cfg.Registry),
-		logger:           cfg.Logger,
-		debounce:         cfg.Debounce,
+		cfg:                cfg,
+		subprocCtx:         subprocCtx,
+		subprocCancel:      subprocCancel,
+		currentCfg:         cfg.InitialCfg,
+		bootYAMLWasEnabled: cfg.InitialCfg.BootHTTP.Enabled,
+		cleanupEnrichers:   cfg.CleanupEnrichers,
+		watchedDirs:        make(map[string]struct{}),
+		metrics:            newReloadMetrics(cfg.Registry),
+		logger:             cfg.Logger,
+		debounce:           cfg.Debounce,
+	}
+	if cfg.Chain != nil && cfg.Authorizer != nil {
+		cfg.Authorizer.BindChain(cfg.Chain)
+	}
+	if cfg.EnricherRouter != nil {
+		cfg.EnricherRouter.SetCleanupErrorHandler(func(err error) {
+			rc.logger.Warn("failed to close superseded enricher subprocesses", "error", err)
+		})
 	}
 	var initialFiles map[string][]byte
 	if cfg.ConfigFile != "" {
 		configPath := strings.TrimSpace(cfg.ConfigFile)
-		var preRead map[string][]byte
+		preRead := make(map[string][]byte, len(cfg.InitialWatchedFiles)+1)
+		for k, v := range cfg.InitialWatchedFiles {
+			preRead[strings.TrimSpace(k)] = v
+		}
 		if cfg.InitialConfigRaw != nil {
-			preRead = map[string][]byte{configPath: cfg.InitialConfigRaw}
+			if _, ok := preRead[configPath]; !ok {
+				preRead[configPath] = cfg.InitialConfigRaw
+			}
 		}
 		if fp, files, err := computeFilesFingerprint(configWatchedFiles(configPath, cfg.InitialCfg), preRead); err == nil {
 			rc.configFingerprint = fp
@@ -198,6 +216,8 @@ func newReloadController(cfg reloadControllerConfig) *reloadController {
 		if rc.metrics != nil {
 			rc.metrics.configLastSuccessTS.SetToCurrentTime()
 		}
+	} else if len(cfg.InitialWatchedFiles) > 0 {
+		initialFiles = cfg.InitialWatchedFiles
 	}
 	rc.enricherFP = computeEnrichersFingerprint(cfg.InitialCfg.Enrichers, initialFiles)
 	rc.remoteExecutorFP = computeRemoteExecutorFingerprint(cfg.InitialCfg, cfg.Overrides)
@@ -213,7 +233,11 @@ func (rc *reloadController) Close() error {
 	rc.mu.Lock()
 	fn := rc.cleanupEnrichers
 	rc.cleanupEnrichers = nil
+	router := rc.cfg.EnricherRouter
 	rc.mu.Unlock()
+	if router != nil {
+		return router.Close()
+	}
 	if fn != nil {
 		return fn()
 	}
@@ -388,6 +412,10 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 		return false, fmt.Errorf("parse server config %s: %w", configPath, err)
 	}
 
+	// Track candidate file paths (including newly referenced TLS/key directories) so that if
+	// validation fails below, fsnotify still watches them until the update succeeds or is superseded.
+	rc.pendingWatchFiles = rc.candidateWatchFiles(configPath, nextCfg)
+
 	// Hash the exact YAML bytes parsed above so a concurrent ConfigMap ..data swap
 	// can never record a newer digest for an older parsed configuration.
 	nextFP, watchedFiles, err := computeFilesFingerprint(configWatchedFiles(configPath, nextCfg), map[string][]byte{
@@ -398,6 +426,7 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 		return false, err
 	}
 	if !force && nextFP == rc.configFingerprint {
+		rc.pendingWatchFiles = nil
 		return false, nil
 	}
 
@@ -430,35 +459,40 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 		}
 	}
 
-	// 2. Validate Boot HTTP runtime guard options (warn on restart-only listener changes).
-	var nextBootOpts boothttp.Options
+	// 2. Validate Boot HTTP runtime guard options (preserve active guards if YAML disables Boot HTTP while listener stays open).
+	var (
+		nextBootOpts   boothttp.Options
+		updateBootOpts bool
+	)
 	if rc.cfg.BootHandler != nil {
-		if !nextCfg.BootHTTP.Enabled && rc.currentCfg.BootHTTP.Enabled {
-			rc.logger.Warn("boot_http.enabled change requires server restart; keeping existing listener active")
-		}
-		if strings.TrimSpace(nextCfg.BootHTTP.Listen) != "" && strings.TrimSpace(nextCfg.BootHTTP.Listen) != rc.cfg.BootListen {
-			rc.logger.Warn("boot_http.listen change requires server restart; keeping existing listener address", "active", rc.cfg.BootListen, "configured", nextCfg.BootHTTP.Listen)
-		}
-		cidrs := nextCfg.BootHTTP.CIDRAllowlist
-		if len(rc.cfg.Overrides.bootCIDRsOverride) > 0 {
-			cidrs = rc.cfg.Overrides.bootCIDRsOverride
-		}
-		for _, cidr := range cidrs {
-			c := strings.TrimSpace(cidr)
-			if c == "" {
-				continue
+		if !nextCfg.BootHTTP.Enabled && (!rc.cfg.Overrides.bootListenPin || rc.bootYAMLWasEnabled) {
+			rc.logger.Warn("boot_http.enabled=false requires server restart; keeping existing listener and guards active")
+		} else {
+			if strings.TrimSpace(nextCfg.BootHTTP.Listen) != "" && strings.TrimSpace(nextCfg.BootHTTP.Listen) != rc.cfg.BootListen {
+				rc.logger.Warn("boot_http.listen change requires server restart; keeping existing listener address", "active", rc.cfg.BootListen, "configured", nextCfg.BootHTTP.Listen)
 			}
-			if _, pErr := netip.ParsePrefix(c); pErr != nil {
-				rc.recordConfigError()
-				return false, fmt.Errorf("invalid boot_http.cidr_allowlist entry %q: %w", c, pErr)
+			cidrs := nextCfg.BootHTTP.CIDRAllowlist
+			if len(rc.cfg.Overrides.bootCIDRsOverride) > 0 {
+				cidrs = rc.cfg.Overrides.bootCIDRsOverride
 			}
-		}
-		nextBootOpts = boothttp.Options{
-			Enabled:           true,
-			ListenAddr:        rc.cfg.BootListen,
-			CIDRAllowlist:     cidrs,
-			ProvisioningToken: nextCfg.BootHTTP.ProvisioningToken,
-			AutoDiscover:      nextCfg.BootHTTP.AutoDiscover || rc.cfg.Overrides.bootAutoDiscoverOverride,
+			for _, cidr := range cidrs {
+				c := strings.TrimSpace(cidr)
+				if c == "" {
+					continue
+				}
+				if _, pErr := netip.ParsePrefix(c); pErr != nil {
+					rc.recordConfigError()
+					return false, fmt.Errorf("invalid boot_http.cidr_allowlist entry %q: %w", c, pErr)
+				}
+			}
+			nextBootOpts = boothttp.Options{
+				Enabled:           true,
+				ListenAddr:        rc.cfg.BootListen,
+				CIDRAllowlist:     cidrs,
+				ProvisioningToken: nextCfg.BootHTTP.ProvisioningToken,
+				AutoDiscover:      nextCfg.BootHTTP.AutoDiscover || rc.cfg.Overrides.bootAutoDiscoverOverride,
+			}
+			updateBootOpts = true
 		}
 	} else if nextCfg.BootHTTP.Enabled {
 		rc.logger.Warn("boot_http.enabled=true requires server restart to open listener; ignoring listener change")
@@ -502,6 +536,7 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 	}
 
 	// 4. Validate and prepare optional YAML TLS snapshot once before mutating any live handler (S-0013 R2, R3).
+	// Removing both cert_file and key_file while a TLS listener is active fails closed rather than silently skipping TLS.
 	var nextTLS *sigilscrypto.PreparedServerTLS
 	if rc.cfg.TLSReloader != nil && !rc.cfg.Overrides.h2cOrBootstrap {
 		resolvedTLS, tErr := resolveTLSOptions(nextCfg.TLS, rc.cfg.Overrides)
@@ -509,14 +544,16 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 			rc.recordConfigError()
 			return false, tErr
 		}
-		if resolvedTLS != nil {
-			prepared, vErr := sigilscrypto.PrepareServerTLSContext(reloadCtx, *resolvedTLS)
-			if vErr != nil {
-				rc.recordConfigError()
-				return false, fmt.Errorf("validate updated TLS config: %w", vErr)
-			}
-			nextTLS = prepared
+		if resolvedTLS == nil {
+			rc.recordConfigError()
+			return false, errors.New("TLS certificate and key are required while a TLS listener is active")
 		}
+		prepared, vErr := sigilscrypto.PrepareServerTLSContext(reloadCtx, *resolvedTLS)
+		if vErr != nil {
+			rc.recordConfigError()
+			return false, fmt.Errorf("validate updated TLS config: %w", vErr)
+		}
+		nextTLS = prepared
 	}
 
 	// 5. Build replacement enrichers ONLY if enricher config or enricher TLS files changed.
@@ -529,7 +566,7 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 	)
 	if nextEnricherFP != rc.enricherFP && rc.cfg.EnricherRouter != nil {
 		var eErr error
-		newEnrichers, newCleanup, eErr = buildEnrichers(rc.subprocCtx, reloadCtx, nextCfg.Enrichers)
+		newEnrichers, newCleanup, eErr = buildEnrichersWithFiles(rc.subprocCtx, reloadCtx, nextCfg.Enrichers, watchedFiles)
 		if eErr != nil {
 			rc.recordConfigError()
 			return false, fmt.Errorf("rebuild enrichers: %w", eErr)
@@ -537,9 +574,21 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 		replaceEnrichers = true
 	}
 
-	// 6. Validate and swap authenticator chain (OIDC discovery / JWKS / static keys).
+	// 6. Validate and prepare replacement authenticator chain + static policies together
+	// BEFORE publishing any change (OIDC discovery / JWKS / static keys from exact fingerprinted bytes).
+	var preparedAuth *auth.PreparedChain
 	if rc.cfg.Chain != nil {
-		if cErr := rc.cfg.Chain.Reload(reloadCtx, rc.cfg.Store, nextCfg.Auth); cErr != nil {
+		materializedAuth, mErr := materializeAuthConfig(nextCfg.Auth, watchedFiles)
+		if mErr != nil {
+			if newCleanup != nil {
+				_ = newCleanup()
+			}
+			rc.recordConfigError()
+			return false, fmt.Errorf("reload auth chain: %w", mErr)
+		}
+		var cErr error
+		preparedAuth, cErr = auth.PrepareChain(reloadCtx, rc.cfg.Store, materializedAuth)
+		if cErr != nil {
 			if newCleanup != nil {
 				_ = newCleanup()
 			}
@@ -549,14 +598,19 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 	}
 
 	// 7. Commit all remaining atomic swaps (all validations above succeeded).
-	if rc.cfg.Authorizer != nil {
+	if preparedAuth != nil && rc.cfg.Chain != nil {
+		rc.cfg.Chain.ApplyPrepared(preparedAuth)
+	} else if rc.cfg.Authorizer != nil {
 		rc.cfg.Authorizer.SetStaticPolicies(nextCfg.Auth.Policies)
 	}
 	if rc.cfg.CredHandler != nil {
 		rc.cfg.CredHandler.SetDefaultKubeconfigAuth(nextCfg.Auth.DefaultKubeconfigAuth)
 	}
-	if rc.cfg.BootHandler != nil {
+	if updateBootOpts && rc.cfg.BootHandler != nil {
 		_ = rc.cfg.BootHandler.UpdateOptions(nextBootOpts)
+	}
+	if nextCfg.BootHTTP.Enabled {
+		rc.bootYAMLWasEnabled = true
 	}
 	if rc.cfg.ActiveExecutorMode == "local" && rc.cfg.ReconcileUpdates != nil {
 		sendLatestReconcile(rc.cfg.ReconcileUpdates, nextReconcile)
@@ -566,15 +620,10 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 		rc.remoteExecutorFP = nextExecFP
 	}
 	if replaceEnrichers {
-		rc.cfg.EnricherRouter.SetEnrichers(newEnrichers...)
-		oldCleanup := rc.cleanupEnrichers
-		rc.cleanupEnrichers = newCleanup
+		// ReplaceEnrichers defers cleanup of superseded subprocess enrichers until all
+		// in-flight enrichments using the previous generation finish.
+		rc.cfg.EnricherRouter.ReplaceEnrichers(newEnrichers, newCleanup)
 		rc.enricherFP = nextEnricherFP
-		if oldCleanup != nil {
-			if cErr := oldCleanup(); cErr != nil {
-				rc.logger.Warn("failed to close superseded enricher subprocesses", "error", cErr)
-			}
-		}
 	}
 	if nextTLS != nil && rc.cfg.TLSReloader != nil {
 		if rc.cfg.TLSReloader.ApplyPrepared(nextTLS) {
@@ -587,6 +636,7 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 
 	rc.currentCfg = nextCfg
 	rc.configFingerprint = nextFP
+	rc.pendingWatchFiles = nil
 	if rc.metrics != nil {
 		rc.metrics.configReloads.WithLabelValues("success").Inc()
 		rc.metrics.configLastSuccessTS.SetToCurrentTime()
@@ -613,9 +663,59 @@ func (rc *reloadController) recordTLSMetrics() {
 	}
 }
 
+func (rc *reloadController) candidateWatchFiles(configPath string, cfg ServerConfigFile) []string {
+	files := configWatchedFiles(configPath, cfg)
+	if rc.cfg.TLSReloader != nil && !rc.cfg.Overrides.h2cOrBootstrap {
+		for _, p := range candidateTLSFiles(cfg.TLS, rc.cfg.Overrides) {
+			files = append(files, p)
+		}
+	}
+	return files
+}
+
+func candidateTLSFiles(yamlTLS ServerTLSConfigFile, ov reloadCLIOverrides) []string {
+	if ov.h2cOrBootstrap {
+		return nil
+	}
+	cert := strings.TrimSpace(yamlTLS.CertFile)
+	if ov.tlsCertPin {
+		cert = strings.TrimSpace(ov.flagTLSCert)
+	}
+	key := strings.TrimSpace(yamlTLS.KeyFile)
+	if ov.tlsKeyPin {
+		key = strings.TrimSpace(ov.flagTLSKey)
+	}
+	clientCA := strings.TrimSpace(yamlTLS.ClientCAFile)
+	if ov.tlsClientCAPin {
+		clientCA = strings.TrimSpace(ov.flagTLSClientCA)
+	}
+	var out []string
+	for _, p := range []string{cert, key, clientCA} {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func existingWatchDir(dir string) string {
+	cur := dir
+	for {
+		if st, err := os.Stat(cur); err == nil && st.IsDir() {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return dir
+		}
+		cur = parent
+	}
+}
+
 func (rc *reloadController) desiredWatchDirs() map[string]struct{} {
 	rc.mu.Lock()
 	cfg := rc.currentCfg
+	pending := append([]string(nil), rc.pendingWatchFiles...)
 	rc.mu.Unlock()
 
 	dirs := make(map[string]struct{})
@@ -628,9 +728,12 @@ func (rc *reloadController) desiredWatchDirs() map[string]struct{} {
 		if err == nil {
 			p = abs
 		}
-		dirs[filepath.Dir(p)] = struct{}{}
+		dirs[existingWatchDir(filepath.Dir(p))] = struct{}{}
 	}
 	for _, p := range configWatchedFiles(rc.cfg.ConfigFile, cfg) {
+		addFile(p)
+	}
+	for _, p := range pending {
 		addFile(p)
 	}
 	if rc.cfg.TLSReloader != nil {

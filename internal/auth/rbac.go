@@ -16,6 +16,7 @@ import (
 type Authorizer struct {
 	store          store.Store
 	staticPolicies *atomic.Pointer[[]store.ClusterAccessPolicy]
+	boundChain     *atomic.Pointer[Chain]
 	rpcTable       *rpcAuthTable
 }
 
@@ -31,18 +32,47 @@ func NewAuthorizer(s store.Store, staticPolicies []store.ClusterAccessPolicy) (*
 	return &Authorizer{
 		store:          s,
 		staticPolicies: polPtr,
+		boundChain:     &atomic.Pointer[Chain]{},
 		rpcTable:       table,
 	}, nil
+}
+
+// BindChain links this Authorizer to chain so every RPC captures one atomic
+// authentication-and-policy snapshot across hot-reloads (S-0013 R3).
+func (a *Authorizer) BindChain(chain *Chain) {
+	if a == nil || a.boundChain == nil || chain == nil {
+		return
+	}
+	if st := chain.snapshot(); st != nil && len(st.staticPolicies) == 0 && a.staticPolicies != nil {
+		if existing := a.staticPolicies.Load(); existing != nil && len(*existing) > 0 {
+			chain.setStaticPolicies(*existing)
+		}
+	}
+	a.boundChain.Store(chain)
+}
+
+func (a *Authorizer) isBoundTo(chain *Chain) bool {
+	if a == nil || a.boundChain == nil || chain == nil {
+		return false
+	}
+	return a.boundChain.Load() == chain
 }
 
 // SetStaticPolicies atomically replaces declarative static policies across this Authorizer
 // and any shallow copies created via WithStore (S-0013 R3).
 func (a *Authorizer) SetStaticPolicies(staticPolicies []store.ClusterAccessPolicy) {
-	if a == nil || a.staticPolicies == nil {
+	if a == nil {
 		return
 	}
 	cp := append([]store.ClusterAccessPolicy(nil), staticPolicies...)
-	a.staticPolicies.Store(&cp)
+	if a.boundChain != nil {
+		if c := a.boundChain.Load(); c != nil {
+			c.setStaticPolicies(cp)
+		}
+	}
+	if a.staticPolicies != nil {
+		a.staticPolicies.Store(&cp)
+	}
 }
 
 // WithStore returns a shallow copy of Authorizer that reads policies from s
@@ -55,13 +85,20 @@ func (a *Authorizer) WithStore(s store.Store) *Authorizer {
 	return &Authorizer{
 		store:          s,
 		staticPolicies: a.staticPolicies,
+		boundChain:     a.boundChain,
 		rpcTable:       a.rpcTable,
 	}
 }
 
 func (a *Authorizer) allPolicies(ctx context.Context) ([]store.ClusterAccessPolicy, error) {
 	var out []store.ClusterAccessPolicy
-	if a.staticPolicies != nil {
+	if snapPolicies, ok := staticPoliciesFromContext(ctx); ok {
+		out = append(out, snapPolicies...)
+	} else if a.boundChain != nil && a.boundChain.Load() != nil {
+		if st := a.boundChain.Load().snapshot(); st != nil {
+			out = append(out, st.staticPolicies...)
+		}
+	} else if a.staticPolicies != nil {
 		if staticPtr := a.staticPolicies.Load(); staticPtr != nil {
 			out = append(out, (*staticPtr)...)
 		}

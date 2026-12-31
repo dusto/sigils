@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"sync"
@@ -44,42 +45,204 @@ type EnrichResult struct {
 	AsyncOperationID string
 }
 
+type enricherGeneration struct {
+	enrichers []Enricher
+	cleanup   func() error
+
+	mu       sync.Mutex
+	inFlight int
+	retired  bool
+	cleaned  bool
+	cleanErr error
+	doneCh   chan struct{}
+}
+
+func newEnricherGeneration(enrichers []Enricher, cleanup func() error) *enricherGeneration {
+	return &enricherGeneration{
+		enrichers: append([]Enricher(nil), enrichers...),
+		cleanup:   cleanup,
+		doneCh:    make(chan struct{}),
+	}
+}
+
+func (g *enricherGeneration) acquire() {
+	g.mu.Lock()
+	g.inFlight++
+	g.mu.Unlock()
+}
+
+func (g *enricherGeneration) release(onErr func(error)) {
+	g.mu.Lock()
+	g.inFlight--
+	if g.retired && g.inFlight == 0 {
+		g.startCleanupLocked(onErr)
+	}
+	g.mu.Unlock()
+}
+
+func (g *enricherGeneration) retire(onErr func(error)) {
+	g.mu.Lock()
+	if !g.retired {
+		g.retired = true
+		if g.inFlight == 0 {
+			g.startCleanupLocked(onErr)
+		}
+	}
+	g.mu.Unlock()
+}
+
+func (g *enricherGeneration) startCleanupLocked(onErr func(error)) {
+	if g.cleaned {
+		return
+	}
+	g.cleaned = true
+	fn := g.cleanup
+	if fn == nil {
+		close(g.doneCh)
+		return
+	}
+	go func() {
+		err := fn()
+		g.mu.Lock()
+		g.cleanErr = err
+		g.mu.Unlock()
+		close(g.doneCh)
+		if err != nil && onErr != nil {
+			onErr(err)
+		}
+	}()
+}
+
 // EnricherRouter orchestrates an ordered chain of enrichers and CEL LabelRules (S-0004 R1, R3; S-0008 R1; S-0013 R3).
 type EnricherRouter struct {
-	store     store.Store
-	cel       *CELEngine
-	mu        sync.RWMutex
-	enrichers []Enricher
+	store      store.Store
+	cel        *CELEngine
+	mu         sync.RWMutex
+	current    *enricherGeneration
+	retired    []*enricherGeneration
+	onCleanErr func(error)
 }
 
 // NewEnricherRouter constructs an EnricherRouter backed by s, celEngine, and ordered enrichers.
 func NewEnricherRouter(s store.Store, celEngine *CELEngine, enrichers ...Enricher) *EnricherRouter {
 	return &EnricherRouter{
-		store:     s,
-		cel:       celEngine,
-		enrichers: append([]Enricher(nil), enrichers...),
+		store:   s,
+		cel:     celEngine,
+		current: newEnricherGeneration(enrichers, nil),
 	}
+}
+
+// SetCleanupErrorHandler installs an optional callback invoked when deferred enricher cleanup fails.
+func (r *EnricherRouter) SetCleanupErrorHandler(fn func(error)) {
+	r.mu.Lock()
+	r.onCleanErr = fn
+	r.mu.Unlock()
 }
 
 // Register appends one or more enrichers to the ordered enrichment chain.
 func (r *EnricherRouter) Register(enrichers ...Enricher) {
 	r.mu.Lock()
-	r.enrichers = append(r.enrichers, enrichers...)
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	var (
+		combined []Enricher
+		cleanup  func() error
+	)
+	if r.current != nil {
+		combined = append(combined, r.current.enrichers...)
+		r.current.mu.Lock()
+		cleanup = r.current.cleanup
+		r.current.cleanup = nil
+		r.current.mu.Unlock()
+	}
+	combined = append(combined, enrichers...)
+	r.current = newEnricherGeneration(combined, cleanup)
 }
 
 // SetEnrichers atomically replaces the ordered enrichment chain (S-0013 R3).
 func (r *EnricherRouter) SetEnrichers(enrichers ...Enricher) {
+	r.ReplaceEnrichers(enrichers, nil)
+}
+
+// ReplaceEnrichers atomically swaps the ordered enrichment chain and attaches cleanup for the new generation.
+// Cleanup of the superseded generation is deferred until all in-flight enrichments using it finish (S-0013 R3).
+func (r *EnricherRouter) ReplaceEnrichers(enrichers []Enricher, cleanup func() error) {
+	next := newEnricherGeneration(enrichers, cleanup)
 	r.mu.Lock()
-	r.enrichers = append([]Enricher(nil), enrichers...)
+	old := r.current
+	r.current = next
+	if old != nil && old.cleanup != nil {
+		r.retired = append(r.retired, old)
+	}
+	onErr := r.onCleanErr
 	r.mu.Unlock()
+
+	if old != nil {
+		old.retire(onErr)
+		r.pruneRetired()
+	}
+}
+
+func (r *EnricherRouter) pruneRetired() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	kept := r.retired[:0]
+	for _, g := range r.retired {
+		select {
+		case <-g.doneCh:
+		default:
+			kept = append(kept, g)
+		}
+	}
+	r.retired = kept
+}
+
+// Close retires the active enricher generation, waits for any in-flight enrichments to release
+// superseded generations, and guarantees all cleanup callbacks have completed.
+func (r *EnricherRouter) Close() error {
+	r.mu.Lock()
+	cur := r.current
+	r.current = newEnricherGeneration(nil, nil)
+	gens := make([]*enricherGeneration, 0, len(r.retired)+1)
+	gens = append(gens, r.retired...)
+	if cur != nil {
+		gens = append(gens, cur)
+	}
+	r.retired = nil
+	r.mu.Unlock()
+
+	var err error
+	for _, g := range gens {
+		if g == nil {
+			continue
+		}
+		g.retire(nil)
+		<-g.doneCh
+		g.mu.Lock()
+		err = errors.Join(err, g.cleanErr)
+		g.mu.Unlock()
+	}
+	return err
 }
 
 // Enrichers returns the currently registered enrichers in execution order.
 func (r *EnricherRouter) Enrichers() []Enricher {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return append([]Enricher(nil), r.enrichers...)
+	if r.current == nil {
+		return nil
+	}
+	return append([]Enricher(nil), r.current.enrichers...)
+}
+
+func (r *EnricherRouter) acquireGeneration() (*enricherGeneration, func(error)) {
+	r.mu.RLock()
+	gen := r.current
+	onErr := r.onCleanErr
+	if gen != nil {
+		gen.acquire()
+	}
+	r.mu.RUnlock()
+	return gen, onErr
 }
 
 // EnrichMachine runs the configured enricher chain, evaluates CEL LabelRules, auto-vivifies topology,
@@ -111,7 +274,13 @@ func (r *EnricherRouter) EnrichMachine(ctx context.Context, machineID string, fo
 	mgmtAddr := m.ManagementAddress
 	var asyncOpID string
 
-	for _, enricher := range r.Enrichers() {
+	gen, onCleanErr := r.acquireGeneration()
+	var enricherList []Enricher
+	if gen != nil {
+		enricherList = gen.enrichers
+		defer gen.release(onCleanErr)
+	}
+	for _, enricher := range enricherList {
 		resp, err := enricher.Enrich(ctx, &EnrichRequest{
 			MachineID:            m.ID,
 			Name:                 m.Name,
