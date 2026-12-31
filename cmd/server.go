@@ -346,6 +346,30 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			tlsKey, tlsKeyPinned := resolveFlagOrEnvPinned(cmd, "tls-key", tlsKey, "SIGILS_TLS_KEY")
 			tlsClientCA, tlsClientCAPinned := resolveFlagOrEnvPinned(cmd, "tls-client-ca", tlsClientCA, "SIGILS_TLS_CLIENT_CA")
 
+			overrides := reloadCLIOverrides{
+				executorModeChanged:      cmd.Flags().Changed("executor"),
+				flagExecutorMode:         executorMode,
+				flagExecutorEndpoint:     executorEndpoint,
+				flagExecutorIssuer:       executorIssuer,
+				flagExecutorSubject:      executorSubject,
+				reconcileIntervalChanged: cmd.Flags().Changed("reconcile-interval"),
+				flagReconcileInterval:    reconcileInterval,
+				bootCIDRsOverride:        bootCIDRs,
+				bootAutoDiscoverOverride: bootAutoDiscover,
+				bootListenPin:            bootHTTPListen != "",
+				tlsCertPin:               tlsCertPinned,
+				flagTLSCert:              tlsCert,
+				tlsKeyPin:                tlsKeyPinned,
+				flagTLSKey:               tlsKey,
+				tlsClientCAPin:           tlsClientCAPinned,
+				flagTLSClientCA:          tlsClientCA,
+				tlsPQCOnlyPin:            cmd.Flags().Changed("tls-pqc-only"),
+				flagTLSPQCOnly:           tlsPQCOnly,
+				tlsRequireClientCertPin:  cmd.Flags().Changed("tls-require-client-cert"),
+				flagTLSRequireClientCert: tlsRequireClientCert,
+				h2cOrBootstrap:           h2cEnabled || bootstrapMode,
+			}
+
 			var (
 				fileCfg             ServerConfigFile
 				fileCfgRaw          []byte
@@ -353,7 +377,13 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			)
 			if configFile != "" {
 				configPath := strings.TrimSpace(configFile)
-				raw, parsedCfg, _, watched, err := readConsistentConfigSnapshot(configPath, nil)
+				var extraTLSPathsFn func(ServerConfigFile) []string
+				if !overrides.h2cOrBootstrap {
+					extraTLSPathsFn = func(cfg ServerConfigFile) []string {
+						return candidateTLSFiles(cfg.TLS, overrides)
+					}
+				}
+				raw, parsedCfg, _, watched, err := readConsistentConfigSnapshot(configPath, extraTLSPathsFn, nil)
 				if err != nil {
 					return err
 				}
@@ -386,6 +416,12 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				logger.Info("Day-0 bootstrap mode initialized", "listen", listenAddr, "sqlite", sqlitePath, "key_file", keyFile)
 			}
 
+			if err := validateLifecycleDurations(fileCfg.Server); err != nil {
+				return err
+			}
+			if _, err := resolveReconcileInterval(cmd.Flags().Changed("reconcile-interval"), reconcileInterval, fileCfg.Reconcile.Interval); err != nil {
+				return err
+			}
 			effectiveShutdownTimeout, err := resolveDurationSetting(cmd.Flags().Changed("shutdown-timeout"), shutdownTimeout, fileCfg.Server.ShutdownTimeout, "server.shutdown_timeout")
 			if err != nil {
 				return err
@@ -397,30 +433,6 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			effectiveReloadInterval, err := resolveDurationSetting(cmd.Flags().Changed("reload-interval"), reloadInterval, fileCfg.Server.ReloadInterval, "server.reload_interval")
 			if err != nil {
 				return err
-			}
-
-			overrides := reloadCLIOverrides{
-				executorModeChanged:      cmd.Flags().Changed("executor"),
-				flagExecutorMode:         executorMode,
-				flagExecutorEndpoint:     executorEndpoint,
-				flagExecutorIssuer:       executorIssuer,
-				flagExecutorSubject:      executorSubject,
-				reconcileIntervalChanged: cmd.Flags().Changed("reconcile-interval"),
-				flagReconcileInterval:    reconcileInterval,
-				bootCIDRsOverride:        bootCIDRs,
-				bootAutoDiscoverOverride: bootAutoDiscover,
-				bootListenPin:            bootHTTPListen != "",
-				tlsCertPin:               tlsCertPinned,
-				flagTLSCert:              tlsCert,
-				tlsKeyPin:                tlsKeyPinned,
-				flagTLSKey:               tlsKey,
-				tlsClientCAPin:           tlsClientCAPinned,
-				flagTLSClientCA:          tlsClientCA,
-				tlsPQCOnlyPin:            cmd.Flags().Changed("tls-pqc-only"),
-				flagTLSPQCOnly:           tlsPQCOnly,
-				tlsRequireClientCertPin:  cmd.Flags().Changed("tls-require-client-cert"),
-				flagTLSRequireClientCert: tlsRequireClientCert,
-				h2cOrBootstrap:           h2cEnabled || bootstrapMode,
 			}
 
 			// Fail closed on incomplete TLS settings before opening storage or external connections.
@@ -438,7 +450,20 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 
 			var tlsReloader *sigilscrypto.ServerTLSReloader
 			if tlsOpts != nil {
-				tlsReloader, err = sigilscrypto.NewServerTLSReloader(*tlsOpts, logger)
+				if len(initialWatchedFiles) > 0 {
+					preparedTLS, pErr := sigilscrypto.PrepareServerTLSFromBytes(
+						*tlsOpts,
+						initialWatchedFiles[strings.TrimSpace(tlsOpts.CertFile)],
+						initialWatchedFiles[strings.TrimSpace(tlsOpts.KeyFile)],
+						initialWatchedFiles[strings.TrimSpace(tlsOpts.ClientCAFile)],
+					)
+					if pErr != nil {
+						return fmt.Errorf("init server TLS reloader: %w", pErr)
+					}
+					tlsReloader, err = sigilscrypto.NewServerTLSReloaderFromPrepared(preparedTLS, logger)
+				} else {
+					tlsReloader, err = sigilscrypto.NewServerTLSReloader(*tlsOpts, logger)
+				}
 				if err != nil {
 					return fmt.Errorf("init server TLS reloader: %w", err)
 				}
@@ -571,14 +596,10 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 
 				// Always start the dynamic reconciliation loop in local mode so reconcile.disabled
 				// and reconcile.interval can be hot-reloaded without restarting the pod (S-0008 R2, S-0013 R3).
-				interval := reconcileInterval
-				if !cmd.Flags().Changed("reconcile-interval") && strings.TrimSpace(fileCfg.Reconcile.Interval) != "" {
-					parsed, pErr := time.ParseDuration(strings.TrimSpace(fileCfg.Reconcile.Interval))
-					if pErr != nil || parsed <= 0 {
-						_ = cleanupEnrichers()
-						return fmt.Errorf("invalid reconcile.interval %q: %w", fileCfg.Reconcile.Interval, pErr)
-					}
-					interval = parsed
+				interval, rErr := resolveReconcileInterval(cmd.Flags().Changed("reconcile-interval"), reconcileInterval, fileCfg.Reconcile.Interval)
+				if rErr != nil {
+					_ = cleanupEnrichers()
+					return rErr
 				}
 				reconcileUpdates = make(chan local.ReconcileSettings, 1)
 				reconcileCtrl := local.NewReconcileController(st, talosEng, nil, localExec)
@@ -738,6 +759,39 @@ func resolveFlagOrEnvPinned(cmd *cobra.Command, flagName, flagVal, envName strin
 		return strings.TrimSpace(envVal), true
 	}
 	return flagVal, false
+}
+
+func validateLifecycleDurations(lc ServerLifecycleConfigFile) error {
+	if _, err := resolveDurationSetting(false, 0, lc.ShutdownTimeout, "server.shutdown_timeout"); err != nil {
+		return err
+	}
+	if _, err := resolveDurationSetting(false, 0, lc.ShutdownDelay, "server.shutdown_delay"); err != nil {
+		return err
+	}
+	if _, err := resolveDurationSetting(false, 0, lc.ReloadInterval, "server.reload_interval"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func resolveReconcileInterval(flagChanged bool, flagVal time.Duration, yamlVal string) (time.Duration, error) {
+	interval := flagVal
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	if strings.TrimSpace(yamlVal) != "" {
+		parsed, err := time.ParseDuration(strings.TrimSpace(yamlVal))
+		if err != nil {
+			return 0, fmt.Errorf("invalid reconcile.interval %q: %w", yamlVal, err)
+		}
+		if parsed <= 0 {
+			return 0, fmt.Errorf("invalid reconcile.interval %q: duration must be positive", yamlVal)
+		}
+		if !flagChanged {
+			interval = parsed
+		}
+	}
+	return interval, nil
 }
 
 func resolveDurationSetting(flagChanged bool, flagVal time.Duration, yamlVal, fieldName string) (time.Duration, error) {

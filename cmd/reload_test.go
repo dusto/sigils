@@ -1546,7 +1546,7 @@ auth:
 		"jwt.pub":     pubKey1,
 	})
 
-	rawV1, initCfg, _, initialFiles, err := readConsistentConfigSnapshot(cfgPath, nil)
+	rawV1, initCfg, _, initialFiles, err := readConsistentConfigSnapshot(cfgPath, nil, nil)
 	if err != nil {
 		t.Fatalf("readConsistentConfigSnapshot v1: %v", err)
 	}
@@ -1691,6 +1691,285 @@ func TestReloadConfigRejectsEmptyYAMLAndPreservesBootHTTPGuards(t *testing.T) {
 			bootHandler.ServeHTTP(recBadIP, reqBadIP)
 			if recBadIP.Code != http.StatusForbidden {
 				t.Fatalf("empty YAML stripped CIDR guard: got status %d, want 403", recBadIP.Code)
+			}
+		})
+	}
+}
+
+func TestReloadConfigRejectsUnknownFieldsAndMultipleYAMLDocuments(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "unknown reconcile field",
+			content: "reconcile:\n  disabled_typo: true\n",
+		},
+		{
+			name:    "unknown top-level key",
+			content: "reconcile:\n  disabled: true\nunknown_section:\n  enabled: true\n",
+		},
+		{
+			name:    "second YAML document with content",
+			content: "reconcile:\n  disabled: true\n---\nreconcile:\n  disabled: false\n",
+		},
+		{
+			name:    "trailing second document separator",
+			content: "reconcile:\n  disabled: true\n---\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "server.yaml")
+			yamlV1 := "reconcile:\n  disabled: true\n"
+			if err := os.WriteFile(cfgPath, []byte(yamlV1), 0o600); err != nil {
+				t.Fatalf("WriteFile v1: %v", err)
+			}
+
+			var initCfg ServerConfigFile
+			initCfg.Reconcile.Disabled = true
+
+			reconcileCh := make(chan local.ReconcileSettings, 4)
+			reg := prometheus.NewRegistry()
+			rc := newReloadController(reloadControllerConfig{
+				ConfigFile:         cfgPath,
+				InitialCfg:         initCfg,
+				InitialConfigRaw:   []byte(yamlV1),
+				ActiveExecutorMode: "local",
+				ReconcileUpdates:   reconcileCh,
+				Registry:           reg,
+			})
+			defer func() { _ = rc.Close() }()
+
+			if err := os.WriteFile(cfgPath, []byte(tc.content), 0o600); err != nil {
+				t.Fatalf("WriteFile candidate: %v", err)
+			}
+			if reloaded, err := rc.ReloadConfig(ctx, false); err == nil || reloaded {
+				t.Fatalf("expected ReloadConfig to reject %s, got reloaded=%v err=%v", tc.name, reloaded, err)
+			}
+			if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "error"); got != 1 {
+				t.Fatalf("expected error counter=1, got %v", got)
+			}
+			if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got != 0 {
+				t.Fatalf("expected success counter=0, got %v", got)
+			}
+			select {
+			case upd := <-reconcileCh:
+				t.Fatalf("rejected config unexpectedly published reconcile update %+v", upd)
+			default:
+			}
+		})
+	}
+}
+
+func TestReloadConfigReadsConsistentGenerationAcrossYAMLAndServerTLS(t *testing.T) {
+	ctx := context.Background()
+
+	mountDir := t.TempDir()
+	cfgPath := filepath.Join(mountDir, "server.yaml")
+	certPath := filepath.Join(mountDir, "tls.crt")
+	keyPath := filepath.Join(mountDir, "tls.key")
+
+	cert1, key1 := generateTestTLSCertKey(t, 12)
+	cert2, key2 := generateTestTLSCertKey(t, 36)
+	cert3, key3 := generateTestTLSCertKey(t, 72)
+
+	makeYAML := func(disabled bool, interval string) []byte {
+		val := "false"
+		if disabled {
+			val = "true"
+		}
+		return []byte("reconcile:\n  disabled: " + val + "\n  interval: " + interval + "\ntls:\n  cert_file: " + certPath + "\n  key_file: " + keyPath + "\n")
+	}
+
+	writeK8sMountVersion(t, mountDir, "..v1", map[string][]byte{
+		"server.yaml": makeYAML(false, "30s"),
+		"tls.crt":     cert1,
+		"tls.key":     key1,
+	})
+
+	extraTLSFn := func(cfg ServerConfigFile) []string {
+		return candidateTLSFiles(cfg.TLS, reloadCLIOverrides{})
+	}
+	rawV1, initCfg, _, initialFiles, err := readConsistentConfigSnapshot(cfgPath, extraTLSFn, nil)
+	if err != nil {
+		t.Fatalf("readConsistentConfigSnapshot v1: %v", err)
+	}
+	initTLSOpts, err := resolveTLSOptions(initCfg.TLS, reloadCLIOverrides{})
+	if err != nil || initTLSOpts == nil {
+		t.Fatalf("resolveTLSOptions v1: opts=%v err=%v", initTLSOpts, err)
+	}
+	prepV1, err := sigilscrypto.PrepareServerTLSFromBytes(*initTLSOpts, initialFiles[certPath], initialFiles[keyPath], nil)
+	if err != nil {
+		t.Fatalf("PrepareServerTLSFromBytes v1: %v", err)
+	}
+	tlsReloader, err := sigilscrypto.NewServerTLSReloaderFromPrepared(prepV1, nil)
+	if err != nil {
+		t.Fatalf("NewServerTLSReloaderFromPrepared v1: %v", err)
+	}
+
+	// Capture expected leaf NotAfter for cert3 so we can verify generation 3 was published.
+	prepV3, err := sigilscrypto.PrepareServerTLSFromBytes(*initTLSOpts, cert3, key3, nil)
+	if err != nil {
+		t.Fatalf("PrepareServerTLSFromBytes v3: %v", err)
+	}
+	tlsV3Ref, err := sigilscrypto.NewServerTLSReloaderFromPrepared(prepV3, nil)
+	if err != nil {
+		t.Fatalf("NewServerTLSReloaderFromPrepared v3: %v", err)
+	}
+	wantV3NotAfter := tlsV3Ref.LeafNotAfter()
+
+	reconcileCh := make(chan local.ReconcileSettings, 4)
+	rc := newReloadController(reloadControllerConfig{
+		ConfigFile:          cfgPath,
+		InitialCfg:          initCfg,
+		InitialConfigRaw:    rawV1,
+		InitialWatchedFiles: initialFiles,
+		TLSReloader:         tlsReloader,
+		ActiveExecutorMode:  "local",
+		ReconcileUpdates:    reconcileCh,
+	})
+	defer func() { _ = rc.Close() }()
+
+	// Stage v2 (reconcile.disabled=true, interval=30s, cert2), then swap ..data to v3
+	// (reconcile.disabled=false, interval=15s, cert3) immediately after ReloadConfig reads
+	// v2/server.yaml and before it reads tls.crt/tls.key.
+	writeK8sMountVersion(t, mountDir, "..v2", map[string][]byte{
+		"server.yaml": makeYAML(true, "30s"),
+		"tls.crt":     cert2,
+		"tls.key":     key2,
+	})
+	swapped := false
+	rc.afterConfigRead = func() {
+		if !swapped {
+			swapped = true
+			writeK8sMountVersion(t, mountDir, "..v3", map[string][]byte{
+				"server.yaml": makeYAML(false, "15s"),
+				"tls.crt":     cert3,
+				"tls.key":     key3,
+			})
+		}
+	}
+
+	reloaded, err := rc.ReloadConfig(ctx, false)
+	if err != nil || !reloaded {
+		t.Fatalf("ReloadConfig across YAML+TLS ..data swap: reloaded=%v err=%v", reloaded, err)
+	}
+
+	// Consistent v3 generation MUST be published: reconcile.disabled=false & interval=15s paired
+	// with cert3, NEVER v2's reconcile.disabled=true paired with v3's cert3!
+	select {
+	case upd := <-reconcileCh:
+		if upd.Disabled || upd.Interval != 15*time.Second {
+			t.Fatalf("torn ..data generation published %+v alongside v3 certificate, want disabled=false interval=15s", upd)
+		}
+	default:
+		t.Fatalf("expected reconcile update for consistent v3 generation")
+	}
+	if got := tlsReloader.LeafNotAfter(); !got.Equal(wantV3NotAfter) {
+		t.Fatalf("expected v3 certificate LeafNotAfter=%v, got %v", wantV3NotAfter, got)
+	}
+}
+
+func TestReloadConfigRejectsInvalidLifecycleDurationsTable(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name         string
+		yamlContent  string
+		executorMode string
+		overrides    reloadCLIOverrides
+		wantErr      bool
+	}{
+		{
+			name:        "invalid server.shutdown_timeout",
+			yamlContent: "server:\n  shutdown_timeout: bad\n",
+			wantErr:     true,
+		},
+		{
+			name:        "negative server.shutdown_delay",
+			yamlContent: "server:\n  shutdown_delay: -5s\n",
+			wantErr:     true,
+		},
+		{
+			name:        "invalid server.reload_interval",
+			yamlContent: "server:\n  reload_interval: nope\n",
+			wantErr:     true,
+		},
+		{
+			name:         "invalid reconcile.interval rejected even with CLI override",
+			yamlContent:  "reconcile:\n  interval: bad\n",
+			executorMode: "local",
+			overrides:    reloadCLIOverrides{reconcileIntervalChanged: true, flagReconcileInterval: 15 * time.Second},
+			wantErr:      true,
+		},
+		{
+			name:         "non-positive reconcile.interval rejected in grpc mode",
+			yamlContent:  "reconcile:\n  interval: 0s\n",
+			executorMode: "grpc",
+			overrides: reloadCLIOverrides{
+				executorModeChanged:  true,
+				flagExecutorMode:     "grpc",
+				flagExecutorEndpoint: "http://127.0.0.1:9999",
+				flagExecutorIssuer:   "https://exec.local",
+				flagExecutorSubject:  "worker-1",
+			},
+			wantErr: true,
+		},
+		{
+			name:        "valid lifecycle durations accepted",
+			yamlContent: "server:\n  shutdown_timeout: 30s\n  shutdown_delay: 5s\n  reload_interval: 15s\n",
+			wantErr:     false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "server.yaml")
+			yamlV1 := "reconcile:\n  disabled: false\n"
+			if err := os.WriteFile(cfgPath, []byte(yamlV1), 0o600); err != nil {
+				t.Fatalf("WriteFile v1: %v", err)
+			}
+
+			mode := tc.executorMode
+			if mode == "" {
+				mode = "local"
+			}
+			reg := prometheus.NewRegistry()
+			rc := newReloadController(reloadControllerConfig{
+				ConfigFile:         cfgPath,
+				InitialCfg:         ServerConfigFile{},
+				InitialConfigRaw:   []byte(yamlV1),
+				Overrides:          tc.overrides,
+				ActiveExecutorMode: mode,
+				Registry:           reg,
+			})
+			defer func() { _ = rc.Close() }()
+
+			if err := os.WriteFile(cfgPath, []byte(tc.yamlContent), 0o600); err != nil {
+				t.Fatalf("WriteFile candidate: %v", err)
+			}
+			reloaded, err := rc.ReloadConfig(ctx, false)
+			if tc.wantErr {
+				if err == nil || reloaded {
+					t.Fatalf("expected ReloadConfig error for %s, got reloaded=%v err=%v", tc.name, reloaded, err)
+				}
+				if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "error"); got != 1 {
+					t.Fatalf("expected error counter=1, got %v", got)
+				}
+				if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got != 0 {
+					t.Fatalf("expected success counter=0, got %v", got)
+				}
+				return
+			}
+			if err != nil || !reloaded {
+				t.Fatalf("expected valid lifecycle durations to reload cleanly, got reloaded=%v err=%v", reloaded, err)
+			}
+			if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got != 1 {
+				t.Fatalf("expected success counter=1, got %v", got)
 			}
 		})
 	}

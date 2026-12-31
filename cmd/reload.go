@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -410,12 +411,23 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 	}
 
 	configPath := strings.TrimSpace(rc.cfg.ConfigFile)
-	_, nextCfg, nextFP, watchedFiles, err := readConsistentConfigSnapshot(configPath, rc.afterConfigRead)
+	var extraTLSPathsFn func(ServerConfigFile) []string
+	if rc.cfg.TLSReloader != nil && !rc.cfg.Overrides.h2cOrBootstrap {
+		extraTLSPathsFn = func(cfg ServerConfigFile) []string {
+			return candidateTLSFiles(cfg.TLS, rc.cfg.Overrides)
+		}
+	}
+	_, nextCfg, nextFP, watchedFiles, err := readConsistentConfigSnapshot(configPath, extraTLSPathsFn, rc.afterConfigRead)
 	if err != nil {
 		// If YAML parsed into a candidate config before a referenced file failed to read,
 		// still track candidate watch dirs so fsnotify notices when missing files appear.
 		var partialErr *partialConfigSnapshotError
 		if errors.As(err, &partialErr) {
+			if !force && partialErr.cfgFP != "" && partialErr.cfgFP == rc.configFingerprint {
+				// Config and its JWT/enricher dependencies did not change; an error reading
+				// an unchanged server TLS file is handled by ReloadTLS() alone.
+				return false, nil
+			}
 			rc.pendingWatchFiles = rc.candidateWatchFiles(configPath, partialErr.cfg)
 		}
 		rc.recordConfigError()
@@ -439,21 +451,24 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 	reloadCtx, cancel := context.WithTimeout(ctx, defaultReloadTimeout)
 	defer cancel()
 
-	// 1. Validate reconcile settings (if local executor mode).
+	// 0. Validate restart-only lifecycle durations with the same rules enforced at startup so
+	// hot-reload never accepts a configuration that would fail on the next restart.
+	if lErr := validateLifecycleDurations(nextCfg.Server); lErr != nil {
+		rc.recordConfigError()
+		return false, lErr
+	}
+	if nextCfg.Server != rc.currentCfg.Server {
+		rc.logger.Warn("server lifecycle duration changes require server restart; keeping active lifecycle timings")
+	}
+
+	// 1. Validate reconcile settings using the same rules enforced at startup.
 	var nextReconcile local.ReconcileSettings
+	interval, rErr := resolveReconcileInterval(rc.cfg.Overrides.reconcileIntervalChanged, rc.cfg.Overrides.flagReconcileInterval, nextCfg.Reconcile.Interval)
+	if rErr != nil {
+		rc.recordConfigError()
+		return false, rErr
+	}
 	if rc.cfg.ActiveExecutorMode == "local" {
-		interval := rc.cfg.Overrides.flagReconcileInterval
-		if interval <= 0 {
-			interval = 30 * time.Second
-		}
-		if !rc.cfg.Overrides.reconcileIntervalChanged && strings.TrimSpace(nextCfg.Reconcile.Interval) != "" {
-			parsed, pErr := time.ParseDuration(strings.TrimSpace(nextCfg.Reconcile.Interval))
-			if pErr != nil || parsed <= 0 {
-				rc.recordConfigError()
-				return false, fmt.Errorf("invalid reconcile.interval %q: %w", nextCfg.Reconcile.Interval, pErr)
-			}
-			interval = parsed
-		}
 		nextReconcile = local.ReconcileSettings{
 			Interval: interval,
 			Disabled: nextCfg.Reconcile.Disabled,
@@ -536,7 +551,8 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 		updateRemoteExecutor = true
 	}
 
-	// 4. Validate and prepare optional YAML TLS snapshot once before mutating any live handler (S-0013 R2, R3).
+	// 4. Validate and prepare optional YAML TLS snapshot from the exact consistent snapshot bytes
+	// captured above (never re-reading disk so TLS certs cannot come from a different generation).
 	// Removing both cert_file and key_file while a TLS listener is active fails closed rather than silently skipping TLS.
 	var nextTLS *sigilscrypto.PreparedServerTLS
 	if rc.cfg.TLSReloader != nil && !rc.cfg.Overrides.h2cOrBootstrap {
@@ -549,7 +565,12 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 			rc.recordConfigError()
 			return false, errors.New("TLS certificate and key are required while a TLS listener is active")
 		}
-		prepared, vErr := sigilscrypto.PrepareServerTLSContext(reloadCtx, *resolvedTLS)
+		prepared, vErr := sigilscrypto.PrepareServerTLSFromBytes(
+			*resolvedTLS,
+			watchedFiles[strings.TrimSpace(resolvedTLS.CertFile)],
+			watchedFiles[strings.TrimSpace(resolvedTLS.KeyFile)],
+			watchedFiles[strings.TrimSpace(resolvedTLS.ClientCAFile)],
+		)
 		if vErr != nil {
 			rc.recordConfigError()
 			return false, fmt.Errorf("validate updated TLS config: %w", vErr)
@@ -804,8 +825,9 @@ func configWatchedFiles(configFile string, cfg ServerConfigFile) []string {
 }
 
 type partialConfigSnapshotError struct {
-	cfg ServerConfigFile
-	err error
+	cfg   ServerConfigFile
+	cfgFP string
+	err   error
 }
 
 func (e *partialConfigSnapshotError) Error() string { return e.err.Error() }
@@ -815,8 +837,9 @@ func parseServerConfigYAML(configPath string, raw []byte) (ServerConfigFile, err
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return ServerConfigFile{}, fmt.Errorf("parse server config %s: file is empty", configPath)
 	}
+	nodeDec := yaml.NewDecoder(bytes.NewReader(raw))
 	var doc yaml.Node
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
+	if err := nodeDec.Decode(&doc); err != nil {
 		return ServerConfigFile{}, fmt.Errorf("parse server config %s: %w", configPath, err)
 	}
 	if doc.Kind == 0 || len(doc.Content) == 0 {
@@ -826,11 +849,41 @@ func parseServerConfigYAML(configPath string, raw []byte) (ServerConfigFile, err
 	if root.Kind != yaml.MappingNode || len(root.Content) == 0 {
 		return ServerConfigFile{}, fmt.Errorf("parse server config %s: configuration must be a non-empty YAML mapping", configPath)
 	}
+	// Reject any subsequent YAML document (including trailing `---` documents).
+	var extra yaml.Node
+	if err := nodeDec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return ServerConfigFile{}, fmt.Errorf("parse server config %s: invalid trailing document: %w", configPath, err)
+		}
+		return ServerConfigFile{}, fmt.Errorf("parse server config %s: multiple YAML documents are not supported", configPath)
+	}
+
+	// Strictly decode with KnownFields(true) so typos (e.g. misspelled reconcile.disabled) fail closed.
 	var cfg ServerConfigFile
-	if err := root.Decode(&cfg); err != nil {
+	strictDec := yaml.NewDecoder(bytes.NewReader(raw))
+	strictDec.KnownFields(true)
+	if err := strictDec.Decode(&cfg); err != nil {
 		return ServerConfigFile{}, fmt.Errorf("parse server config %s: %w", configPath, err)
 	}
 	return cfg, nil
+}
+
+func mergeUniquePaths(groups ...[]string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, g := range groups {
+		for _, p := range g {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				out = append(out, p)
+			}
+		}
+	}
+	return out
 }
 
 func evalSymlinkOrClean(p string) string {
@@ -845,10 +898,13 @@ func evalSymlinkOrClean(p string) string {
 	return filepath.Clean(p)
 }
 
-// readConsistentConfigSnapshot reads server.yaml and all referenced watched files from a single
-// consistent generation so a concurrent Kubernetes ..data symlink swap cannot pair older YAML
-// policies with newer signing keys (or vice versa).
-func readConsistentConfigSnapshot(configPath string, afterConfigRead func()) (raw []byte, cfg ServerConfigFile, fp string, files map[string][]byte, err error) {
+// readConsistentConfigSnapshot reads server.yaml, referenced JWT/enricher files, and any
+// extraPathsFn files (such as server TLS keypairs and client CAs) from a single consistent
+// generation so a concurrent Kubernetes ..data symlink swap cannot mix YAML settings with
+// keys or certificates from a different generation.
+// The returned fp hashes only configWatchedFiles(configPath, cfg) while files contains bytes
+// for every file read across both configWatchedFiles and extraPathsFn.
+func readConsistentConfigSnapshot(configPath string, extraPathsFn func(ServerConfigFile) []string, afterConfigRead func()) (raw []byte, cfg ServerConfigFile, fp string, files map[string][]byte, err error) {
 	const maxAttempts = 5
 	for attempt := range maxAttempts {
 		if attempt > 0 {
@@ -868,22 +924,27 @@ func readConsistentConfigSnapshot(configPath string, afterConfigRead func()) (ra
 			afterConfigRead()
 		}
 
-		paths := configWatchedFiles(configPath, cfg)
-		if len(paths) == 1 && paths[0] == configPath {
-			fp, files, err = computeFilesFingerprint(paths, map[string][]byte{configPath: raw})
+		cfgPaths := configWatchedFiles(configPath, cfg)
+		var extraPaths []string
+		if extraPathsFn != nil {
+			extraPaths = extraPathsFn(cfg)
+		}
+		allPaths := mergeUniquePaths(cfgPaths, extraPaths)
+		if len(allPaths) == 1 && allPaths[0] == configPath {
+			fp, files, err = computeFilesFingerprint(cfgPaths, map[string][]byte{configPath: raw})
 			return raw, cfg, fp, files, err
 		}
 
-		beforeTargets := make(map[string]string, len(paths))
+		beforeTargets := make(map[string]string, len(allPaths))
 		beforeTargets[configPath] = beforeCfgTarget
-		for _, p := range paths {
+		for _, p := range allPaths {
 			if p == configPath {
 				continue
 			}
 			beforeTargets[p] = evalSymlinkOrClean(p)
 		}
 
-		fp, files, err = computeFilesFingerprint(paths, map[string][]byte{configPath: raw})
+		_, files, err = computeFilesFingerprint(allPaths, map[string][]byte{configPath: raw})
 		if err != nil {
 			if attempt < maxAttempts-1 {
 				// Retry in case a referenced file was transiently swapped mid-read.
@@ -891,7 +952,8 @@ func readConsistentConfigSnapshot(configPath string, afterConfigRead func()) (ra
 					continue
 				}
 			}
-			return nil, ServerConfigFile{}, "", nil, &partialConfigSnapshotError{cfg: cfg, err: err}
+			cfgFP, _, _ := computeFilesFingerprint(cfgPaths, map[string][]byte{configPath: raw})
+			return nil, ServerConfigFile{}, "", nil, &partialConfigSnapshotError{cfg: cfg, cfgFP: cfgFP, err: err}
 		}
 
 		consistent := evalSymlinkOrClean(configPath) == beforeCfgTarget
@@ -902,7 +964,7 @@ func readConsistentConfigSnapshot(configPath string, afterConfigRead func()) (ra
 			}
 		}
 		if consistent {
-			for _, p := range paths {
+			for _, p := range allPaths {
 				if p == configPath {
 					continue
 				}
@@ -918,7 +980,8 @@ func readConsistentConfigSnapshot(configPath string, afterConfigRead func()) (ra
 			}
 		}
 		if consistent {
-			return raw, cfg, fp, files, nil
+			fp, _, err = computeFilesFingerprint(cfgPaths, files)
+			return raw, cfg, fp, files, err
 		}
 	}
 	return nil, ServerConfigFile{}, "", nil, &partialConfigSnapshotError{

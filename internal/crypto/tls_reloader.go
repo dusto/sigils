@@ -85,6 +85,34 @@ func PrepareServerTLSContext(ctx context.Context, opts TLSOptions) (*PreparedSer
 	return nil, lastErr
 }
 
+// PrepareServerTLSFromBytes validates and builds an immutable server TLS snapshot from
+// pre-read file bytes without reopening files on disk (S-0013 R2, R3).
+func PrepareServerTLSFromBytes(opts TLSOptions, certBytes, keyBytes, caBytes []byte) (*PreparedServerTLS, error) {
+	normalized := normalizeServerTLSOptions(opts)
+	raw, err := buildRawServerTLSFiles(normalized, certBytes, keyBytes, caBytes)
+	if err != nil {
+		return nil, err
+	}
+	return buildPreparedServerTLS(normalized, raw)
+}
+
+// NewServerTLSReloaderFromPrepared creates a ServerTLSReloader initialized directly from
+// a previously validated PreparedServerTLS snapshot without re-reading disk.
+func NewServerTLSReloaderFromPrepared(snap *PreparedServerTLS, logger *slog.Logger) (*ServerTLSReloader, error) {
+	if snap == nil || snap.cfg == nil {
+		return nil, errors.New("prepared server TLS snapshot is required")
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	r := &ServerTLSReloader{
+		opts:   normalizeServerTLSOptions(snap.opts),
+		logger: logger,
+	}
+	r.storeStateLocked(snap.cfg, snap.fingerprint, snap.leafNotAfter, snap.clientCANotAfter)
+	return r, nil
+}
+
 // NewServerTLSReloader loads and validates the initial TLS/mTLS configuration and returns a reloader
 // whose TLSConfig() can be passed directly to net/http.Server.
 func NewServerTLSReloader(opts TLSOptions, logger *slog.Logger) (*ServerTLSReloader, error) {
@@ -270,6 +298,35 @@ func readServerTLSFiles(opts TLSOptions) (rawServerTLSFiles, error) {
 		return rawServerTLSFiles{}, errors.New("incomplete TLS configuration: both certificate and private key must be provided")
 	}
 
+	var certBytes, keyBytes, caBytes []byte
+	if hasCertFile {
+		var err error
+		certBytes, err = os.ReadFile(opts.CertFile)
+		if err != nil {
+			return rawServerTLSFiles{}, fmt.Errorf("read server TLS cert %s: %w", opts.CertFile, err)
+		}
+		keyBytes, err = os.ReadFile(opts.KeyFile)
+		if err != nil {
+			return rawServerTLSFiles{}, fmt.Errorf("read server TLS key %s: %w", opts.KeyFile, err)
+		}
+	}
+	if opts.ClientCAFile != "" {
+		var err error
+		caBytes, err = os.ReadFile(opts.ClientCAFile)
+		if err != nil {
+			return rawServerTLSFiles{}, fmt.Errorf("read client CA file %s: %w", opts.ClientCAFile, err)
+		}
+	}
+	return buildRawServerTLSFiles(opts, certBytes, keyBytes, caBytes)
+}
+
+func buildRawServerTLSFiles(opts TLSOptions, certBytes, keyBytes, caBytes []byte) (rawServerTLSFiles, error) {
+	hasCertFile := opts.CertFile != ""
+	hasKeyFile := opts.KeyFile != ""
+	if hasCertFile != hasKeyFile {
+		return rawServerTLSFiles{}, errors.New("incomplete TLS configuration: both certificate and private key must be provided")
+	}
+
 	raw := rawServerTLSFiles{
 		hasCertFile: hasCertFile,
 	}
@@ -277,14 +334,6 @@ func readServerTLSFiles(opts TLSOptions) (rawServerTLSFiles, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "pqc=%t|req=%t|protos=%s|", opts.PQCOnly, opts.RequireClientC, strings.Join(opts.NextProtos, ","))
 	if hasCertFile {
-		certBytes, err := os.ReadFile(opts.CertFile)
-		if err != nil {
-			return rawServerTLSFiles{}, fmt.Errorf("read server TLS cert %s: %w", opts.CertFile, err)
-		}
-		keyBytes, err := os.ReadFile(opts.KeyFile)
-		if err != nil {
-			return rawServerTLSFiles{}, fmt.Errorf("read server TLS key %s: %w", opts.KeyFile, err)
-		}
 		raw.certBytes = certBytes
 		raw.keyBytes = keyBytes
 		b.WriteString("cert=")
@@ -295,10 +344,6 @@ func readServerTLSFiles(opts TLSOptions) (rawServerTLSFiles, error) {
 		b.WriteByte('|')
 	}
 	if opts.ClientCAFile != "" {
-		caBytes, err := os.ReadFile(opts.ClientCAFile)
-		if err != nil {
-			return rawServerTLSFiles{}, fmt.Errorf("read client CA file %s: %w", opts.ClientCAFile, err)
-		}
 		raw.hasClientCA = true
 		raw.caBytes = caBytes
 		b.WriteString("ca=")
