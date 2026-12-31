@@ -117,6 +117,7 @@ type reloadCLIOverrides struct {
 type reloadControllerConfig struct {
 	ConfigFile         string
 	InitialCfg         ServerConfigFile
+	InitialConfigRaw   []byte
 	BootstrapTokens    []auth.StaticBootstrapToken
 	Overrides          reloadCLIOverrides
 	ActiveExecutorMode string
@@ -145,6 +146,9 @@ type reloadControllerConfig struct {
 type reloadController struct {
 	cfg reloadControllerConfig
 
+	subprocCtx    context.Context
+	subprocCancel context.CancelFunc
+
 	mu                sync.Mutex
 	currentCfg        ServerConfigFile
 	configFingerprint string
@@ -155,6 +159,10 @@ type reloadController struct {
 	metrics           *reloadMetrics
 	logger            *slog.Logger
 	debounce          time.Duration
+
+	// afterConfigRead is an optional test hook invoked immediately after reading ConfigFile
+	// and before computing watched-file fingerprints.
+	afterConfigRead func()
 }
 
 func newReloadController(cfg reloadControllerConfig) *reloadController {
@@ -164,8 +172,11 @@ func newReloadController(cfg reloadControllerConfig) *reloadController {
 	if cfg.Debounce <= 0 {
 		cfg.Debounce = defaultReloadDebounce
 	}
+	subprocCtx, subprocCancel := context.WithCancel(context.Background())
 	rc := &reloadController{
 		cfg:              cfg,
+		subprocCtx:       subprocCtx,
+		subprocCancel:    subprocCancel,
 		currentCfg:       cfg.InitialCfg,
 		cleanupEnrichers: cfg.CleanupEnrichers,
 		watchedDirs:      make(map[string]struct{}),
@@ -173,15 +184,22 @@ func newReloadController(cfg reloadControllerConfig) *reloadController {
 		logger:           cfg.Logger,
 		debounce:         cfg.Debounce,
 	}
+	var initialFiles map[string][]byte
 	if cfg.ConfigFile != "" {
-		if fp, err := computeFilesFingerprint(configWatchedFiles(cfg.ConfigFile, cfg.InitialCfg)); err == nil {
+		configPath := strings.TrimSpace(cfg.ConfigFile)
+		var preRead map[string][]byte
+		if cfg.InitialConfigRaw != nil {
+			preRead = map[string][]byte{configPath: cfg.InitialConfigRaw}
+		}
+		if fp, files, err := computeFilesFingerprint(configWatchedFiles(configPath, cfg.InitialCfg), preRead); err == nil {
 			rc.configFingerprint = fp
+			initialFiles = files
 		}
 		if rc.metrics != nil {
 			rc.metrics.configLastSuccessTS.SetToCurrentTime()
 		}
 	}
-	rc.enricherFP = computeEnrichersFingerprint(cfg.InitialCfg.Enrichers)
+	rc.enricherFP = computeEnrichersFingerprint(cfg.InitialCfg.Enrichers, initialFiles)
 	rc.remoteExecutorFP = computeRemoteExecutorFingerprint(cfg.InitialCfg, cfg.Overrides)
 	rc.recordTLSMetrics()
 	return rc
@@ -189,6 +207,9 @@ func newReloadController(cfg reloadControllerConfig) *reloadController {
 
 // Close releases any active subprocess enrichers owned by the controller.
 func (rc *reloadController) Close() error {
+	if rc.subprocCancel != nil {
+		rc.subprocCancel()
+	}
 	rc.mu.Lock()
 	fn := rc.cleanupEnrichers
 	rc.cleanupEnrichers = nil
@@ -317,6 +338,8 @@ func (rc *reloadController) ReloadTLS() (bool, error) {
 	if rc.cfg.TLSReloader == nil {
 		return false, nil
 	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
 	reloaded, err := rc.cfg.TLSReloader.Reload()
 	if err != nil {
 		if rc.metrics != nil {
@@ -345,20 +368,31 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 	}
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
+	if rc.subprocCtx != nil && rc.subprocCtx.Err() != nil {
+		return false, rc.subprocCtx.Err()
+	}
 
-	raw, err := os.ReadFile(rc.cfg.ConfigFile)
+	configPath := strings.TrimSpace(rc.cfg.ConfigFile)
+	raw, err := os.ReadFile(configPath)
 	if err != nil {
 		rc.recordConfigError()
-		return false, fmt.Errorf("read server config %s: %w", rc.cfg.ConfigFile, err)
+		return false, fmt.Errorf("read server config %s: %w", configPath, err)
+	}
+	if rc.afterConfigRead != nil {
+		rc.afterConfigRead()
 	}
 
 	var nextCfg ServerConfigFile
 	if err := yaml.Unmarshal(raw, &nextCfg); err != nil {
 		rc.recordConfigError()
-		return false, fmt.Errorf("parse server config %s: %w", rc.cfg.ConfigFile, err)
+		return false, fmt.Errorf("parse server config %s: %w", configPath, err)
 	}
 
-	nextFP, err := computeFilesFingerprint(configWatchedFiles(rc.cfg.ConfigFile, nextCfg))
+	// Hash the exact YAML bytes parsed above so a concurrent ConfigMap ..data swap
+	// can never record a newer digest for an older parsed configuration.
+	nextFP, watchedFiles, err := computeFilesFingerprint(configWatchedFiles(configPath, nextCfg), map[string][]byte{
+		configPath: raw,
+	})
 	if err != nil {
 		rc.recordConfigError()
 		return false, err
@@ -467,10 +501,8 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 		updateRemoteExecutor = true
 	}
 
-	// 4. Validate optional YAML TLS overrides (if TLS reloader is active and not pinned to h2c/bootstrap).
-	var (
-		nextTLSOpts *sigilscrypto.TLSOptions
-	)
+	// 4. Validate and prepare optional YAML TLS snapshot once before mutating any live handler (S-0013 R2, R3).
+	var nextTLS *sigilscrypto.PreparedServerTLS
 	if rc.cfg.TLSReloader != nil && !rc.cfg.Overrides.h2cOrBootstrap {
 		resolvedTLS, tErr := resolveTLSOptions(nextCfg.TLS, rc.cfg.Overrides)
 		if tErr != nil {
@@ -478,16 +510,18 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 			return false, tErr
 		}
 		if resolvedTLS != nil {
-			if _, vErr := sigilscrypto.NewServerTLSConfig(*resolvedTLS); vErr != nil {
+			prepared, vErr := sigilscrypto.PrepareServerTLSContext(reloadCtx, *resolvedTLS)
+			if vErr != nil {
 				rc.recordConfigError()
 				return false, fmt.Errorf("validate updated TLS config: %w", vErr)
 			}
-			nextTLSOpts = resolvedTLS
+			nextTLS = prepared
 		}
 	}
 
 	// 5. Build replacement enrichers ONLY if enricher config or enricher TLS files changed.
-	nextEnricherFP := computeEnrichersFingerprint(nextCfg.Enrichers)
+	// Bind subprocess enricher lifetime to rc.subprocCtx (server lifetime) while bounding only startup with reloadCtx.
+	nextEnricherFP := computeEnrichersFingerprint(nextCfg.Enrichers, watchedFiles)
 	var (
 		newEnrichers     []inventory.Enricher
 		newCleanup       func() error
@@ -495,7 +529,7 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 	)
 	if nextEnricherFP != rc.enricherFP && rc.cfg.EnricherRouter != nil {
 		var eErr error
-		newEnrichers, newCleanup, eErr = buildEnrichers(reloadCtx, nextCfg.Enrichers)
+		newEnrichers, newCleanup, eErr = buildEnrichers(rc.subprocCtx, reloadCtx, nextCfg.Enrichers)
 		if eErr != nil {
 			rc.recordConfigError()
 			return false, fmt.Errorf("rebuild enrichers: %w", eErr)
@@ -542,10 +576,8 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 			}
 		}
 	}
-	if nextTLSOpts != nil && rc.cfg.TLSReloader != nil {
-		if reloaded, tErr := rc.cfg.TLSReloader.UpdateOptions(*nextTLSOpts); tErr != nil {
-			rc.logger.Warn("failed to apply updated YAML TLS options after config reload", "error", tErr)
-		} else if reloaded {
+	if nextTLS != nil && rc.cfg.TLSReloader != nil {
+		if rc.cfg.TLSReloader.ApplyPrepared(nextTLS) {
 			rc.recordTLSMetrics()
 			if rc.metrics != nil {
 				rc.metrics.tlsReloads.WithLabelValues("success").Inc()
@@ -657,22 +689,28 @@ func configWatchedFiles(configFile string, cfg ServerConfigFile) []string {
 	return out
 }
 
-func computeFilesFingerprint(paths []string) (string, error) {
+func computeFilesFingerprint(paths []string, preRead map[string][]byte) (string, map[string][]byte, error) {
+	files := make(map[string][]byte, len(paths))
 	var b strings.Builder
 	for _, p := range paths {
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			return "", fmt.Errorf("read watched file %s: %w", p, err)
+		raw, ok := preRead[p]
+		if !ok {
+			var err error
+			raw, err = os.ReadFile(p)
+			if err != nil {
+				return "", nil, fmt.Errorf("read watched file %s: %w", p, err)
+			}
 		}
+		files[p] = raw
 		b.WriteString(p)
 		b.WriteByte('=')
 		b.WriteString(sigilscrypto.SHA384Hex(raw))
 		b.WriteByte('\n')
 	}
-	return sigilscrypto.SHA384Hex([]byte(b.String())), nil
+	return sigilscrypto.SHA384Hex([]byte(b.String())), files, nil
 }
 
-func computeEnrichersFingerprint(cfgs []EnricherConfig) string {
+func computeEnrichersFingerprint(cfgs []EnricherConfig, preRead map[string][]byte) string {
 	raw, _ := yaml.Marshal(cfgs)
 	var b strings.Builder
 	b.WriteString(sigilscrypto.SHA384Hex(raw))
@@ -682,12 +720,18 @@ func computeEnrichersFingerprint(cfgs []EnricherConfig) string {
 			if p == "" {
 				continue
 			}
-			if data, err := os.ReadFile(p); err == nil {
-				b.WriteByte('|')
-				b.WriteString(p)
-				b.WriteByte('=')
-				b.WriteString(sigilscrypto.SHA384Hex(data))
+			data, ok := preRead[p]
+			if !ok {
+				var err error
+				data, err = os.ReadFile(p)
+				if err != nil {
+					continue
+				}
 			}
+			b.WriteByte('|')
+			b.WriteString(p)
+			b.WriteByte('=')
+			b.WriteString(sigilscrypto.SHA384Hex(data))
 		}
 	}
 	return sigilscrypto.SHA384Hex([]byte(b.String()))
@@ -730,6 +774,9 @@ func resolveTLSOptions(yamlTLS ServerTLSConfigFile, ov reloadCLIOverrides) (*sig
 	}
 	if cert == "" && key == "" {
 		return nil, nil
+	}
+	if reqClient && clientCA == "" {
+		return nil, errors.New("invalid TLS configuration: require_client_cert requires a client CA file")
 	}
 	return &sigilscrypto.TLSOptions{
 		CertFile:       cert,

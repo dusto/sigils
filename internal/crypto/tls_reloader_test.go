@@ -106,10 +106,14 @@ func TestServerTLSReloaderValidationTable(t *testing.T) {
 	keyPath := filepath.Join(dir, "tls.key")
 	caPath := filepath.Join(dir, "ca.crt")
 	badCAPath := filepath.Join(dir, "bad-ca.crt")
+	emptyPath := filepath.Join(dir, "empty.pem")
+	whitespacePath := filepath.Join(dir, "whitespace.pem")
 	_ = os.WriteFile(certPath, srvCertPEM, 0o600)
 	_ = os.WriteFile(keyPath, srvKeyPEM, 0o600)
 	_ = os.WriteFile(caPath, caPEM, 0o600)
 	_ = os.WriteFile(badCAPath, []byte("not-a-pem"), 0o600)
+	_ = os.WriteFile(emptyPath, nil, 0o600)
+	_ = os.WriteFile(whitespacePath, []byte("   \n\t  "), 0o600)
 
 	tests := []struct {
 		name           string
@@ -125,6 +129,36 @@ func TestServerTLSReloaderValidationTable(t *testing.T) {
 		{
 			name:    "key without cert fails closed",
 			opts:    TLSOptions{KeyFile: keyPath},
+			wantErr: true,
+		},
+		{
+			name:    "empty cert file fails closed",
+			opts:    TLSOptions{CertFile: emptyPath, KeyFile: keyPath},
+			wantErr: true,
+		},
+		{
+			name:    "empty key file fails closed",
+			opts:    TLSOptions{CertFile: certPath, KeyFile: emptyPath},
+			wantErr: true,
+		},
+		{
+			name:    "empty client CA file fails closed",
+			opts:    TLSOptions{CertFile: certPath, KeyFile: keyPath, ClientCAFile: emptyPath},
+			wantErr: true,
+		},
+		{
+			name:    "empty client CA file with require client cert fails closed",
+			opts:    TLSOptions{CertFile: certPath, KeyFile: keyPath, ClientCAFile: emptyPath, RequireClientC: true},
+			wantErr: true,
+		},
+		{
+			name:    "whitespace-only client CA file fails closed",
+			opts:    TLSOptions{CertFile: certPath, KeyFile: keyPath, ClientCAFile: whitespacePath, RequireClientC: true},
+			wantErr: true,
+		},
+		{
+			name:    "require client cert without client CA fails closed",
+			opts:    TLSOptions{CertFile: certPath, KeyFile: keyPath, RequireClientC: true},
 			wantErr: true,
 		},
 		{
@@ -151,6 +185,9 @@ func TestServerTLSReloaderValidationTable(t *testing.T) {
 			r, err := NewServerTLSReloader(tc.opts, nil)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("NewServerTLSReloader err=%v, wantErr=%v", err, tc.wantErr)
+			}
+			if _, cfgErr := NewServerTLSConfig(tc.opts); (cfgErr != nil) != tc.wantErr {
+				t.Fatalf("NewServerTLSConfig err=%v, wantErr=%v", cfgErr, tc.wantErr)
 			}
 			if tc.wantErr {
 				return
@@ -311,5 +348,69 @@ func TestServerTLSReloaderHotReloadCertAndClientCAViaK8sSymlink(t *testing.T) {
 	ser, proto, err = dial(cliBPair)
 	if err != nil || ser != 202 || proto != "h2" {
 		t.Fatalf("expected LKG cert 202 + CA-B to remain active after failed reload, got ser=%d proto=%q err=%v", ser, proto, err)
+	}
+
+	// 5. Zero-byte server cert swap MUST fail reload and retain LKG Cert v2 + ClientCA-B.
+	writeK8sSecretDir(t, secretDir, "..v4-empty-cert", map[string][]byte{
+		"tls.crt": nil,
+		"tls.key": srvKey2PEM,
+		"ca.crt":  clientCAB_PEM,
+	})
+	if reloaded, err := reloader.Reload(); err == nil || reloaded {
+		t.Fatalf("expected reload to fail on empty server cert, got reloaded=%v err=%v", reloaded, err)
+	}
+	ser, proto, err = dial(cliBPair)
+	if err != nil || ser != 202 || proto != "h2" {
+		t.Fatalf("expected LKG cert 202 + CA-B to remain active after empty cert reload, got ser=%d proto=%q err=%v", ser, proto, err)
+	}
+
+	// 6. Zero-byte client CA swap MUST fail reload and MUST NOT downgrade ClientAuth to NoClientCert.
+	writeK8sSecretDir(t, secretDir, "..v5-empty-ca", map[string][]byte{
+		"tls.crt": srvCert2PEM,
+		"tls.key": srvKey2PEM,
+		"ca.crt":  nil,
+	})
+	if reloaded, err := reloader.Reload(); err == nil || reloaded {
+		t.Fatalf("expected reload to fail on empty client CA, got reloaded=%v err=%v", reloaded, err)
+	}
+	ser, proto, err = dial(cliBPair)
+	if err != nil || ser != 202 || proto != "h2" {
+		t.Fatalf("expected LKG cert 202 + CA-B to remain active after empty CA reload, got ser=%d proto=%q err=%v", ser, proto, err)
+	}
+	if _, _, err := dial(cliAPair); err == nil {
+		t.Fatalf("expected client A to remain rejected (mTLS not downgraded) after empty CA reload")
+	}
+
+	// 7. PrepareServerTLS + ApplyPrepared publishes the validated snapshot without re-reading disk.
+	nextDir := t.TempDir()
+	nextCertPath := filepath.Join(nextDir, "tls.crt")
+	nextKeyPath := filepath.Join(nextDir, "tls.key")
+	nextCAPath := filepath.Join(nextDir, "ca.crt")
+	_ = os.WriteFile(nextCertPath, srvCert1PEM, 0o600)
+	_ = os.WriteFile(nextKeyPath, srvKey1PEM, 0o600)
+	_ = os.WriteFile(nextCAPath, clientCAA_PEM, 0o600)
+	snap, err := PrepareServerTLS(TLSOptions{
+		CertFile:       nextCertPath,
+		KeyFile:        nextKeyPath,
+		ClientCAFile:   nextCAPath,
+		RequireClientC: true,
+		NextProtos:     []string{"h2", "http/1.1"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareServerTLS: %v", err)
+	}
+	// Remove files on disk BEFORE publishing to prove ApplyPrepared does not re-read disk.
+	_ = os.Remove(nextCertPath)
+	_ = os.Remove(nextKeyPath)
+	_ = os.Remove(nextCAPath)
+	if !reloader.ApplyPrepared(snap) {
+		t.Fatalf("expected ApplyPrepared to report TLS state changed")
+	}
+	if got := reloader.WatchedFiles(); len(got) != 3 || got[0] != nextCertPath {
+		t.Fatalf("expected WatchedFiles to switch to prepared paths, got %v", got)
+	}
+	ser, proto, err = dial(cliAPair)
+	if err != nil || ser != 101 || proto != "h2" {
+		t.Fatalf("expected prepared cert 101 + CA-A to be active after ApplyPrepared, got ser=%d proto=%q err=%v", ser, proto, err)
 	}
 }

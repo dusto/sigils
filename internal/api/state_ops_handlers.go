@@ -316,22 +316,30 @@ func (h *OperationsHandler) SetRemoteExecutor(remote bool) {
 	h.execMu.Unlock()
 }
 
-func (h *OperationsHandler) snapshotExecutor() (exec plugin.Executor, remote bool, issuer, subject string) {
-	h.execMu.RLock()
-	exec = h.executor
-	remote = h.remoteExecutor
-	issuer = h.executorIssuer
-	subject = h.executorSubject
-	h.execMu.RUnlock()
-	return exec, remote, issuer, subject
+type executorSnapshot struct {
+	exec    plugin.Executor
+	remote  bool
+	issuer  string
+	subject string
 }
 
-func (h *OperationsHandler) isRemoteExecutor() bool {
-	exec, remote, issuer, _ := h.snapshotExecutor()
-	if remote {
+func (s executorSnapshot) isRemote() bool {
+	if s.remote {
 		return true
 	}
-	return exec != nil && issuer != "" && issuer != "sigils:internal"
+	return s.exec != nil && s.issuer != "" && s.issuer != "sigils:internal"
+}
+
+func (h *OperationsHandler) snapshotExecutor() executorSnapshot {
+	h.execMu.RLock()
+	snap := executorSnapshot{
+		exec:    h.executor,
+		remote:  h.remoteExecutor,
+		issuer:  h.executorIssuer,
+		subject: h.executorSubject,
+	}
+	h.execMu.RUnlock()
+	return snap
 }
 
 // Broker handles the Broker ConnectRPC method.
@@ -350,7 +358,7 @@ func initOpProgress(machineIDs []string, dryRun bool) map[string]any {
 	}
 }
 
-func (h *OperationsHandler) prepareOperation(op *store.Operation, execReq *pluginv1.StartOperationRequest) {
+func (h *OperationsHandler) prepareOperation(op *store.Operation, execReq *pluginv1.StartOperationRequest, snap executorSnapshot) {
 	if op.ID == "" {
 		op.ID = uuid.NewString()
 	}
@@ -369,30 +377,32 @@ func (h *OperationsHandler) prepareOperation(op *store.Operation, execReq *plugi
 			op.Progress["machine_states"] = states
 		}
 	}
-	_, _, execIssuer, execSubject := h.snapshotExecutor()
-	if execSubject != "" || execIssuer != "" {
+	if snap.subject != "" || snap.issuer != "" {
 		op.Progress["assigned_executor"] = map[string]any{
-			"issuer":  execIssuer,
-			"subject": execSubject,
+			"issuer":  snap.issuer,
+			"subject": snap.subject,
 		}
 	}
 }
 
 func (h *OperationsHandler) dispatch(ctx context.Context, op *store.Operation, execReq *pluginv1.StartOperationRequest) (*store.Operation, error) {
-	h.prepareOperation(op, execReq)
+	return h.dispatchWithSnapshot(ctx, op, execReq, h.snapshotExecutor())
+}
+
+func (h *OperationsHandler) dispatchWithSnapshot(ctx context.Context, op *store.Operation, execReq *pluginv1.StartOperationRequest, snap executorSnapshot) (*store.Operation, error) {
+	h.prepareOperation(op, execReq, snap)
 	if err := h.store.CreateOperation(ctx, op); err != nil {
 		return nil, toConnectErr(err)
 	}
-	return h.dispatchPersisted(ctx, op, execReq)
+	return h.dispatchPersisted(ctx, op, execReq, snap)
 }
 
-func (h *OperationsHandler) dispatchPersisted(ctx context.Context, op *store.Operation, execReq *pluginv1.StartOperationRequest) (*store.Operation, error) {
-	exec, _, _, _ := h.snapshotExecutor()
-	if exec != nil {
+func (h *OperationsHandler) dispatchPersisted(ctx context.Context, op *store.Operation, execReq *pluginv1.StartOperationRequest, snap executorSnapshot) (*store.Operation, error) {
+	if snap.exec != nil {
 		// Pass ONLY IDs and operational intent — NEVER secrets.Bundle or CA keys (S-0008 R3).
 		execReq.OperationId = op.ID
 		execReq.CallbackEndpoint = h.callbackEndpoint
-		resp, err := exec.StartOperation(ctx, execReq)
+		resp, err := snap.exec.StartOperation(ctx, execReq)
 		if err != nil {
 			_ = h.store.WithTx(ctx, func(tx store.Store) error {
 				cur, gErr := tx.GetOperationForUpdate(ctx, op.ID)
@@ -459,9 +469,9 @@ func (h *OperationsHandler) ApplyMachineConfig(ctx context.Context, req *connect
 		InsecureMaintenanceMode: req.Msg.GetInsecureMaintenanceMode(),
 		DryRun:                  req.Msg.GetDryRun(),
 	}
-	h.prepareOperation(op, execReq)
-
+	execSnap := h.snapshotExecutor()
 	if !req.Msg.GetDryRun() {
+		h.prepareOperation(op, execReq, execSnap)
 		// Atomically claim machine ownership and persist the Operation in one transaction so
 		// only this operation can release the claim and concurrent applies are rejected.
 		if err := h.store.WithTx(ctx, func(tx store.Store) error {
@@ -486,9 +496,9 @@ func (h *OperationsHandler) ApplyMachineConfig(ctx context.Context, req *connect
 		}); err != nil {
 			return nil, toConnectErr(err)
 		}
-		op, err = h.dispatchPersisted(ctx, op, execReq)
+		op, err = h.dispatchPersisted(ctx, op, execReq, execSnap)
 	} else {
-		op, err = h.dispatch(ctx, op, execReq)
+		op, err = h.dispatchWithSnapshot(ctx, op, execReq, execSnap)
 	}
 	if err != nil {
 		return nil, err
@@ -642,10 +652,13 @@ func (h *OperationsHandler) MoveMachine(ctx context.Context, req *connect.Reques
 	if effectiveTargetRole == "" {
 		effectiveTargetRole = sourceRole
 	}
+	// Capture the active executor and identity once so the control-plane guard, metadata-only
+	// transition check, persisted assigned_executor, and StartOperation dispatch stay consistent.
+	execSnap := h.snapshotExecutor()
 	// External executors (e.g. Temporal workers running as executor-worker) are denied
 	// control-plane RenderMachineConfig because control-plane YAML embeds issuing CA private keys
 	// (S-0008 R3). Reject BEFORE dispatching a destructive reset so the node is never stranded.
-	if h.isRemoteExecutor() && effectiveTargetRole == "controlplane" {
+	if execSnap.isRemote() && effectiveTargetRole == "controlplane" {
 		return nil, connect.NewError(
 			connect.CodeFailedPrecondition,
 			errors.New("moving a machine to a controlplane destination is not supported via an external executor (S-0008 R3); use the trusted core/local provisioning path"),
@@ -670,8 +683,7 @@ func (h *OperationsHandler) MoveMachine(ctx context.Context, req *connect.Reques
 	}
 
 	// When no live executor is attached (metadata-only mode), apply the membership transition directly.
-	exec, _, _, _ := h.snapshotExecutor()
-	if exec == nil {
+	if execSnap.exec == nil {
 		if len(req.Msg.GetUpdatedManualLabels()) > 0 {
 			if err := h.store.WithTx(ctx, func(tx store.Store) error {
 				cur, err := tx.GetMachine(ctx, m.ID)
@@ -716,12 +728,12 @@ func (h *OperationsHandler) MoveMachine(ctx context.Context, req *connect.Reques
 		Status:     "PENDING",
 		Progress:   progress,
 	}
-	op, err = h.dispatch(ctx, op, &pluginv1.StartOperationRequest{
+	op, err = h.dispatchWithSnapshot(ctx, op, &pluginv1.StartOperationRequest{
 		Kind:                    "MOVE_MACHINE",
 		ClusterId:               targetClusterID,
 		MachineIds:              []string{m.ID},
 		InsecureMaintenanceMode: true,
-	})
+	}, execSnap)
 	if err != nil {
 		return nil, err
 	}
@@ -1230,7 +1242,7 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 	if op == nil || isTerminalStatus(op.Status) {
 		return op
 	}
-	exec, _, _, _ := h.snapshotExecutor()
+	exec := h.snapshotExecutor().exec
 	isUnattachedOrLocal := op.ExternalExecutionID == "" || strings.HasPrefix(op.ExternalExecutionID, "local-")
 	if exec == nil && op.ExternalExecutionID != "" {
 		return op
@@ -1462,7 +1474,7 @@ func (h *OperationsHandler) WatchOperation(ctx context.Context, req *connect.Req
 	}
 
 	var pollCh <-chan time.Time
-	if exec, _, _, _ := h.snapshotExecutor(); exec != nil && op.ExternalExecutionID != "" {
+	if h.snapshotExecutor().exec != nil && op.ExternalExecutionID != "" {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		pollCh = ticker.C

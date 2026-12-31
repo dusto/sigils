@@ -1,6 +1,8 @@
 package crypto
 
 import (
+	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -15,6 +17,16 @@ import (
 	"time"
 )
 
+// PreparedServerTLS holds a validated, immutable server TLS snapshot ready to be
+// atomically published into a ServerTLSReloader without re-reading files from disk (S-0013 R2, R3).
+type PreparedServerTLS struct {
+	opts             TLSOptions
+	cfg              *tls.Config
+	fingerprint      string
+	leafNotAfter     time.Time
+	clientCANotAfter time.Time
+}
+
 // ServerTLSReloader atomically hot-reloads server TLS keypairs and mTLS client CA bundles
 // via tls.Config.GetConfigForClient while preserving TLS 1.3 + hybrid PQC (S-0002 R1, S-0013 R2).
 type ServerTLSReloader struct {
@@ -28,6 +40,52 @@ type ServerTLSReloader struct {
 	clientCANotAfter atomic.Int64 // UnixNano; 0 if unset
 }
 
+// PrepareServerTLS loads and validates TLS options from disk once into an immutable snapshot
+// that can be published later via ServerTLSReloader.ApplyPrepared.
+func PrepareServerTLS(opts TLSOptions) (*PreparedServerTLS, error) {
+	return PrepareServerTLSContext(context.Background(), opts)
+}
+
+// PrepareServerTLSContext loads and validates TLS options from disk once into an immutable snapshot,
+// retrying briefly for transient non-atomic cert/key rotations while respecting ctx cancellation.
+func PrepareServerTLSContext(ctx context.Context, opts TLSOptions) (*PreparedServerTLS, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	normalized := normalizeServerTLSOptions(opts)
+	backoffs := []time.Duration{0, 200 * time.Millisecond, 400 * time.Millisecond}
+	var lastErr error
+	for attempt, wait := range backoffs {
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		raw, err := readServerTLSFiles(normalized)
+		if err != nil {
+			lastErr = err
+			if attempt < len(backoffs)-1 {
+				continue
+			}
+			return nil, lastErr
+		}
+		snap, err := buildPreparedServerTLS(normalized, raw)
+		if err != nil {
+			lastErr = err
+			if attempt < len(backoffs)-1 {
+				continue
+			}
+			return nil, lastErr
+		}
+		return snap, nil
+	}
+	return nil, lastErr
+}
+
 // NewServerTLSReloader loads and validates the initial TLS/mTLS configuration and returns a reloader
 // whose TLSConfig() can be passed directly to net/http.Server.
 func NewServerTLSReloader(opts TLSOptions, logger *slog.Logger) (*ServerTLSReloader, error) {
@@ -35,22 +93,19 @@ func NewServerTLSReloader(opts TLSOptions, logger *slog.Logger) (*ServerTLSReloa
 		logger = slog.Default()
 	}
 	normalized := normalizeServerTLSOptions(opts)
-	cfg, fp, leafExp, caExp, err := loadServerTLSState(normalized)
+	raw, err := readServerTLSFiles(normalized)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := buildPreparedServerTLS(normalized, raw)
 	if err != nil {
 		return nil, err
 	}
 	r := &ServerTLSReloader{
-		opts:        normalized,
-		fingerprint: fp,
-		logger:      logger,
+		opts:   normalized,
+		logger: logger,
 	}
-	r.current.Store(cfg)
-	if !leafExp.IsZero() {
-		r.leafNotAfter.Store(leafExp.UnixNano())
-	}
-	if !caExp.IsZero() {
-		r.clientCANotAfter.Store(caExp.UnixNano())
-	}
+	r.storeStateLocked(snap.cfg, snap.fingerprint, snap.leafNotAfter, snap.clientCANotAfter)
 	return r, nil
 }
 
@@ -128,6 +183,39 @@ func (r *ServerTLSReloader) UpdateOptions(opts TLSOptions) (bool, error) {
 	return reloaded, nil
 }
 
+// ApplyPrepared atomically publishes a previously validated PreparedServerTLS snapshot
+// and updates the reloader's active options and watched file paths without re-reading disk (S-0013 R2, R3).
+// It returns true when the active TLS configuration fingerprint changed.
+func (r *ServerTLSReloader) ApplyPrepared(snap *PreparedServerTLS) bool {
+	if snap == nil || snap.cfg == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	changed := snap.fingerprint != r.fingerprint
+	r.opts = normalizeServerTLSOptions(snap.opts)
+	if !changed {
+		return false
+	}
+	r.storeStateLocked(snap.cfg, snap.fingerprint, snap.leafNotAfter, snap.clientCANotAfter)
+	return true
+}
+
+func (r *ServerTLSReloader) storeStateLocked(cfg *tls.Config, fp string, leafExp, caExp time.Time) {
+	r.current.Store(cfg)
+	r.fingerprint = fp
+	if !leafExp.IsZero() {
+		r.leafNotAfter.Store(leafExp.UnixNano())
+	} else {
+		r.leafNotAfter.Store(0)
+	}
+	if !caExp.IsZero() {
+		r.clientCANotAfter.Store(caExp.UnixNano())
+	} else {
+		r.clientCANotAfter.Store(0)
+	}
+}
+
 func (r *ServerTLSReloader) reloadLocked(opts TLSOptions) (bool, error) {
 	backoffs := []time.Duration{0, 200 * time.Millisecond, 400 * time.Millisecond}
 	var lastErr error
@@ -135,15 +223,15 @@ func (r *ServerTLSReloader) reloadLocked(opts TLSOptions) (bool, error) {
 		if wait > 0 {
 			time.Sleep(wait)
 		}
-		fp, err := computeServerTLSFingerprint(opts)
+		raw, err := readServerTLSFiles(opts)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		if fp == r.fingerprint {
+		if raw.fingerprint == r.fingerprint {
 			return false, nil
 		}
-		cfg, loadedFP, leafExp, caExp, err := loadServerTLSState(opts)
+		snap, err := buildPreparedServerTLS(opts, raw)
 		if err != nil {
 			lastErr = err
 			if attempt < len(backoffs)-1 {
@@ -151,18 +239,7 @@ func (r *ServerTLSReloader) reloadLocked(opts TLSOptions) (bool, error) {
 			}
 			return false, lastErr
 		}
-		r.current.Store(cfg)
-		r.fingerprint = loadedFP
-		if !leafExp.IsZero() {
-			r.leafNotAfter.Store(leafExp.UnixNano())
-		} else {
-			r.leafNotAfter.Store(0)
-		}
-		if !caExp.IsZero() {
-			r.clientCANotAfter.Store(caExp.UnixNano())
-		} else {
-			r.clientCANotAfter.Store(0)
-		}
+		r.storeStateLocked(snap.cfg, snap.fingerprint, snap.leafNotAfter, snap.clientCANotAfter)
 		return true, nil
 	}
 	return false, lastErr
@@ -178,97 +255,39 @@ func normalizeServerTLSOptions(opts TLSOptions) TLSOptions {
 	return cp
 }
 
-func computeServerTLSFingerprint(opts TLSOptions) (string, error) {
-	var b strings.Builder
-	fmt.Fprintf(&b, "pqc=%t|req=%t|protos=%s|", opts.PQCOnly, opts.RequireClientC, strings.Join(opts.NextProtos, ","))
-	if opts.CertFile != "" {
-		raw, err := os.ReadFile(opts.CertFile)
-		if err != nil {
-			return "", fmt.Errorf("read cert file %s: %w", opts.CertFile, err)
-		}
-		b.WriteString("cert=")
-		b.WriteString(SHA384Hex(raw))
-		b.WriteByte('|')
-	}
-	if opts.KeyFile != "" {
-		raw, err := os.ReadFile(opts.KeyFile)
-		if err != nil {
-			return "", fmt.Errorf("read key file %s: %w", opts.KeyFile, err)
-		}
-		b.WriteString("key=")
-		b.WriteString(SHA384Hex(raw))
-		b.WriteByte('|')
-	}
-	if opts.ClientCAFile != "" {
-		raw, err := os.ReadFile(opts.ClientCAFile)
-		if err != nil {
-			return "", fmt.Errorf("read client CA file %s: %w", opts.ClientCAFile, err)
-		}
-		b.WriteString("ca=")
-		b.WriteString(SHA384Hex(raw))
-		b.WriteByte('|')
-	} else if len(opts.ClientCAPEM) > 0 {
-		b.WriteString("capem=")
-		b.WriteString(SHA384Hex(opts.ClientCAPEM))
-		b.WriteByte('|')
-	}
-	return SHA384Hex([]byte(b.String())), nil
+type rawServerTLSFiles struct {
+	hasCertFile bool
+	certBytes   []byte
+	keyBytes    []byte
+	hasClientCA bool
+	caBytes     []byte
+	fingerprint string
 }
 
-func loadServerTLSState(opts TLSOptions) (cfg *tls.Config, fp string, leafNotAfter, caNotAfter time.Time, err error) {
+func readServerTLSFiles(opts TLSOptions) (rawServerTLSFiles, error) {
 	hasCertFile := opts.CertFile != ""
 	hasKeyFile := opts.KeyFile != ""
 	if hasCertFile != hasKeyFile {
-		return nil, "", time.Time{}, time.Time{}, errors.New("incomplete TLS configuration: both certificate and private key must be provided")
+		return rawServerTLSFiles{}, errors.New("incomplete TLS configuration: both certificate and private key must be provided")
 	}
 
-	var certBytes, keyBytes, caBytes []byte
-	if hasCertFile {
-		certBytes, err = os.ReadFile(opts.CertFile)
-		if err != nil {
-			return nil, "", time.Time{}, time.Time{}, fmt.Errorf("read server TLS cert %s: %w", opts.CertFile, err)
-		}
-		keyBytes, err = os.ReadFile(opts.KeyFile)
-		if err != nil {
-			return nil, "", time.Time{}, time.Time{}, fmt.Errorf("read server TLS key %s: %w", opts.KeyFile, err)
-		}
-	}
-	if opts.ClientCAFile != "" {
-		caBytes, err = os.ReadFile(opts.ClientCAFile)
-		if err != nil {
-			return nil, "", time.Time{}, time.Time{}, fmt.Errorf("read client CA file %s: %w", opts.ClientCAFile, err)
-		}
-	} else if len(opts.ClientCAPEM) > 0 {
-		caBytes = opts.ClientCAPEM
-	}
-
-	buildOpts := opts
-	buildOpts.CertFile = ""
-	buildOpts.KeyFile = ""
-	buildOpts.ClientCAFile = ""
-	buildOpts.ClientCAPEM = caBytes
-	if len(certBytes) > 0 {
-		pair, pErr := tls.X509KeyPair(certBytes, keyBytes)
-		if pErr != nil {
-			return nil, "", time.Time{}, time.Time{}, fmt.Errorf("load server TLS keypair: %w", pErr)
-		}
-		buildOpts.Certificates = []tls.Certificate{pair}
-		leafNotAfter = extractLeafNotAfter(pair)
-	} else if len(buildOpts.Certificates) > 0 {
-		leafNotAfter = extractLeafNotAfter(buildOpts.Certificates[0])
-	}
-
-	cfg, err = NewServerTLSConfig(buildOpts)
-	if err != nil {
-		return nil, "", time.Time{}, time.Time{}, err
-	}
-	if len(caBytes) > 0 {
-		caNotAfter = earliestPEMCertNotAfter(caBytes)
+	raw := rawServerTLSFiles{
+		hasCertFile: hasCertFile,
 	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "pqc=%t|req=%t|protos=%s|", opts.PQCOnly, opts.RequireClientC, strings.Join(opts.NextProtos, ","))
 	if hasCertFile {
+		certBytes, err := os.ReadFile(opts.CertFile)
+		if err != nil {
+			return rawServerTLSFiles{}, fmt.Errorf("read server TLS cert %s: %w", opts.CertFile, err)
+		}
+		keyBytes, err := os.ReadFile(opts.KeyFile)
+		if err != nil {
+			return rawServerTLSFiles{}, fmt.Errorf("read server TLS key %s: %w", opts.KeyFile, err)
+		}
+		raw.certBytes = certBytes
+		raw.keyBytes = keyBytes
 		b.WriteString("cert=")
 		b.WriteString(SHA384Hex(certBytes))
 		b.WriteByte('|')
@@ -277,16 +296,81 @@ func loadServerTLSState(opts TLSOptions) (cfg *tls.Config, fp string, leafNotAft
 		b.WriteByte('|')
 	}
 	if opts.ClientCAFile != "" {
+		caBytes, err := os.ReadFile(opts.ClientCAFile)
+		if err != nil {
+			return rawServerTLSFiles{}, fmt.Errorf("read client CA file %s: %w", opts.ClientCAFile, err)
+		}
+		raw.hasClientCA = true
+		raw.caBytes = caBytes
 		b.WriteString("ca=")
 		b.WriteString(SHA384Hex(caBytes))
 		b.WriteByte('|')
 	} else if len(opts.ClientCAPEM) > 0 {
+		raw.hasClientCA = true
+		raw.caBytes = opts.ClientCAPEM
 		b.WriteString("capem=")
 		b.WriteString(SHA384Hex(opts.ClientCAPEM))
 		b.WriteByte('|')
 	}
-	fp = SHA384Hex([]byte(b.String()))
-	return cfg, fp, leafNotAfter, caNotAfter, nil
+	raw.fingerprint = SHA384Hex([]byte(b.String()))
+	return raw, nil
+}
+
+func buildPreparedServerTLS(opts TLSOptions, raw rawServerTLSFiles) (*PreparedServerTLS, error) {
+	buildOpts := opts
+	buildOpts.CertFile = ""
+	buildOpts.KeyFile = ""
+	buildOpts.ClientCAFile = ""
+	buildOpts.ClientCAPEM = nil
+
+	var leafNotAfter, caNotAfter time.Time
+	if raw.hasCertFile {
+		if len(bytes.TrimSpace(raw.certBytes)) == 0 {
+			return nil, fmt.Errorf("read server TLS cert %s: file is empty", opts.CertFile)
+		}
+		if len(bytes.TrimSpace(raw.keyBytes)) == 0 {
+			return nil, fmt.Errorf("read server TLS key %s: file is empty", opts.KeyFile)
+		}
+		pair, pErr := tls.X509KeyPair(raw.certBytes, raw.keyBytes)
+		if pErr != nil {
+			return nil, fmt.Errorf("load server TLS keypair: %w", pErr)
+		}
+		buildOpts.Certificates = []tls.Certificate{pair}
+		leafNotAfter = extractLeafNotAfter(pair)
+	} else if len(buildOpts.Certificates) > 0 {
+		leafNotAfter = extractLeafNotAfter(buildOpts.Certificates[0])
+	} else {
+		return nil, errors.New("incomplete TLS configuration: server certificate and private key are required")
+	}
+
+	if raw.hasClientCA {
+		if len(bytes.TrimSpace(raw.caBytes)) == 0 {
+			if opts.ClientCAFile != "" {
+				return nil, fmt.Errorf("read client CA file %s: file is empty", opts.ClientCAFile)
+			}
+			return nil, errors.New("parse client CA PEM: no certificates found")
+		}
+		buildOpts.ClientCAPEM = raw.caBytes
+	}
+	if opts.RequireClientC && len(bytes.TrimSpace(buildOpts.ClientCAPEM)) == 0 {
+		return nil, errors.New("invalid TLS configuration: client certificate authentication requires a non-empty client CA bundle")
+	}
+
+	cfg, err := NewServerTLSConfig(buildOpts)
+	if err != nil {
+		return nil, err
+	}
+	if len(buildOpts.ClientCAPEM) > 0 {
+		caNotAfter = earliestPEMCertNotAfter(buildOpts.ClientCAPEM)
+	}
+
+	return &PreparedServerTLS{
+		opts:             opts,
+		cfg:              cfg,
+		fingerprint:      raw.fingerprint,
+		leafNotAfter:     leafNotAfter,
+		clientCANotAfter: caNotAfter,
+	}, nil
 }
 
 func extractLeafNotAfter(cert tls.Certificate) time.Time {

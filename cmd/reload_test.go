@@ -13,16 +13,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
+	pluginv1 "github.com/dusto/sigils/gen/proto/sigils/plugin/v1"
+	"github.com/dusto/sigils/gen/proto/sigils/plugin/v1/pluginv1connect"
 	"github.com/dusto/sigils/internal/api"
 	"github.com/dusto/sigils/internal/auth"
 	"github.com/dusto/sigils/internal/boothttp"
@@ -59,6 +64,11 @@ func TestResolveTLSOptionsAndDurationsTable(t *testing.T) {
 			{
 				name:    "YAML cert without key fails closed",
 				yamlTLS: ServerTLSConfigFile{CertFile: "/a.crt"},
+				wantErr: true,
+			},
+			{
+				name:    "YAML require_client_cert without client_ca_file fails closed",
+				yamlTLS: ServerTLSConfigFile{CertFile: "/a.crt", KeyFile: "/a.key", RequireClientCert: true},
 				wantErr: true,
 			},
 			{
@@ -575,5 +585,301 @@ func TestEnvVarFallbackForSensitiveFlags(t *testing.T) {
 	got, pinned = resolveFlagOrEnvPinned(cmd, "postgres-dsn", "postgres://cli-override@db2/sigils", "SIGILS_POSTGRES_DSN")
 	if !pinned || !strings.Contains(got, "cli-override") {
 		t.Fatalf("expected explicit CLI flag to override env, got=%q pinned=%v", got, pinned)
+	}
+}
+
+type cmdHelperEnricherHandler struct {
+	version string
+}
+
+func (h cmdHelperEnricherHandler) Enrich(_ context.Context, _ *connect.Request[pluginv1.EnrichRequest]) (*connect.Response[pluginv1.EnrichResponse], error) {
+	return connect.NewResponse(&pluginv1.EnrichResponse{
+		SuggestedAutoLabels: map[string]string{"enricher_version": h.version},
+	}), nil
+}
+
+// TestHelperCmdSubprocessEnricher acts as a subprocess enricher plugin binary for hot-reload tests.
+func TestHelperCmdSubprocessEnricher(t *testing.T) {
+	version := os.Getenv("SIGILS_TEST_CMD_SUBPROCESS_ENRICHER")
+	if version == "" {
+		return
+	}
+	sockPath := os.Getenv("SIGILS_PLUGIN_SOCKET")
+	if sockPath == "" {
+		os.Exit(2)
+	}
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		os.Exit(3)
+	}
+	defer func() { _ = ln.Close() }()
+
+	mux := http.NewServeMux()
+	mux.Handle(pluginv1connect.NewEnricherPluginServiceHandler(cmdHelperEnricherHandler{version: version}))
+	p := new(http.Protocols)
+	p.SetHTTP1(true)
+	p.SetUnencryptedHTTP2(true)
+	srv := &http.Server{Handler: mux, Protocols: p}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sigCh
+		_ = srv.Close()
+	}()
+	_ = srv.Serve(ln)
+	os.Exit(0)
+}
+
+func TestReloadConfigKeepsReplacementSubprocessEnricherAlive(t *testing.T) {
+	ctx := context.Background()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	celEng, _ := inventory.NewCELEngine()
+	router := inventory.NewEnricherRouter(st, celEng)
+
+	m := &store.Machine{Name: "subproc-node"}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "server.yaml")
+	if err := os.WriteFile(cfgPath, []byte("enrichers: []\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile v1: %v", err)
+	}
+
+	rc := newReloadController(reloadControllerConfig{
+		ConfigFile:     cfgPath,
+		InitialCfg:     ServerConfigFile{},
+		Store:          st,
+		CELEngine:      celEng,
+		EnricherRouter: router,
+	})
+	defer func() { _ = rc.Close() }()
+
+	// Update server.yaml to install a subprocess enricher and reload.
+	yamlV2 := `
+enrichers:
+  - name: helper-subproc
+    type: subprocess
+    binary: ` + exe + `
+    args: ["-test.run=^TestHelperCmdSubprocessEnricher$", "--"]
+    env: ["SIGILS_TEST_CMD_SUBPROCESS_ENRICHER=v2"]
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlV2), 0o600); err != nil {
+		t.Fatalf("WriteFile v2: %v", err)
+	}
+
+	reloaded, err := rc.ReloadConfig(ctx, false)
+	if err != nil || !reloaded {
+		t.Fatalf("ReloadConfig subprocess enricher: reloaded=%v err=%v", reloaded, err)
+	}
+
+	// ReloadConfig has returned and cancelled its internal reloadCtx; the replacement subprocess MUST stay alive.
+	time.Sleep(100 * time.Millisecond)
+
+	res, err := router.EnrichMachine(ctx, m.ID, false)
+	if err != nil {
+		t.Fatalf("EnrichMachine after reload failed (replacement subprocess died?): %v", err)
+	}
+	if got := res.Machine.AutoLabels["enricher_version"]; got != "v2" {
+		t.Fatalf("expected enricher_version=v2 from live replacement subprocess, got %q", got)
+	}
+}
+
+func TestReloadConfigAtomicallyValidatesTLSAndRetriesOnNextPoll(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	talosEng := talos.NewEngine(st, km)
+
+	tlsDir1 := t.TempDir()
+	tlsDir2 := t.TempDir()
+	cert1, key1 := generateTestTLSCertKey(t, 10)
+	cert2, key2 := generateTestTLSCertKey(t, 48)
+
+	cert1Path := filepath.Join(tlsDir1, "tls.crt")
+	key1Path := filepath.Join(tlsDir1, "tls.key")
+	_ = os.WriteFile(cert1Path, cert1, 0o600)
+	_ = os.WriteFile(key1Path, key1, 0o600)
+
+	cert2Path := filepath.Join(tlsDir2, "tls.crt")
+	key2Path := filepath.Join(tlsDir2, "tls.key")
+	// Start tlsDir2 with an empty cert file so the first reload MUST fail atomically.
+	_ = os.WriteFile(cert2Path, nil, 0o600)
+	_ = os.WriteFile(key2Path, key2, 0o600)
+
+	tlsReloader, err := sigilscrypto.NewServerTLSReloader(sigilscrypto.TLSOptions{
+		CertFile: cert1Path,
+		KeyFile:  key1Path,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewServerTLSReloader: %v", err)
+	}
+	prevExp := tlsReloader.LeafNotAfter()
+
+	bootHandler, err := boothttp.NewHandler(st, talosEng, boothttp.Options{
+		Enabled:           true,
+		ProvisioningToken: "token-v1",
+	})
+	if err != nil {
+		t.Fatalf("boothttp.NewHandler: %v", err)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "server.yaml")
+	yamlV1 := "tls:\n  cert_file: " + cert1Path + "\n  key_file: " + key1Path + "\nboot_http:\n  enabled: true\n  provisioning_token: token-v1\n"
+	_ = os.WriteFile(cfgPath, []byte(yamlV1), 0o600)
+
+	var initCfg ServerConfigFile
+	initCfg.TLS.CertFile = cert1Path
+	initCfg.TLS.KeyFile = key1Path
+	initCfg.BootHTTP.Enabled = true
+	initCfg.BootHTTP.ProvisioningToken = "token-v1"
+
+	reg := prometheus.NewRegistry()
+	rc := newReloadController(reloadControllerConfig{
+		ConfigFile:       cfgPath,
+		InitialCfg:       initCfg,
+		InitialConfigRaw: []byte(yamlV1),
+		BootEnabled:      true,
+		BootListen:       ":8888",
+		Store:            st,
+		BootHandler:      bootHandler,
+		TLSReloader:      tlsReloader,
+		Registry:         reg,
+	})
+	defer func() { _ = rc.Close() }()
+
+	// Point server.yaml to tlsDir2 (empty cert) + update boot_http token to token-v2.
+	yamlV2 := "tls:\n  cert_file: " + cert2Path + "\n  key_file: " + key2Path + "\nboot_http:\n  enabled: true\n  provisioning_token: token-v2\n"
+	_ = os.WriteFile(cfgPath, []byte(yamlV2), 0o600)
+
+	if reloaded, err := rc.ReloadConfig(ctx, false); err == nil || reloaded {
+		t.Fatalf("expected ReloadConfig to fail when updated TLS cert is empty, got reloaded=%v err=%v", reloaded, err)
+	}
+	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "error"); got != 1 {
+		t.Fatalf("expected config reload error counter=1, got %v", got)
+	}
+	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got != 0 {
+		t.Fatalf("expected config reload success counter=0 after TLS failure, got %v", got)
+	}
+	// Boot handler MUST still enforce token-v1 (no partial handler update on failed TLS validation).
+	req := httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
+	req.Header.Set("X-Sigils-Provisioning-Token", "token-v2")
+	rec := httptest.NewRecorder()
+	bootHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected token-v2 to be rejected with 401 after failed reload, got %d", rec.Code)
+	}
+
+	// Now fix tlsDir2 WITHOUT touching server.yaml again; next poll (force=false) MUST retry and succeed!
+	_ = os.WriteFile(cert2Path, cert2, 0o600)
+	reloaded, err := rc.ReloadConfig(ctx, false)
+	if err != nil || !reloaded {
+		t.Fatalf("expected next poll ReloadConfig to succeed after fixing TLS files, got reloaded=%v err=%v", reloaded, err)
+	}
+	if !tlsReloader.LeafNotAfter().After(prevExp) {
+		t.Fatalf("expected TLS leaf expiry to advance after retry: prev=%v cur=%v", prevExp, tlsReloader.LeafNotAfter())
+	}
+	if watched := tlsReloader.WatchedFiles(); len(watched) != 2 || watched[0] != cert2Path {
+		t.Fatalf("expected TLSReloader to watch updated cert path %s, got %v", cert2Path, watched)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
+	req2.Header.Set("X-Sigils-Provisioning-Token", "token-v2")
+	rec2 := httptest.NewRecorder()
+	bootHandler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusBadRequest { // passed token guard, hit missing lookup param
+		t.Fatalf("expected token-v2 to be accepted after retry reload, got %d", rec2.Code)
+	}
+}
+
+func TestReloadConfigFingerprintsParsedBytesNotRereadFile(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	talosEng := talos.NewEngine(st, km)
+
+	bootHandler, err := boothttp.NewHandler(st, talosEng, boothttp.Options{
+		Enabled:           true,
+		ProvisioningToken: "token-v1",
+	})
+	if err != nil {
+		t.Fatalf("boothttp.NewHandler: %v", err)
+	}
+
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "server.yaml")
+	yamlV1 := "boot_http:\n  enabled: true\n  provisioning_token: token-v1\n"
+	yamlV2 := "boot_http:\n  enabled: true\n  provisioning_token: token-v2\n"
+	yamlV3 := "boot_http:\n  enabled: true\n  provisioning_token: token-v3\n"
+	writeK8sMountVersion(t, cfgDir, "..v1", map[string][]byte{"server.yaml": []byte(yamlV1)})
+
+	var initCfg ServerConfigFile
+	initCfg.BootHTTP.Enabled = true
+	initCfg.BootHTTP.ProvisioningToken = "token-v1"
+
+	rc := newReloadController(reloadControllerConfig{
+		ConfigFile:       cfgPath,
+		InitialCfg:       initCfg,
+		InitialConfigRaw: []byte(yamlV1),
+		BootEnabled:      true,
+		BootListen:       ":8888",
+		Store:            st,
+		BootHandler:      bootHandler,
+	})
+	defer func() { _ = rc.Close() }()
+
+	// Swap to v2, and simulate a concurrent Kubernetes ..data swap to v3 immediately after
+	// ReloadConfig reads v2 (before fingerprinting completes).
+	writeK8sMountVersion(t, cfgDir, "..v2", map[string][]byte{"server.yaml": []byte(yamlV2)})
+	swapped := false
+	rc.afterConfigRead = func() {
+		if !swapped {
+			swapped = true
+			writeK8sMountVersion(t, cfgDir, "..v3", map[string][]byte{"server.yaml": []byte(yamlV3)})
+		}
+	}
+
+	reloaded, err := rc.ReloadConfig(ctx, false)
+	if err != nil || !reloaded {
+		t.Fatalf("first ReloadConfig (v2): reloaded=%v err=%v", reloaded, err)
+	}
+	// First reload applied v2.
+	req := httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
+	req.Header.Set("X-Sigils-Provisioning-Token", "token-v2")
+	rec := httptest.NewRecorder()
+	bootHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected v2 token to be active after first reload, got %d", rec.Code)
+	}
+
+	// Next poll (force=false) MUST detect v3 because the first reload fingerprinted v2's parsed bytes, NOT v3!
+	reloaded, err = rc.ReloadConfig(ctx, false)
+	if err != nil || !reloaded {
+		t.Fatalf("second ReloadConfig MUST detect v3 rotation instead of missing it: reloaded=%v err=%v", reloaded, err)
+	}
+	req3 := httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
+	req3.Header.Set("X-Sigils-Provisioning-Token", "token-v3")
+	rec3 := httptest.NewRecorder()
+	bootHandler.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusBadRequest {
+		t.Fatalf("expected v3 token to be active after second reload, got %d", rec3.Code)
 	}
 }

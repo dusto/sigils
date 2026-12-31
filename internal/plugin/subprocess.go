@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -19,12 +20,29 @@ type SubprocessPlugin struct {
 	Env        []string
 	SocketPath string
 
-	dir string
-	cmd *exec.Cmd
+	mu       sync.Mutex
+	dir      string
+	cmd      *exec.Cmd
+	waitDone chan error
+	closed   bool
 }
 
 // Start launches the plugin binary with --socket <sockPath> and SIGILS_PLUGIN_SOCKET=<sockPath> and waits until ready.
+// ctx governs both process lifetime and startup cancellation; callers that want a shorter startup deadline
+// than process lifetime should use StartWithStartupContext.
 func (p *SubprocessPlugin) Start(ctx context.Context, startupTimeout time.Duration) error {
+	return p.StartWithStartupContext(ctx, ctx, startupTimeout)
+}
+
+// StartWithStartupContext launches the plugin binary bound to lifeCtx while bounding only the
+// initial Unix-socket readiness wait by startupCtx and startupTimeout.
+func (p *SubprocessPlugin) StartWithStartupContext(lifeCtx, startupCtx context.Context, startupTimeout time.Duration) error {
+	if lifeCtx == nil {
+		lifeCtx = context.Background()
+	}
+	if startupCtx == nil {
+		startupCtx = lifeCtx
+	}
 	if startupTimeout <= 0 {
 		startupTimeout = 10 * time.Second
 	}
@@ -32,36 +50,63 @@ func (p *SubprocessPlugin) Start(ctx context.Context, startupTimeout time.Durati
 	if err != nil {
 		return fmt.Errorf("create plugin socket dir: %w", err)
 	}
-	p.dir = dir
-	p.SocketPath = filepath.Join(dir, "plugin.sock")
+	sockPath := filepath.Join(dir, "plugin.sock")
 
-	args := append(append([]string(nil), p.Args...), "--socket", p.SocketPath)
-	cmd := exec.CommandContext(ctx, p.BinaryPath, args...)
-	cmd.Env = append(os.Environ(), append(p.Env, "SIGILS_PLUGIN_SOCKET="+p.SocketPath)...)
+	args := append(append([]string(nil), p.Args...), "--socket", sockPath)
+	cmd := exec.CommandContext(lifeCtx, p.BinaryPath, args...)
+	cmd.Env = append(os.Environ(), append(p.Env, "SIGILS_PLUGIN_SOCKET="+sockPath)...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		_ = os.RemoveAll(dir)
 		return fmt.Errorf("start plugin binary %s: %w", p.BinaryPath, err)
 	}
-	p.cmd = cmd
 
-	deadline := time.Now().Add(startupTimeout)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("unix", p.SocketPath, 100*time.Millisecond)
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+		close(waitDone)
+	}()
+
+	p.mu.Lock()
+	p.dir = dir
+	p.SocketPath = sockPath
+	p.cmd = cmd
+	p.waitDone = waitDone
+	p.closed = false
+	p.mu.Unlock()
+
+	waitCtx, cancel := context.WithTimeout(startupCtx, startupTimeout)
+	defer cancel()
+
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		conn, err := net.DialTimeout("unix", sockPath, 100*time.Millisecond)
 		if err == nil {
 			_ = conn.Close()
 			return nil
 		}
 		select {
-		case <-ctx.Done():
+		case exitErr := <-waitDone:
 			_ = p.Close()
-			return ctx.Err()
-		case <-time.After(50 * time.Millisecond):
+			if exitErr != nil {
+				return fmt.Errorf("plugin binary %s exited before opening socket %s: %w", p.BinaryPath, sockPath, exitErr)
+			}
+			return fmt.Errorf("plugin binary %s exited before opening socket %s", p.BinaryPath, sockPath)
+		case <-lifeCtx.Done():
+			_ = p.Close()
+			return lifeCtx.Err()
+		case <-waitCtx.Done():
+			_ = p.Close()
+			if startupCtx.Err() != nil {
+				return startupCtx.Err()
+			}
+			return fmt.Errorf("plugin binary %s did not open socket %s within %s", p.BinaryPath, sockPath, startupTimeout)
+		case <-ticker.C:
 		}
 	}
-	_ = p.Close()
-	return fmt.Errorf("plugin binary %s did not open socket %s within %s", p.BinaryPath, p.SocketPath, startupTimeout)
 }
 
 // Endpoint returns the unix:// endpoint URL suitable for NewRemoteEnricher / NewRemoteExecutor.
@@ -71,22 +116,33 @@ func (p *SubprocessPlugin) Endpoint() string {
 
 // Close terminates the subprocess plugin and cleans up its Unix socket directory.
 func (p *SubprocessPlugin) Close() error {
-	if p.cmd != nil && p.cmd.Process != nil {
-		_ = p.cmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() {
-			_ = p.cmd.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			_ = p.cmd.Process.Kill()
-			<-done
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	cmd := p.cmd
+	waitDone := p.waitDone
+	dir := p.dir
+	p.cmd = nil
+	p.waitDone = nil
+	p.dir = ""
+	p.mu.Unlock()
+
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		if waitDone != nil {
+			select {
+			case <-waitDone:
+			case <-time.After(3 * time.Second):
+				_ = cmd.Process.Kill()
+				<-waitDone
+			}
 		}
 	}
-	if p.dir != "" {
-		return os.RemoveAll(p.dir)
+	if dir != "" {
+		return os.RemoveAll(dir)
 	}
 	return nil
 }

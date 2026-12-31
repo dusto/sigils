@@ -1,8 +1,10 @@
 package crypto
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -61,15 +63,22 @@ func NewServerTLSConfig(opts TLSOptions) (*tls.Config, error) {
 		cfg.Certificates = []tls.Certificate{cert}
 	}
 
+	hasClientCA := opts.ClientCAFile != "" || len(opts.ClientCAPEM) > 0
 	caPEM := opts.ClientCAPEM
-	if len(caPEM) == 0 && opts.ClientCAFile != "" {
+	if opts.ClientCAFile != "" && len(caPEM) == 0 {
 		var err error
 		caPEM, err = os.ReadFile(opts.ClientCAFile)
 		if err != nil {
 			return nil, fmt.Errorf("read client CA file: %w", err)
 		}
+		if len(bytes.TrimSpace(caPEM)) == 0 {
+			return nil, fmt.Errorf("read client CA file %s: file is empty", opts.ClientCAFile)
+		}
 	}
-	if len(caPEM) > 0 {
+	if opts.RequireClientC && len(bytes.TrimSpace(caPEM)) == 0 {
+		return nil, errors.New("invalid TLS configuration: client certificate authentication requires a non-empty client CA bundle")
+	}
+	if hasClientCA {
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(caPEM) {
 			return nil, fmt.Errorf("parse client CA PEM: no certificates found")
@@ -104,15 +113,19 @@ func NewClientTLSConfig(opts TLSOptions) (*tls.Config, error) {
 		cfg.Certificates = []tls.Certificate{cert}
 	}
 
+	hasRootCA := opts.RootCAFile != "" || len(opts.RootCAPEM) > 0
 	caPEM := opts.RootCAPEM
-	if len(caPEM) == 0 && opts.RootCAFile != "" {
+	if opts.RootCAFile != "" && len(caPEM) == 0 {
 		var err error
 		caPEM, err = os.ReadFile(opts.RootCAFile)
 		if err != nil {
 			return nil, fmt.Errorf("read root CA file: %w", err)
 		}
+		if len(bytes.TrimSpace(caPEM)) == 0 {
+			return nil, fmt.Errorf("read root CA file %s: file is empty", opts.RootCAFile)
+		}
 	}
-	if len(caPEM) > 0 {
+	if hasRootCA {
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(caPEM) {
 			return nil, fmt.Errorf("parse root CA PEM: no certificates found")

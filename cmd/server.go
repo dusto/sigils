@@ -95,14 +95,14 @@ type ServerConfigFile struct {
 // BuildEnricherRouter constructs an EnricherRouter from declarative server enricher configs
 // (built-in static_file/http_webhook/dns, remote grpc, and Unix-socket subprocess plugins — S-0008 R1, R2).
 func BuildEnricherRouter(ctx context.Context, st store.Store, cel *inventory.CELEngine, cfgs []EnricherConfig) (*inventory.EnricherRouter, func() error, error) {
-	enrichers, cleanup, err := buildEnrichers(ctx, cfgs)
+	enrichers, cleanup, err := buildEnrichers(ctx, ctx, cfgs)
 	if err != nil {
 		return nil, nil, err
 	}
 	return inventory.NewEnricherRouter(st, cel, enrichers...), cleanup, nil
 }
 
-func buildEnrichers(ctx context.Context, cfgs []EnricherConfig) ([]inventory.Enricher, func() error, error) {
+func buildEnrichers(lifeCtx, startupCtx context.Context, cfgs []EnricherConfig) ([]inventory.Enricher, func() error, error) {
 	var (
 		enrichers []inventory.Enricher
 		subprocs  []*plugin.SubprocessPlugin
@@ -172,7 +172,7 @@ func buildEnrichers(ctx context.Context, cfgs []EnricherConfig) ([]inventory.Enr
 				Args:       cfg.Args,
 				Env:        cfg.Env,
 			}
-			if err := sp.Start(ctx, 10*time.Second); err != nil {
+			if err := sp.StartWithStartupContext(lifeCtx, startupCtx, 10*time.Second); err != nil {
 				_ = cleanup()
 				return nil, nil, fmt.Errorf("enricher %q (subprocess): %w", name, err)
 			}
@@ -270,7 +270,10 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			tlsKey, tlsKeyPinned := resolveFlagOrEnvPinned(cmd, "tls-key", tlsKey, "SIGILS_TLS_KEY")
 			tlsClientCA, tlsClientCAPinned := resolveFlagOrEnvPinned(cmd, "tls-client-ca", tlsClientCA, "SIGILS_TLS_CLIENT_CA")
 
-			var fileCfg ServerConfigFile
+			var (
+				fileCfg    ServerConfigFile
+				fileCfgRaw []byte
+			)
 			if configFile != "" {
 				raw, err := os.ReadFile(configFile)
 				if err != nil {
@@ -279,6 +282,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				if err := yaml.Unmarshal(raw, &fileCfg); err != nil {
 					return fmt.Errorf("parse server config %s: %w", configFile, err)
 				}
+				fileCfgRaw = raw
 			}
 
 			var bootstrapTokens []auth.StaticBootstrapToken
@@ -567,6 +571,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				reloadCtrl = newReloadController(reloadControllerConfig{
 					ConfigFile:         configFile,
 					InitialCfg:         fileCfg,
+					InitialConfigRaw:   fileCfgRaw,
 					BootstrapTokens:    bootstrapTokens,
 					Overrides:          overrides,
 					ActiveExecutorMode: mode,
