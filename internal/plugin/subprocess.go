@@ -23,7 +23,8 @@ type SubprocessPlugin struct {
 	mu       sync.Mutex
 	dir      string
 	cmd      *exec.Cmd
-	waitDone chan error
+	waitDone chan struct{}
+	waitErr  error
 	closed   bool
 }
 
@@ -62,19 +63,23 @@ func (p *SubprocessPlugin) StartWithStartupContext(lifeCtx, startupCtx context.C
 		return fmt.Errorf("start plugin binary %s: %w", p.BinaryPath, err)
 	}
 
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-		close(waitDone)
-	}()
-
+	waitDone := make(chan struct{})
 	p.mu.Lock()
 	p.dir = dir
 	p.SocketPath = sockPath
 	p.cmd = cmd
 	p.waitDone = waitDone
+	p.waitErr = nil
 	p.closed = false
 	p.mu.Unlock()
+
+	go func() {
+		wErr := cmd.Wait()
+		p.mu.Lock()
+		p.waitErr = wErr
+		p.mu.Unlock()
+		close(waitDone)
+	}()
 
 	waitCtx, cancel := context.WithTimeout(startupCtx, startupTimeout)
 	defer cancel()
@@ -89,7 +94,10 @@ func (p *SubprocessPlugin) StartWithStartupContext(lifeCtx, startupCtx context.C
 			return nil
 		}
 		select {
-		case exitErr := <-waitDone:
+		case <-waitDone:
+			p.mu.Lock()
+			exitErr := p.waitErr
+			p.mu.Unlock()
 			_ = p.Close()
 			if exitErr != nil {
 				return fmt.Errorf("plugin binary %s exited before opening socket %s: %w", p.BinaryPath, sockPath, exitErr)

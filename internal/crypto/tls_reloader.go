@@ -323,7 +323,8 @@ func buildPreparedServerTLS(opts TLSOptions, raw rawServerTLSFiles) (*PreparedSe
 	buildOpts.ClientCAPEM = nil
 
 	var leafNotAfter, caNotAfter time.Time
-	if raw.hasCertFile {
+	switch {
+	case raw.hasCertFile:
 		if len(bytes.TrimSpace(raw.certBytes)) == 0 {
 			return nil, fmt.Errorf("read server TLS cert %s: file is empty", opts.CertFile)
 		}
@@ -339,9 +340,9 @@ func buildPreparedServerTLS(opts TLSOptions, raw rawServerTLSFiles) (*PreparedSe
 		}
 		buildOpts.Certificates = []tls.Certificate{pair}
 		leafNotAfter = extractLeafNotAfter(pair)
-	} else if len(buildOpts.Certificates) > 0 {
+	case len(buildOpts.Certificates) > 0:
 		leafNotAfter = extractLeafNotAfter(buildOpts.Certificates[0])
-	} else {
+	default:
 		return nil, errors.New("incomplete TLS configuration: server certificate and private key are required")
 	}
 

@@ -46,7 +46,6 @@ func TestHelperSubprocessPlugin(t *testing.T) {
 	if err != nil {
 		os.Exit(3)
 	}
-	defer func() { _ = ln.Close() }()
 
 	mux := http.NewServeMux()
 	mux.Handle(pluginv1connect.NewEnricherPluginServiceHandler(helperEnricherHandler{}))
@@ -62,6 +61,7 @@ func TestHelperSubprocessPlugin(t *testing.T) {
 		_ = srv.Close()
 	}()
 	_ = srv.Serve(ln)
+	_ = ln.Close()
 	os.Exit(0)
 }
 

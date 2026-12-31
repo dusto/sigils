@@ -582,7 +582,10 @@ func TestServerCancelsInFlightEnrichmentAtShutdownTimeout(t *testing.T) {
 	}
 
 	select {
-	case <-runErrCh:
+	case runErr := <-runErrCh:
+		if runErr != nil && !errors.Is(runErr, context.DeadlineExceeded) {
+			t.Fatalf("Server.Run returned unexpected error: %v", runErr)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("Server.Run did not exit promptly after ShutdownTimeout")
 	}
@@ -596,7 +599,9 @@ func TestServerCancelsInFlightEnrichmentAtShutdownTimeout(t *testing.T) {
 	if !cleaned.Load() {
 		t.Fatalf("expected EnricherRouter.Close to run cleanup callback")
 	}
-	<-rpcDone
+	if err := <-rpcDone; err == nil {
+		t.Fatalf("expected in-flight UpsertMachine RPC to fail on shutdown cancellation")
+	}
 }
 
 type blockingPingStore struct {

@@ -667,9 +667,7 @@ func (rc *reloadController) recordTLSMetrics() {
 func (rc *reloadController) candidateWatchFiles(configPath string, cfg ServerConfigFile) []string {
 	files := configWatchedFiles(configPath, cfg)
 	if rc.cfg.TLSReloader != nil && !rc.cfg.Overrides.h2cOrBootstrap {
-		for _, p := range candidateTLSFiles(cfg.TLS, rc.cfg.Overrides) {
-			files = append(files, p)
-		}
+		files = append(files, candidateTLSFiles(cfg.TLS, rc.cfg.Overrides)...)
 	}
 	return files
 }
