@@ -261,6 +261,13 @@ func (s *Server) Run(ctx context.Context) (retErr error) {
 	g, gCtx := errgroup.WithContext(ctx)
 	bgCtx, cancelBG := context.WithCancel(context.Background())
 	defer cancelBG()
+	reqBaseCtx, cancelReqs := context.WithCancel(context.Background())
+	defer cancelReqs()
+
+	s.rpcServer.BaseContext = func(net.Listener) context.Context { return reqBaseCtx }
+	if s.bootServer != nil {
+		s.bootServer.BaseContext = func(net.Listener) context.Context { return reqBaseCtx }
+	}
 
 	g.Go(func() error {
 		s.cfg.Logger.Info("ConnectRPC control plane listening", "addr", rpcLn.Addr().String(), "tls", s.rpcServer.TLSConfig != nil)
@@ -354,6 +361,17 @@ func (s *Server) Run(ctx context.Context) (retErr error) {
 			}()
 		}
 		wg.Wait()
+
+		// Cancel any in-flight request contexts that outlived ShutdownTimeout and forcibly close
+		// timed-out listeners so slow downstream RPCs (e.g. remote enrichers) cannot keep the pod
+		// alive past the drain deadline during post-Run resource cleanup (S-0013 R1).
+		cancelReqs()
+		if rpcShutErr != nil {
+			_ = s.rpcServer.Close()
+		}
+		if bootShutErr != nil && s.bootServer != nil {
+			_ = s.bootServer.Close()
+		}
 
 		// 5. Shut down metrics/probes listener LAST so kubelet probes & final scrapes succeed during drain (S-0013 R1).
 		metShutCtx := shutCtx

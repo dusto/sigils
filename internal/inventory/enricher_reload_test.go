@@ -146,3 +146,116 @@ func TestEnricherRouterDefersCleanupUntilInFlightEnrichmentCompletes(t *testing.
 		t.Fatalf("expected router.Close to clean up generation 2")
 	}
 }
+
+type uncooperativeEnricher struct {
+	startedCh chan struct{}
+	unblockCh chan struct{}
+}
+
+func (e *uncooperativeEnricher) Name() string { return "uncooperative" }
+
+func (e *uncooperativeEnricher) Enrich(_ context.Context, _ *inventory.EnrichRequest) (*inventory.EnrichResponse, error) {
+	close(e.startedCh)
+	<-e.unblockCh
+	return &inventory.EnrichResponse{}, nil
+}
+
+func TestEnricherRouterCloseCancelsAndBoundsHungEnricher(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("cancels context-aware slow enricher immediately", func(t *testing.T) {
+		st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+		if err != nil {
+			t.Fatalf("sqlite.Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		celEng, _ := inventory.NewCELEngine()
+		m := &store.Machine{Name: "slow-node"}
+		if err := st.CreateMachine(ctx, m); err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+
+		router := inventory.NewEnricherRouter(st, celEng)
+		var cleaned atomic.Bool
+		started := make(chan struct{})
+		neverRelease := make(chan struct{})
+		e := &blockingEnricher{
+			name:      "slow-remote",
+			startedCh: started,
+			releaseCh: neverRelease,
+		}
+		router.ReplaceEnrichers([]inventory.Enricher{e}, func() error {
+			cleaned.Store(true)
+			return nil
+		})
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := router.EnrichMachine(context.Background(), m.ID, false)
+			done <- err
+		}()
+		<-started
+
+		start := time.Now()
+		if err := router.Close(); err != nil {
+			t.Fatalf("router.Close: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("router.Close took too long (%s) to cancel context-aware enricher", elapsed)
+		}
+		if !cleaned.Load() {
+			t.Fatalf("expected cleanup to run on router.Close")
+		}
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatalf("expected cancelled enrichment to return error")
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("in-flight enrichment did not exit after router.Close")
+		}
+	})
+
+	t.Run("bounds wait and forces cleanup if enricher ignores cancellation", func(t *testing.T) {
+		st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+		if err != nil {
+			t.Fatalf("sqlite.Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		celEng, _ := inventory.NewCELEngine()
+		m := &store.Machine{Name: "hung-node"}
+		if err := st.CreateMachine(ctx, m); err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+
+		router := inventory.NewEnricherRouter(st, celEng)
+		router.SetCloseTimeout(100 * time.Millisecond)
+
+		var cleaned atomic.Bool
+		e := &uncooperativeEnricher{
+			startedCh: make(chan struct{}),
+			unblockCh: make(chan struct{}),
+		}
+		defer close(e.unblockCh)
+		router.ReplaceEnrichers([]inventory.Enricher{e}, func() error {
+			cleaned.Store(true)
+			return nil
+		})
+
+		go func() {
+			_, _ = router.EnrichMachine(context.Background(), m.ID, false)
+		}()
+		<-e.startedCh
+
+		start := time.Now()
+		if err := router.Close(); err != nil {
+			t.Fatalf("router.Close: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("router.Close did not bound wait on uncooperative enricher (%s)", elapsed)
+		}
+		if !cleaned.Load() {
+			t.Fatalf("expected forced cleanup to run after close timeout")
+		}
+	})
+}

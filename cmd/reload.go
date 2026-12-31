@@ -263,6 +263,13 @@ func (rc *reloadController) Run(ctx context.Context) error {
 		rc.syncWatchedDirs(watcher)
 	}
 
+	// Recheck once immediately after installing watches so any config or TLS rotation
+	// that happened between initial startup load and watch registration is not missed
+	// when fallback polling is disabled (--reload-interval=0).
+	if ctx.Err() == nil {
+		rc.recheck(ctx, watcher, false)
+	}
+
 	sighupCh := make(chan os.Signal, 1)
 	notifyReloadSignal(sighupCh)
 	defer stopReloadSignal(sighupCh)
@@ -747,23 +754,35 @@ func (rc *reloadController) desiredWatchDirs() map[string]struct{} {
 func (rc *reloadController) syncWatchedDirs(watcher *fsnotify.Watcher) {
 	desired := rc.desiredWatchDirs()
 
+	// Reconcile against watcher.WatchList() rather than only local state so directories
+	// whose watch was dropped by the OS (e.g. directory rename/replace on Linux inotify)
+	// are re-registered as soon as a replacement exists at that path.
+	active := make(map[string]struct{})
+	for _, d := range watcher.WatchList() {
+		if abs, err := filepath.Abs(d); err == nil {
+			d = abs
+		}
+		active[d] = struct{}{}
+	}
+
 	for d := range desired {
-		if _, ok := rc.watchedDirs[d]; ok {
+		if _, ok := active[d]; ok {
 			continue
 		}
 		if err := watcher.Add(d); err != nil {
 			rc.logger.Warn("failed to watch directory for hot-reload", "dir", d, "error", err)
 			continue
 		}
-		rc.watchedDirs[d] = struct{}{}
+		active[d] = struct{}{}
 	}
-	for d := range rc.watchedDirs {
+	for d := range active {
 		if _, ok := desired[d]; ok {
 			continue
 		}
 		_ = watcher.Remove(d)
-		delete(rc.watchedDirs, d)
+		delete(active, d)
 	}
+	rc.watchedDirs = active
 }
 
 func configWatchedFiles(configFile string, cfg ServerConfigFile) []string {

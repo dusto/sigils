@@ -1251,3 +1251,200 @@ func TestFSNotifyWatchesCandidateTLSDirectoryAfterFailedReloadWithPollingDisable
 		t.Fatalf("reloadController.Run did not exit on cancel")
 	}
 }
+
+func TestRunRechecksStartupEditsImmediatelyWithPollingDisabled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	talosEng := talos.NewEngine(st, km)
+
+	bootHandler, err := boothttp.NewHandler(st, talosEng, boothttp.Options{
+		Enabled:           true,
+		ProvisioningToken: "token-v1",
+	})
+	if err != nil {
+		t.Fatalf("boothttp.NewHandler: %v", err)
+	}
+
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "server.yaml")
+	yamlV1 := "boot_http:\n  enabled: true\n  provisioning_token: token-v1\n"
+	yamlV2 := "boot_http:\n  enabled: true\n  provisioning_token: token-v2\n"
+	_ = os.WriteFile(cfgPath, []byte(yamlV1), 0o600)
+
+	var initCfg ServerConfigFile
+	initCfg.BootHTTP.Enabled = true
+	initCfg.BootHTTP.ProvisioningToken = "token-v1"
+
+	reg := prometheus.NewRegistry()
+	rc := newReloadController(reloadControllerConfig{
+		ConfigFile:       cfgPath,
+		InitialCfg:       initCfg,
+		InitialConfigRaw: []byte(yamlV1),
+		BootEnabled:      true,
+		BootListen:       ":8888",
+		Store:            st,
+		BootHandler:      bootHandler,
+		ReloadInterval:   0, // polling disabled
+		Debounce:         50 * time.Millisecond,
+		Registry:         reg,
+	})
+	defer func() { _ = rc.Close() }()
+
+	// Edit server.yaml BEFORE Run registers fsnotify watches!
+	_ = os.WriteFile(cfgPath, []byte(yamlV2), 0o600)
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- rc.Run(ctx)
+	}()
+
+	// Run MUST recheck once immediately after installing watches and apply token-v2!
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if counterMetricValue(t, reg, "sigils_config_reloads_total", "success") >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got < 1 {
+		t.Fatalf("expected startup recheck in Run to apply pre-Run edit with polling disabled, got success=%v", got)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
+	req.Header.Set("X-Sigils-Provisioning-Token", "token-v2")
+	rec := httptest.NewRecorder()
+	bootHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected token-v2 to be active after startup recheck, got %d", rec.Code)
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("reloadController.Run exited with error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("reloadController.Run did not exit on cancel")
+	}
+}
+
+func TestFSNotifyReRegistersReplacedWatchedDirectoryWithPollingDisabled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	talosEng := talos.NewEngine(st, km)
+
+	bootHandler, err := boothttp.NewHandler(st, talosEng, boothttp.Options{
+		Enabled:           true,
+		ProvisioningToken: "token-v1",
+	})
+	if err != nil {
+		t.Fatalf("boothttp.NewHandler: %v", err)
+	}
+
+	parentDir := t.TempDir()
+	cfgDir := filepath.Join(parentDir, "config")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll cfgDir: %v", err)
+	}
+	cfgPath := filepath.Join(cfgDir, "server.yaml")
+	yamlV1 := "boot_http:\n  enabled: true\n  provisioning_token: token-v1\n"
+	yamlV2 := "boot_http:\n  enabled: true\n  provisioning_token: token-v2\n"
+	yamlV3 := "boot_http:\n  enabled: true\n  provisioning_token: token-v3\n"
+	_ = os.WriteFile(cfgPath, []byte(yamlV1), 0o600)
+
+	var initCfg ServerConfigFile
+	initCfg.BootHTTP.Enabled = true
+	initCfg.BootHTTP.ProvisioningToken = "token-v1"
+
+	reg := prometheus.NewRegistry()
+	rc := newReloadController(reloadControllerConfig{
+		ConfigFile:       cfgPath,
+		InitialCfg:       initCfg,
+		InitialConfigRaw: []byte(yamlV1),
+		BootEnabled:      true,
+		BootListen:       ":8888",
+		Store:            st,
+		BootHandler:      bootHandler,
+		ReloadInterval:   0, // polling disabled
+		Debounce:         50 * time.Millisecond,
+		Registry:         reg,
+	})
+	defer func() { _ = rc.Close() }()
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- rc.Run(ctx)
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	// Replace the watched directory itself (rename old away, move replacement into its path).
+	replacementDir := filepath.Join(parentDir, "config.next")
+	if err := os.MkdirAll(replacementDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll replacementDir: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(replacementDir, "server.yaml"), []byte(yamlV2), 0o600)
+	if err := os.Rename(cfgDir, filepath.Join(parentDir, "config.old")); err != nil {
+		t.Fatalf("rename old cfgDir: %v", err)
+	}
+	if err := os.Rename(replacementDir, cfgDir); err != nil {
+		t.Fatalf("rename replacementDir -> cfgDir: %v", err)
+	}
+
+	// Wait for v2 reload and watch re-registration on the replacement directory.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if counterMetricValue(t, reg, "sigils_config_reloads_total", "success") >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got < 1 {
+		t.Fatalf("expected replacement dir swap to trigger reload (v2), got success=%v", got)
+	}
+
+	// Now edit server.yaml INSIDE the replacement directory; watch MUST have been re-registered!
+	_ = os.WriteFile(cfgPath, []byte(yamlV3), 0o600)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if counterMetricValue(t, reg, "sigils_config_reloads_total", "success") >= 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got < 2 {
+		t.Fatalf("expected edit inside replaced directory to trigger reload (v3) with polling disabled, got success=%v", got)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
+	req.Header.Set("X-Sigils-Provisioning-Token", "token-v3")
+	rec := httptest.NewRecorder()
+	bootHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected token-v3 to be active after edit in replaced directory, got %d", rec.Code)
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("reloadController.Run exited with error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("reloadController.Run did not exit on cancel")
+	}
+}

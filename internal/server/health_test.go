@@ -464,3 +464,137 @@ func TestServerClosesStoreOnListenFailure(t *testing.T) {
 		t.Fatalf("expected Store.Close to be called even when net.Listen fails")
 	}
 }
+
+type slowShutdownEnricher struct {
+	startedCh  chan struct{}
+	canceledCh chan struct{}
+}
+
+func (e *slowShutdownEnricher) Name() string { return "slow-enricher" }
+
+func (e *slowShutdownEnricher) Enrich(ctx context.Context, _ *inventory.EnrichRequest) (*inventory.EnrichResponse, error) {
+	close(e.startedCh)
+	select {
+	case <-ctx.Done():
+		close(e.canceledCh)
+		return nil, ctx.Err()
+	case <-time.After(30 * time.Second):
+		return &inventory.EnrichResponse{}, nil
+	}
+}
+
+func TestServerCancelsInFlightEnrichmentAtShutdownTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rawStore, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	st := &stubPingStore{Store: rawStore}
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	celEng, _ := inventory.NewCELEngine()
+	talosEng := talos.NewEngine(st, km)
+
+	slow := &slowShutdownEnricher{
+		startedCh:  make(chan struct{}),
+		canceledCh: make(chan struct{}),
+	}
+	var cleaned atomic.Bool
+	router := inventory.NewEnricherRouter(st, celEng)
+	router.ReplaceEnrichers([]inventory.Enricher{slow}, func() error {
+		cleaned.Store(true)
+		return nil
+	})
+
+	svcs := api.NewServices(api.Dependencies{
+		Store:          st,
+		KeyManager:     km,
+		CELEngine:      celEng,
+		EnricherRouter: router,
+		TalosEngine:    talosEng,
+	})
+
+	rpcAddr := freeLoopbackAddr(t)
+	metAddr := freeLoopbackAddr(t)
+	srv, err := New(Config{
+		ControlPlaneAddr:             rpcAddr,
+		MetricsAddr:                  metAddr,
+		H2C:                          true,
+		AllowUnauthenticatedForTests: true,
+		ShutdownTimeout:              150 * time.Millisecond,
+	}, st, svcs, talosEng)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- srv.Run(ctx)
+	}()
+
+	// Wait until server is ready.
+	plainHTTP := &http.Client{Timeout: 2 * time.Second}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, gErr := plainHTTP.Get("http://" + metAddr + "/readyz")
+		if gErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Start a slow UpsertMachine(..., enrich=true) RPC that blocks inside slowShutdownEnricher.
+	h2cProto := new(http.Protocols)
+	h2cProto.SetUnencryptedHTTP2(true)
+	rpcClient := &http.Client{
+		Transport: &http.Transport{Protocols: h2cProto},
+		Timeout:   10 * time.Second,
+	}
+	machines := sigilsv1connect.NewMachineServiceClient(rpcClient, "http://"+rpcAddr, connect.WithGRPC())
+	rpcDone := make(chan error, 1)
+	go func() {
+		_, err := machines.UpsertMachine(context.Background(), connect.NewRequest(&sigilsv1.UpsertMachineRequest{
+			Name:   "slow-node",
+			Enrich: true,
+		}))
+		rpcDone <- err
+	}()
+
+	select {
+	case <-slow.startedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for slow enricher to start")
+	}
+
+	// Trigger shutdown: after ShutdownTimeout (150ms), Server.Run MUST cancel the in-flight request
+	// context so both Run and subsequent EnricherRouter.Close finish promptly (well under 2s).
+	shutStart := time.Now()
+	cancel()
+
+	select {
+	case <-slow.canceledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected Server.Run to cancel in-flight enrichment context at ShutdownTimeout")
+	}
+
+	select {
+	case <-runErrCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Server.Run did not exit promptly after ShutdownTimeout")
+	}
+
+	if err := router.Close(); err != nil {
+		t.Fatalf("router.Close: %v", err)
+	}
+	if elapsed := time.Since(shutStart); elapsed > 2*time.Second {
+		t.Fatalf("shutdown + EnricherRouter.Close outlasted ShutdownTimeout: %s", elapsed)
+	}
+	if !cleaned.Load() {
+		t.Fatalf("expected EnricherRouter.Close to run cleanup callback")
+	}
+	<-rpcDone
+}

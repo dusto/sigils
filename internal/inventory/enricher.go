@@ -113,22 +113,48 @@ func (g *enricherGeneration) startCleanupLocked(onErr func(error)) {
 	}()
 }
 
+func (g *enricherGeneration) forceCleanup(onErr func(error)) {
+	g.mu.Lock()
+	g.retired = true
+	g.startCleanupLocked(onErr)
+	g.mu.Unlock()
+}
+
+const defaultEnricherCloseTimeout = 5 * time.Second
+
 // EnricherRouter orchestrates an ordered chain of enrichers and CEL LabelRules (S-0004 R1, R3; S-0008 R1; S-0013 R3).
 type EnricherRouter struct {
-	store      store.Store
-	cel        *CELEngine
-	mu         sync.RWMutex
-	current    *enricherGeneration
-	retired    []*enricherGeneration
-	onCleanErr func(error)
+	store        store.Store
+	cel          *CELEngine
+	closeCtx     context.Context
+	closeCancel  context.CancelFunc
+	closeTimeout time.Duration
+	mu           sync.RWMutex
+	current      *enricherGeneration
+	retired      []*enricherGeneration
+	onCleanErr   func(error)
 }
 
 // NewEnricherRouter constructs an EnricherRouter backed by s, celEngine, and ordered enrichers.
 func NewEnricherRouter(s store.Store, celEngine *CELEngine, enrichers ...Enricher) *EnricherRouter {
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &EnricherRouter{
-		store:   s,
-		cel:     celEngine,
-		current: newEnricherGeneration(enrichers, nil),
+		store:        s,
+		cel:          celEngine,
+		closeCtx:     closeCtx,
+		closeCancel:  closeCancel,
+		closeTimeout: defaultEnricherCloseTimeout,
+		current:      newEnricherGeneration(enrichers, nil),
+	}
+}
+
+// SetCloseTimeout configures the maximum wait for in-flight enrichments to finish releasing
+// after Close cancels active enricher contexts before forcing cleanup.
+func (r *EnricherRouter) SetCloseTimeout(d time.Duration) {
+	if d > 0 {
+		r.mu.Lock()
+		r.closeTimeout = d
+		r.mu.Unlock()
 	}
 }
 
@@ -196,9 +222,12 @@ func (r *EnricherRouter) pruneRetired() {
 	r.retired = kept
 }
 
-// Close retires the active enricher generation, waits for any in-flight enrichments to release
-// superseded generations, and guarantees all cleanup callbacks have completed.
+// Close cancels any remaining in-flight enrichments, retires active and superseded generations,
+// and ensures all cleanup callbacks complete within a bounded wait.
 func (r *EnricherRouter) Close() error {
+	if r.closeCancel != nil {
+		r.closeCancel()
+	}
 	r.mu.Lock()
 	cur := r.current
 	r.current = newEnricherGeneration(nil, nil)
@@ -208,7 +237,15 @@ func (r *EnricherRouter) Close() error {
 		gens = append(gens, cur)
 	}
 	r.retired = nil
+	timeout := r.closeTimeout
 	r.mu.Unlock()
+
+	if timeout <= 0 {
+		timeout = defaultEnricherCloseTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	timedOut := false
 
 	var err error
 	for _, g := range gens {
@@ -216,7 +253,18 @@ func (r *EnricherRouter) Close() error {
 			continue
 		}
 		g.retire(nil)
-		<-g.doneCh
+		if timedOut {
+			g.forceCleanup(nil)
+			<-g.doneCh
+		} else {
+			select {
+			case <-g.doneCh:
+			case <-timer.C:
+				timedOut = true
+				g.forceCleanup(nil)
+				<-g.doneCh
+			}
+		}
 		g.mu.Lock()
 		err = errors.Join(err, g.cleanErr)
 		g.mu.Unlock()
@@ -274,6 +322,17 @@ func (r *EnricherRouter) EnrichMachine(ctx context.Context, machineID string, fo
 	mgmtAddr := m.ManagementAddress
 	var asyncOpID string
 
+	enrichCtx := ctx
+	if r.closeCtx != nil {
+		var cancelEnrich context.CancelFunc
+		enrichCtx, cancelEnrich = context.WithCancel(ctx)
+		stopAfter := context.AfterFunc(r.closeCtx, cancelEnrich)
+		defer func() {
+			stopAfter()
+			cancelEnrich()
+		}()
+	}
+
 	gen, onCleanErr := r.acquireGeneration()
 	var enricherList []Enricher
 	if gen != nil {
@@ -281,7 +340,7 @@ func (r *EnricherRouter) EnrichMachine(ctx context.Context, machineID string, fo
 		defer gen.release(onCleanErr)
 	}
 	for _, enricher := range enricherList {
-		resp, err := enricher.Enrich(ctx, &EnrichRequest{
+		resp, err := enricher.Enrich(enrichCtx, &EnrichRequest{
 			MachineID:            m.ID,
 			Name:                 m.Name,
 			FQDN:                 m.FQDN,
