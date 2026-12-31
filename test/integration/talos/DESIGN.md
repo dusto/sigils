@@ -1,4 +1,8 @@
-# Design: Live Talos container integration tests
+# Design: live Talos container integration tests
+
+Archived from the `live-talos-integration-tests` OpenSpec change. The behavior changes it made to Sigils core are in the
+living specs (`openspec/specs/patching`, `clusters`, `reconciliation`). This file keeps the harness mechanism, the
+findings, and the alternatives that were rejected.
 
 ## Constraints
 
@@ -15,11 +19,12 @@
 | File | Purpose |
 |------|---------|
 | `config.go` | `SIGILS_IT_*` knobs (`TALOS_IMAGE`, `CONTAINER_CLI`, `NETWORK_MODE`, `CP_COUNT`, `WORKER_COUNT`, `STORE`, `KEEP_ON_FAIL`, `INCLUDE_K8S_UPGRADE`) |
+| `bench.go` | Background `<cli> stats` sampler (peak RAM), disk usage, `SIGILS_IT_BENCH` JSON result per test |
 | `runtime.go` | `ContainerRuntime`: docker/podman detection, preflight, `run`/`inspect`/`port`/`network`/`logs`/`pause`/`stats`/`rm`, label sweep |
 | `env.go` | `Env`: per-run network, parallel node launch, address resolution per network mode, Maintenance readiness, failure diagnostics, cleanup |
 | `sigils.go` | `StartSigils`: real `server.New` wiring mirroring `cmd/server.go` (`--executor local`) on an ephemeral loopback h2c port with a static admin bearer token; generated ConnectRPC clients |
-| `flows.go` | Reusable steps: static inventory, container-compat patch, credential minting, Talos/Kubernetes waits, bootstrap retry |
-| `kube.go` | Minimal kube-apiserver client (node list, readiness, labels) |
+| `flows.go` | Reusable steps: static inventory, metadata webhook, container-compat patch, concurrent Maintenance apply, credential minting, Talos/Kubernetes/etcd waits, bootstrap retry |
+| `kube.go` | Minimal kube-apiserver client (node list, readiness, labels, annotations, kubelet version) |
 | `*_test.go` | Suites |
 
 ## Container launch (`PLATFORM=container`)
@@ -81,7 +86,7 @@ config:
 In portmap mode a second binding with `target_role: controlplane` adds `KubeAPIServerConfig.certExtraSANs: [127.0.0.1]`.
 Talos rejects `KubeAPIServerConfig` on workers, so it can't share the all-nodes patch.
 
-Findings while implementing Slice 1 (Talos v1.14 multi-doc Kubernetes config):
+Findings about the Talos v1.14 multi-doc Kubernetes config:
 
 - Setting the legacy v1alpha1 `.machine.kubelet` or `.cluster.allowSchedulingOnControlPlanes` fails Sigils render
   validation (`... is already set in v1alpha1 config`), because the base config already carries `KubeletConfig` /
@@ -91,7 +96,7 @@ Findings while implementing Slice 1 (Talos v1.14 multi-doc Kubernetes config):
   so Sigils currently has no way to untaint single-node control planes. Node `Ready` doesn't need it, so the suites
   don't depend on it. A first-class cluster option is a candidate follow-up (not part of this change).
 
-## Core bugs found by the live smoke test (fixed in Slice 1)
+## Core bugs found by the live smoke test
 
 - **Double-`v` Kubernetes images.** Talos `generate.NewInput` expects a bare semver and builds tags as `:v%s`, but
   Sigils passed `cluster.kubernetes_version` (conventionally `v1.37.1`) verbatim. The result was
@@ -106,14 +111,14 @@ Findings while implementing Slice 1 (Talos v1.14 multi-doc Kubernetes config):
 
 None of these bugs was visible to fake-`NodeClient` tests, which never boot the rendered config.
 
-## Core bug found by the multi-node suite (fixed in Slice 2)
+## Core bug found by the multi-node suite
 
 - **`in_sync` with a stale desired hash.** `ReconcileCluster` dispatches `APPLY_CONFIG` without re-rendering each
   machine, and a per-machine `SUCCEEDED` report only recorded `applied_config_hash`. After label edits, machines read
   `in_sync` while `desired_config_hash` still held the pre-change render, until the next controller sweep. A non-dry-run
   `SUCCEEDED` report now records the applied hash as desired too.
 
-## Observing patches on live nodes (Slices 2–3)
+## Observing patches on live nodes
 
 Patch precedence is asserted on the node, not only in the rendered YAML: each binding writes a distinct
 `KubeNodeConfig.annotations` key (strategic merge into the generated document), which Talos projects onto `v1.Node`.
@@ -143,7 +148,10 @@ deterministic.
 
 On failure, `t.Cleanup` dumps the last 150 log lines of every container (Talos logs to the console) before
 `<cli> rm -fv` + `<cli> network rm`. `SIGILS_IT_KEEP_ON_FAIL=1` keeps everything and prints the sweep command.
-`Env.LogStats` records `<cli> stats` snapshots at phase boundaries as input for Slice 4.
+`Env.LogStats` records `<cli> stats` snapshots and phase timings at phase boundaries. A background sampler
+(`bench.go`) polls `<cli> stats` every 5s for peak per-node and total RAM. At cleanup it sums the containers' writable
+layers and (docker) anonymous volumes, where Talos keeps `/var`, including the containerd images for
+kubelet/etcd/control plane. It then logs one `SIGILS_IT_BENCH {json}` line, appended to `SIGILS_IT_BENCH_FILE` when set.
 
 ## Rejected alternatives
 

@@ -1,0 +1,324 @@
+//go:build integration
+
+package talos
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// benchSampleInterval is how often the background sampler polls `<cli> stats` for peak memory.
+const benchSampleInterval = 5 * time.Second
+
+// BenchResult is the per-run resource summary logged as `SIGILS_IT_BENCH {json}` and, when
+// SIGILS_IT_BENCH_FILE is set, appended to that file as one JSON line (Slice 4 local benchmarking).
+type BenchResult struct {
+	Test           string             `json:"test"`
+	Passed         bool               `json:"passed"`
+	HostOS         string             `json:"host_os"`
+	HostArch       string             `json:"host_arch"`
+	WSL            bool               `json:"wsl,omitempty"`
+	Runtime        string             `json:"runtime"`
+	RuntimeVersion string             `json:"runtime_version,omitempty"`
+	Rootless       bool               `json:"rootless"`
+	DesktopVM      bool               `json:"desktop_vm,omitempty"`
+	NetworkMode    string             `json:"network_mode"`
+	Store          string             `json:"store"`
+	Image          string             `json:"image"`
+	ControlPlanes  int                `json:"control_planes"`
+	Workers        int                `json:"workers"`
+	WallSeconds    float64            `json:"wall_seconds"`
+	Samples        int                `json:"samples"`
+	PeakTotalMiB   float64            `json:"peak_total_mib"`
+	PeakNodeMiB    map[string]float64 `json:"peak_node_mib"`
+	DiskMiB        float64            `json:"disk_mib,omitempty"`
+	DiskNote       string             `json:"disk_note,omitempty"`
+	Phases         map[string]float64 `json:"phases_seconds,omitempty"`
+}
+
+type benchSampler struct {
+	mu        sync.Mutex
+	peakNode  map[string]float64
+	peakTotal float64
+	samples   int
+	phases    map[string]float64
+	stop      context.CancelFunc
+	done      chan struct{}
+}
+
+func (e *Env) startBench() {
+	ctx, cancel := context.WithCancel(context.Background())
+	b := &benchSampler{peakNode: map[string]float64{}, phases: map[string]float64{}, stop: cancel, done: make(chan struct{})}
+	e.bench = b
+	go func() {
+		defer close(b.done)
+		ticker := time.NewTicker(benchSampleInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				e.sampleMemory(ctx)
+			}
+		}
+	}()
+}
+
+// markPhase records the elapsed wall-clock time at a named phase (fed by LogStats).
+func (e *Env) markPhase(phase string) {
+	if e.bench == nil {
+		return
+	}
+	e.bench.mu.Lock()
+	defer e.bench.mu.Unlock()
+	if _, seen := e.bench.phases[phase]; !seen {
+		e.bench.phases[phase] = time.Since(e.Started).Round(time.Second).Seconds()
+	}
+}
+
+func (e *Env) sampleMemory(ctx context.Context) {
+	nodes := e.Nodes()
+	if len(nodes) == 0 {
+		return
+	}
+	byContainer := map[string]string{}
+	names := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		byContainer[n.Container] = n.Name
+		names = append(names, n.Container)
+	}
+	sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := e.RT.MemStats(sctx, names...)
+	if err != nil {
+		return
+	}
+	e.recordMemSample(out, byContainer)
+}
+
+// recordMemSample folds one `<name>\t<used> / <limit>` stats table into the peaks.
+func (e *Env) recordMemSample(out string, byContainer map[string]string) {
+	total := 0.0
+	seen := 0
+	b := e.bench
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+		name, usage, ok := strings.Cut(strings.TrimSpace(line), "\t")
+		if !ok {
+			continue
+		}
+		used, _, _ := strings.Cut(usage, "/")
+		mib, ok := parseSizeMiB(used)
+		if !ok {
+			continue
+		}
+		node := byContainer[strings.TrimSpace(name)]
+		if node == "" {
+			continue
+		}
+		seen++
+		total += mib
+		if mib > b.peakNode[node] {
+			b.peakNode[node] = mib
+		}
+	}
+	if seen > 0 {
+		b.samples++
+		if total > b.peakTotal {
+			b.peakTotal = total
+		}
+	}
+}
+
+// finishBench stops the sampler, measures disk, and emits the BenchResult.
+func (e *Env) finishBench(ctx context.Context) {
+	if e.bench == nil {
+		return
+	}
+	e.bench.stop()
+	<-e.bench.done
+	e.sampleMemory(ctx) // final sample so short runs still report something
+
+	cps, workers := 0, 0
+	containers := make([]string, 0)
+	for _, n := range e.Nodes() {
+		containers = append(containers, n.Container)
+		if n.Role == "controlplane" {
+			cps++
+		} else {
+			workers++
+		}
+	}
+	res := BenchResult{
+		Test:          e.T.Name(),
+		Passed:        !e.T.Failed(),
+		HostOS:        runtime.GOOS,
+		HostArch:      runtime.GOARCH,
+		WSL:           isWSL(),
+		Runtime:       e.RT.Bin,
+		Rootless:      e.RT.Rootless,
+		DesktopVM:     e.RT.DesktopVM,
+		NetworkMode:   e.Mode,
+		Store:         e.Cfg.Store,
+		Image:         e.Cfg.Image,
+		ControlPlanes: cps,
+		Workers:       workers,
+		WallSeconds:   time.Since(e.Started).Round(time.Second).Seconds(),
+	}
+	if v, err := e.RT.Version(ctx); err == nil {
+		res.RuntimeVersion = v
+	}
+	e.bench.mu.Lock()
+	res.Samples = e.bench.samples
+	res.PeakTotalMiB = round1(e.bench.peakTotal)
+	res.PeakNodeMiB = map[string]float64{}
+	for k, v := range e.bench.peakNode {
+		res.PeakNodeMiB[k] = round1(v)
+	}
+	res.Phases = e.bench.phases
+	e.bench.mu.Unlock()
+	if len(containers) > 0 {
+		dctx, cancel := context.WithTimeout(ctx, time.Minute)
+		res.DiskMiB, res.DiskNote = e.RT.DiskUsageMiB(dctx, containers)
+		cancel()
+		res.DiskMiB = round1(res.DiskMiB)
+	}
+
+	raw, err := json.Marshal(res)
+	if err != nil {
+		e.T.Logf("bench: marshal: %v", err)
+		return
+	}
+	e.T.Logf("SIGILS_IT_BENCH %s", raw)
+	if path := strings.TrimSpace(os.Getenv("SIGILS_IT_BENCH_FILE")); path != "" {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644) //nolint:gosec // operator-chosen local results file
+		if err != nil {
+			e.T.Logf("bench: open %s: %v", path, err)
+			return
+		}
+		defer func() { _ = f.Close() }()
+		if _, err := fmt.Fprintf(f, "%s\n", raw); err != nil {
+			e.T.Logf("bench: write %s: %v", path, err)
+		}
+	}
+}
+
+func round1(v float64) float64 { return float64(int64(v*10+0.5)) / 10 }
+
+// parseSizeMiB parses docker/podman human sizes ("607.9MiB", "1.2GiB", "49.62MB", "512kB", "0B").
+func parseSizeMiB(s string) (float64, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	i := len(s)
+	for i > 0 && (s[i-1] < '0' || s[i-1] > '9') && s[i-1] != '.' {
+		i--
+	}
+	num, err := strconv.ParseFloat(strings.TrimSpace(s[:i]), 64)
+	if err != nil {
+		return 0, false
+	}
+	units := map[string]float64{
+		"b": 1, "": 1,
+		"kib": 1 << 10, "mib": 1 << 20, "gib": 1 << 30, "tib": 1 << 40,
+		"kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12,
+	}
+	mult, ok := units[strings.ToLower(strings.TrimSpace(s[i:]))]
+	if !ok {
+		return 0, false
+	}
+	return num * mult / (1 << 20), true
+}
+
+// MemStats returns `<name>\t<used> / <limit>` lines for the given containers.
+func (r *ContainerRuntime) MemStats(ctx context.Context, containers ...string) (string, error) {
+	args := append([]string{"stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}"}, containers...)
+	return r.run(ctx, args...)
+}
+
+// Version returns the container engine server version.
+func (r *ContainerRuntime) Version(ctx context.Context) (string, error) {
+	format := "{{.Server.Version}}"
+	if r.IsPodman() {
+		format = "{{.Version.Version}}"
+	}
+	out, err := r.run(ctx, "version", "--format", format)
+	return strings.TrimSpace(out), err
+}
+
+// DiskUsageMiB sums the containers' writable layers and (docker) their anonymous volumes, where
+// Talos keeps /var (containerd images for kubelet/etcd/control plane) and /system/state.
+func (r *ContainerRuntime) DiskUsageMiB(ctx context.Context, containers []string) (float64, string) {
+	want := map[string]bool{}
+	for _, c := range containers {
+		want[c] = true
+	}
+	total := 0.0
+	var notes []string
+	out, err := r.run(ctx, append([]string{"ps", "-a", "--size", "--format", "{{.Names}}\t{{.Size}}"}, "--filter", "label="+RunLabel)...)
+	if err != nil {
+		notes = append(notes, "writable layers unavailable")
+	} else {
+		for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+			name, size, ok := strings.Cut(line, "\t")
+			if !ok || !want[strings.TrimSpace(name)] {
+				continue
+			}
+			first, _, _ := strings.Cut(strings.TrimSpace(size), " ")
+			if mib, ok := parseSizeMiB(first); ok {
+				total += mib
+			}
+		}
+	}
+	if r.IsPodman() {
+		notes = append(notes, "volumes not measured on podman")
+		return total, strings.Join(notes, "; ")
+	}
+	volumes := map[string]bool{}
+	for _, c := range containers {
+		vout, err := r.run(ctx, "inspect", "--format", `{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}`, c)
+		if err != nil {
+			continue
+		}
+		for v := range strings.FieldsSeq(vout) {
+			volumes[v] = true
+		}
+	}
+	dfOut, err := r.run(ctx, "system", "df", "-v", "--format", "{{json .Volumes}}")
+	if err != nil {
+		notes = append(notes, "volumes unavailable")
+		return total, strings.Join(notes, "; ")
+	}
+	var vols []struct {
+		Name string `json:"Name"`
+		Size string `json:"Size"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(dfOut)), &vols); err != nil {
+		notes = append(notes, "volumes unparseable")
+		return total, strings.Join(notes, "; ")
+	}
+	matched := 0
+	for _, v := range vols {
+		if !volumes[v.Name] {
+			continue
+		}
+		if mib, ok := parseSizeMiB(v.Size); ok {
+			total += mib
+			matched++
+		}
+	}
+	notes = append(notes, fmt.Sprintf("%d volumes", matched))
+	sort.Strings(notes)
+	return total, strings.Join(notes, "; ")
+}

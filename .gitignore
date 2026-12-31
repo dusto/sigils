@@ -30,3 +30,6 @@ __pycache__/
 
 # GoReleaser output
 dist/
+
+# Live Talos integration benchmark results (make test-integration-bench)
+sigils-it-bench.jsonl

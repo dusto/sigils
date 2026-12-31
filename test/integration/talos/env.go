@@ -42,6 +42,7 @@ type Env struct {
 
 	mu    sync.Mutex
 	nodes []*Node
+	bench *benchSampler
 }
 
 // Node is one live Talos container.
@@ -93,6 +94,7 @@ func NewEnv(t testing.TB, cfg Config) *Env {
 		t.Fatalf("create network: %v", err)
 	}
 	t.Logf("live Talos run %s: runtime=%s rootless=%v network-mode=%s image=%s", e.RunID, rt.Bin, rt.Rootless, e.Mode, cfg.Image)
+	e.startBench()
 	t.Cleanup(e.cleanup)
 	return e
 }
@@ -231,6 +233,7 @@ func (e *Env) Nodes() []*Node {
 
 // LogStats records a one-shot resource snapshot (Slice 4 local benchmarking input).
 func (e *Env) LogStats(ctx context.Context, phase string) {
+	e.markPhase(phase)
 	nodes := e.Nodes()
 	if len(nodes) == 0 {
 		return
@@ -250,8 +253,9 @@ func (e *Env) LogStats(ctx context.Context, phase string) {
 }
 
 func (e *Env) cleanup() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	e.finishBench(ctx)
 	if e.T.Failed() {
 		for _, n := range e.Nodes() {
 			logs, err := e.RT.Logs(ctx, n.Container, 150)

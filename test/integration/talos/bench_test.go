@@ -1,0 +1,85 @@
+//go:build integration
+
+package talos
+
+import (
+	"math"
+	"testing"
+)
+
+func TestParseSizeMiB(t *testing.T) {
+	tests := []struct {
+		name   string
+		in     string
+		want   float64
+		wantOK bool
+	}{
+		{name: "docker binary MiB", in: "607.9MiB", want: 607.9, wantOK: true},
+		{name: "docker binary GiB", in: "1.5GiB", want: 1536, wantOK: true},
+		{name: "podman decimal MB", in: "1048.576MB", want: 1000, wantOK: true},
+		{name: "decimal kB with spaces", in: " 512kB ", want: 0.48828125, wantOK: true},
+		{name: "zero bytes", in: "0B", want: 0, wantOK: true},
+		{name: "empty", in: "", wantOK: false},
+		{name: "unknown unit", in: "12parsecs", wantOK: false},
+		{name: "no number", in: "MiB", wantOK: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseSizeMiB(tc.in)
+			if ok != tc.wantOK {
+				t.Fatalf("parseSizeMiB(%q) ok = %v, want %v", tc.in, ok, tc.wantOK)
+			}
+			if ok && math.Abs(got-tc.want) > 1e-6 {
+				t.Fatalf("parseSizeMiB(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecordMemSamplePeaks(t *testing.T) {
+	tests := []struct {
+		name          string
+		samples       []string
+		wantTotal     float64
+		wantNode      map[string]float64
+		wantSampleCnt int
+	}{
+		{
+			name: "peaks tracked per node and for the summed sample",
+			samples: []string{
+				"c-cp\t100MiB / 62GiB\nc-w\t50MiB / 62GiB",
+				"c-cp\t300MiB / 62GiB\nc-w\t20MiB / 62GiB",
+				"c-cp\t200MiB / 62GiB\nc-w\t90MiB / 62GiB",
+			},
+			wantTotal:     320,
+			wantNode:      map[string]float64{"cp": 300, "w": 90},
+			wantSampleCnt: 3,
+		},
+		{
+			name:          "foreign containers and garbage lines ignored",
+			samples:       []string{"other\t999MiB / 1GiB\ngarbage\nc-cp\tn/a / 1GiB"},
+			wantTotal:     0,
+			wantNode:      map[string]float64{},
+			wantSampleCnt: 0,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &Env{bench: &benchSampler{peakNode: map[string]float64{}, phases: map[string]float64{}}}
+			for _, s := range tc.samples {
+				e.recordMemSample(s, map[string]string{"c-cp": "cp", "c-w": "w"})
+			}
+			if e.bench.peakTotal != tc.wantTotal || e.bench.samples != tc.wantSampleCnt {
+				t.Fatalf("peakTotal=%v samples=%d, want %v/%d", e.bench.peakTotal, e.bench.samples, tc.wantTotal, tc.wantSampleCnt)
+			}
+			if len(e.bench.peakNode) != len(tc.wantNode) {
+				t.Fatalf("peakNode = %v, want %v", e.bench.peakNode, tc.wantNode)
+			}
+			for k, v := range tc.wantNode {
+				if e.bench.peakNode[k] != v {
+					t.Fatalf("peakNode[%s] = %v, want %v", k, e.bench.peakNode[k], v)
+				}
+			}
+		})
+	}
+}
