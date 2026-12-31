@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -409,34 +410,22 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 	}
 
 	configPath := strings.TrimSpace(rc.cfg.ConfigFile)
-	raw, err := os.ReadFile(configPath)
+	_, nextCfg, nextFP, watchedFiles, err := readConsistentConfigSnapshot(configPath, rc.afterConfigRead)
 	if err != nil {
+		// If YAML parsed into a candidate config before a referenced file failed to read,
+		// still track candidate watch dirs so fsnotify notices when missing files appear.
+		var partialErr *partialConfigSnapshotError
+		if errors.As(err, &partialErr) {
+			rc.pendingWatchFiles = rc.candidateWatchFiles(configPath, partialErr.cfg)
+		}
 		rc.recordConfigError()
-		return false, fmt.Errorf("read server config %s: %w", configPath, err)
-	}
-	if rc.afterConfigRead != nil {
-		rc.afterConfigRead()
-	}
-
-	var nextCfg ServerConfigFile
-	if err := yaml.Unmarshal(raw, &nextCfg); err != nil {
-		rc.recordConfigError()
-		return false, fmt.Errorf("parse server config %s: %w", configPath, err)
+		return false, err
 	}
 
 	// Track candidate file paths (including newly referenced TLS/key directories) so that if
 	// validation fails below, fsnotify still watches them until the update succeeds or is superseded.
 	rc.pendingWatchFiles = rc.candidateWatchFiles(configPath, nextCfg)
 
-	// Hash the exact YAML bytes parsed above so a concurrent ConfigMap ..data swap
-	// can never record a newer digest for an older parsed configuration.
-	nextFP, watchedFiles, err := computeFilesFingerprint(configWatchedFiles(configPath, nextCfg), map[string][]byte{
-		configPath: raw,
-	})
-	if err != nil {
-		rc.recordConfigError()
-		return false, err
-	}
 	if !force && nextFP == rc.configFingerprint {
 		rc.pendingWatchFiles = nil
 		return false, nil
@@ -814,6 +803,130 @@ func configWatchedFiles(configFile string, cfg ServerConfigFile) []string {
 		add(en.KeyFile)
 	}
 	return out
+}
+
+type partialConfigSnapshotError struct {
+	cfg ServerConfigFile
+	err error
+}
+
+func (e *partialConfigSnapshotError) Error() string { return e.err.Error() }
+func (e *partialConfigSnapshotError) Unwrap() error { return e.err }
+
+func parseServerConfigYAML(configPath string, raw []byte) (ServerConfigFile, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return ServerConfigFile{}, fmt.Errorf("parse server config %s: file is empty", configPath)
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return ServerConfigFile{}, fmt.Errorf("parse server config %s: %w", configPath, err)
+	}
+	if doc.Kind == 0 || len(doc.Content) == 0 {
+		return ServerConfigFile{}, fmt.Errorf("parse server config %s: configuration document is empty", configPath)
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode || len(root.Content) == 0 {
+		return ServerConfigFile{}, fmt.Errorf("parse server config %s: configuration must be a non-empty YAML mapping", configPath)
+	}
+	var cfg ServerConfigFile
+	if err := root.Decode(&cfg); err != nil {
+		return ServerConfigFile{}, fmt.Errorf("parse server config %s: %w", configPath, err)
+	}
+	return cfg, nil
+}
+
+func evalSymlinkOrClean(p string) string {
+	resolved, err := filepath.EvalSymlinks(p)
+	if err == nil {
+		return resolved
+	}
+	abs, err := filepath.Abs(p)
+	if err == nil {
+		return abs
+	}
+	return filepath.Clean(p)
+}
+
+// readConsistentConfigSnapshot reads server.yaml and all referenced watched files from a single
+// consistent generation so a concurrent Kubernetes ..data symlink swap cannot pair older YAML
+// policies with newer signing keys (or vice versa).
+func readConsistentConfigSnapshot(configPath string, afterConfigRead func()) (raw []byte, cfg ServerConfigFile, fp string, files map[string][]byte, err error) {
+	const maxAttempts = 5
+	for attempt := range maxAttempts {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 25 * time.Millisecond)
+		}
+
+		beforeCfgTarget := evalSymlinkOrClean(configPath)
+		raw, err = os.ReadFile(configPath)
+		if err != nil {
+			return nil, ServerConfigFile{}, "", nil, fmt.Errorf("read server config %s: %w", configPath, err)
+		}
+		cfg, err = parseServerConfigYAML(configPath, raw)
+		if err != nil {
+			return nil, ServerConfigFile{}, "", nil, err
+		}
+		if afterConfigRead != nil {
+			afterConfigRead()
+		}
+
+		paths := configWatchedFiles(configPath, cfg)
+		if len(paths) == 1 && paths[0] == configPath {
+			fp, files, err = computeFilesFingerprint(paths, map[string][]byte{configPath: raw})
+			return raw, cfg, fp, files, err
+		}
+
+		beforeTargets := make(map[string]string, len(paths))
+		beforeTargets[configPath] = beforeCfgTarget
+		for _, p := range paths {
+			if p == configPath {
+				continue
+			}
+			beforeTargets[p] = evalSymlinkOrClean(p)
+		}
+
+		fp, files, err = computeFilesFingerprint(paths, map[string][]byte{configPath: raw})
+		if err != nil {
+			if attempt < maxAttempts-1 {
+				// Retry in case a referenced file was transiently swapped mid-read.
+				if evalSymlinkOrClean(configPath) != beforeCfgTarget {
+					continue
+				}
+			}
+			return nil, ServerConfigFile{}, "", nil, &partialConfigSnapshotError{cfg: cfg, err: err}
+		}
+
+		consistent := evalSymlinkOrClean(configPath) == beforeCfgTarget
+		if consistent {
+			verifyCfg, vErr := os.ReadFile(configPath)
+			if vErr != nil || !bytes.Equal(verifyCfg, raw) {
+				consistent = false
+			}
+		}
+		if consistent {
+			for _, p := range paths {
+				if p == configPath {
+					continue
+				}
+				if evalSymlinkOrClean(p) != beforeTargets[p] {
+					consistent = false
+					break
+				}
+				verifyP, vErr := os.ReadFile(p)
+				if vErr != nil || !bytes.Equal(verifyP, files[p]) {
+					consistent = false
+					break
+				}
+			}
+		}
+		if consistent {
+			return raw, cfg, fp, files, nil
+		}
+	}
+	return nil, ServerConfigFile{}, "", nil, &partialConfigSnapshotError{
+		cfg: cfg,
+		err: fmt.Errorf("server config %s and referenced files changed concurrently during reload", configPath),
+	}
 }
 
 func computeFilesFingerprint(paths []string, preRead map[string][]byte) (string, map[string][]byte, error) {

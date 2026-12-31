@@ -293,12 +293,63 @@ func buildChainState(ctx context.Context, s store.Store, cfg Config) (*chainStat
 		mtlsCfg:        cfg.MTLS,
 		staticPolicies: append([]store.ClusterAccessPolicy(nil), cfg.Policies...),
 	}
-	for _, name := range order {
-		if a, ok := byName[name]; ok {
-			st.authenticators = append(st.authenticators, a)
+	seen := make(map[string]struct{}, len(order))
+	hasServiceToken := false
+	for _, rawName := range order {
+		name := strings.TrimSpace(rawName)
+		a, ok := byName[name]
+		if !ok {
+			return nil, fmt.Errorf("invalid auth.chain_order entry %q (supported: service_token, jwt, mtls)", rawName)
 		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		if name == "service_token" {
+			hasServiceToken = true
+		}
+		st.authenticators = append(st.authenticators, a)
+	}
+	if len(cfg.StaticTokens) > 0 && !hasServiceToken {
+		// Always preserve Day-0 --bootstrap in-memory static tokens even when chain_order omits service_token (S-0007 R1, S-0013 R3).
+		st.authenticators = append([]Authenticator{newStaticBootstrapAuthenticator(cfg.StaticTokens)}, st.authenticators...)
 	}
 	return st, nil
+}
+
+type staticBootstrapAuthenticator struct {
+	staticTokens []StaticBootstrapToken
+}
+
+func newStaticBootstrapAuthenticator(tokens []StaticBootstrapToken) *staticBootstrapAuthenticator {
+	return &staticBootstrapAuthenticator{
+		staticTokens: append([]StaticBootstrapToken(nil), tokens...),
+	}
+}
+
+func (a *staticBootstrapAuthenticator) Name() string { return "bootstrap_token" }
+
+func (a *staticBootstrapAuthenticator) Authenticate(_ context.Context, hdr http.Header) (*Principal, error) {
+	authz := strings.TrimSpace(hdr.Get("Authorization"))
+	if !strings.HasPrefix(authz, "Bearer ") {
+		return nil, nil
+	}
+	tok := strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
+	if !strings.HasPrefix(tok, "sgl_") {
+		return nil, nil
+	}
+	for _, st := range a.staticTokens {
+		if verifyTokenHash(tok, st.TokenHash) {
+			return &Principal{
+				Issuer:     "sigils:bootstrap",
+				Subject:    st.Subject,
+				Groups:     st.Groups,
+				Roles:      st.Roles,
+				AuthMethod: "bootstrap_token",
+			}, nil
+		}
+	}
+	return nil, nil
 }
 
 type jwtAdapter struct{ ja *JWTAuthenticator }

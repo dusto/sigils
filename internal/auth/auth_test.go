@@ -1130,3 +1130,106 @@ func TestAtomicAuthAndPolicySnapshotAcrossReload(t *testing.T) {
 		t.Fatalf("torn auth/policy snapshot denied legitimate admin %d times", got)
 	}
 }
+
+func TestChainOrderValidationAndBootstrapTokenPreservation(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "chain-order.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	bootRaw, _, bootHash, err := auth.GenerateServiceToken()
+	if err != nil {
+		t.Fatalf("GenerateServiceToken bootstrap: %v", err)
+	}
+	dbRaw, dbPrefix, dbHash, err := auth.GenerateServiceToken()
+	if err != nil {
+		t.Fatalf("GenerateServiceToken db: %v", err)
+	}
+	if err := st.CreateServiceToken(ctx, &store.ServiceToken{
+		Name:      "db-svc",
+		Prefix:    dbPrefix,
+		TokenHash: dbHash,
+		Subject:   "db-bot",
+		Roles:     []string{"viewer"},
+	}); err != nil {
+		t.Fatalf("CreateServiceToken: %v", err)
+	}
+
+	bootTokens := []auth.StaticBootstrapToken{{
+		TokenHash: bootHash,
+		Subject:   "bootstrap-admin",
+		Roles:     []string{"admin"},
+	}}
+
+	tests := []struct {
+		name           string
+		chainOrder     []string
+		staticTokens   []auth.StaticBootstrapToken
+		wantErr        bool
+		wantBootAuthOK bool
+		wantDBTokenOK  bool
+	}{
+		{
+			name:         "unknown chain_order typo fails closed",
+			chainOrder:   []string{"service_tokne", "jwt"},
+			staticTokens: bootTokens,
+			wantErr:      true,
+		},
+		{
+			name:       "empty chain_order entry fails closed",
+			chainOrder: []string{""},
+			wantErr:    true,
+		},
+		{
+			name:           "omitting service_token preserves bootstrap token without enabling DB tokens",
+			chainOrder:     []string{"jwt", "mtls"},
+			staticTokens:   bootTokens,
+			wantErr:        false,
+			wantBootAuthOK: true,
+			wantDBTokenOK:  false,
+		},
+		{
+			name:           "explicit service_token enables both bootstrap and DB tokens",
+			chainOrder:     []string{"jwt", "service_token"},
+			staticTokens:   bootTokens,
+			wantErr:        false,
+			wantBootAuthOK: true,
+			wantDBTokenOK:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			chain, err := auth.NewChain(ctx, st, auth.Config{
+				ChainOrder:   tc.chainOrder,
+				StaticTokens: tc.staticTokens,
+			})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("NewChain err=%v, wantErr=%v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+
+			hdr := func(tok string) http.Header {
+				h := http.Header{}
+				h.Set("Authorization", "Bearer "+tok)
+				return h
+			}
+			pBoot, bootErr := chain.Authenticate(ctx, hdr(bootRaw))
+			if (bootErr == nil) != tc.wantBootAuthOK {
+				t.Fatalf("bootstrap token auth err=%v, wantOK=%v", bootErr, tc.wantBootAuthOK)
+			}
+			if tc.wantBootAuthOK && (pBoot == nil || pBoot.AuthMethod != "bootstrap_token") {
+				t.Fatalf("expected bootstrap_token principal, got %+v", pBoot)
+			}
+
+			_, dbErr := chain.Authenticate(ctx, hdr(dbRaw))
+			if (dbErr == nil) != tc.wantDBTokenOK {
+				t.Fatalf("DB service token auth err=%v, wantOK=%v", dbErr, tc.wantDBTokenOK)
+			}
+		})
+	}
+}

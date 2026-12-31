@@ -17,7 +17,6 @@ import (
 	"connectrpc.com/connect"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v3"
 
 	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
 	"github.com/dusto/sigils/internal/api"
@@ -354,20 +353,13 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			)
 			if configFile != "" {
 				configPath := strings.TrimSpace(configFile)
-				raw, err := os.ReadFile(configPath)
+				raw, parsedCfg, _, watched, err := readConsistentConfigSnapshot(configPath, nil)
 				if err != nil {
-					return fmt.Errorf("read server config %s: %w", configPath, err)
+					return err
 				}
-				if err := yaml.Unmarshal(raw, &fileCfg); err != nil {
-					return fmt.Errorf("parse server config %s: %w", configPath, err)
-				}
+				fileCfg = parsedCfg
 				fileCfgRaw = raw
-				_, initialWatchedFiles, err = computeFilesFingerprint(configWatchedFiles(configPath, fileCfg), map[string][]byte{
-					configPath: raw,
-				})
-				if err != nil {
-					return fmt.Errorf("read server config watched files: %w", err)
-				}
+				initialWatchedFiles = watched
 			}
 
 			var bootstrapTokens []auth.StaticBootstrapToken

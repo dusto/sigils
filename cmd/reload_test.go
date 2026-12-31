@@ -1507,3 +1507,191 @@ func TestStartupSubprocessEnricherSurvivesSIGTERMUntilDrainFinishes(t *testing.T
 		t.Fatalf("post-drain cleanup failed: %v", err)
 	}
 }
+
+func TestReloadConfigReadsConsistentK8sGenerationAcrossDataSwap(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "server.yaml")
+	pubKeyPath := filepath.Join(cfgDir, "jwt.pub")
+
+	pubKey1, _ := generateTestECDSAKeyAndJWT(t, "https://issuer.local", "alice")
+	pubKey2, _ := generateTestECDSAKeyAndJWT(t, "https://issuer.local", "alice")
+	pubKey3, jwt3 := generateTestECDSAKeyAndJWT(t, "https://issuer.local", "alice")
+
+	makeYAML := func(role string) string {
+		return `
+auth:
+  jwt_issuers:
+    - name: internal
+      mode: static_keys
+      issuer: https://issuer.local
+      public_key_file: ` + pubKeyPath + `
+      allowed_algs: ["ES384"]
+  policies:
+    - name: alice-policy
+      issuer: https://issuer.local
+      subject: alice
+      management_roles: ["` + role + `"]
+`
+	}
+
+	writeK8sMountVersion(t, cfgDir, "..v1", map[string][]byte{
+		"server.yaml": []byte(makeYAML("admin")),
+		"jwt.pub":     pubKey1,
+	})
+
+	rawV1, initCfg, _, initialFiles, err := readConsistentConfigSnapshot(cfgPath, nil)
+	if err != nil {
+		t.Fatalf("readConsistentConfigSnapshot v1: %v", err)
+	}
+	startupAuth, err := materializeAuthConfig(initCfg.Auth, initialFiles)
+	if err != nil {
+		t.Fatalf("materializeAuthConfig: %v", err)
+	}
+	chain, err := auth.NewChain(ctx, st, startupAuth)
+	if err != nil {
+		t.Fatalf("auth.NewChain: %v", err)
+	}
+	authz, err := auth.NewAuthorizer(st, initCfg.Auth.Policies)
+	if err != nil {
+		t.Fatalf("auth.NewAuthorizer: %v", err)
+	}
+	authz.BindChain(chain)
+
+	rc := newReloadController(reloadControllerConfig{
+		ConfigFile:          cfgPath,
+		InitialCfg:          initCfg,
+		InitialConfigRaw:    rawV1,
+		InitialWatchedFiles: initialFiles,
+		Store:               st,
+		Chain:               chain,
+		Authorizer:          authz,
+	})
+	defer func() { _ = rc.Close() }()
+
+	// Stage v2 (alice=admin, pubKey2), then swap ..data to v3 (alice=viewer, pubKey3)
+	// immediately after ReloadConfig reads v2/server.yaml and before it reads jwt.pub!
+	writeK8sMountVersion(t, cfgDir, "..v2", map[string][]byte{
+		"server.yaml": []byte(makeYAML("admin")),
+		"jwt.pub":     pubKey2,
+	})
+	swapped := false
+	rc.afterConfigRead = func() {
+		if !swapped {
+			swapped = true
+			writeK8sMountVersion(t, cfgDir, "..v3", map[string][]byte{
+				"server.yaml": []byte(makeYAML("viewer")),
+				"jwt.pub":     pubKey3,
+			})
+		}
+	}
+
+	reloaded, err := rc.ReloadConfig(ctx, false)
+	if err != nil || !reloaded {
+		t.Fatalf("ReloadConfig across ..data swap: reloaded=%v err=%v", reloaded, err)
+	}
+
+	// Consistent v3 generation MUST be published: jwt3 authenticates alice as viewer ONLY,
+	// NEVER combining pubKey3 with v2's admin policy!
+	hdr := http.Header{}
+	hdr.Set("Authorization", "Bearer "+jwt3)
+	p, err := chain.Authenticate(ctx, hdr)
+	if err != nil {
+		t.Fatalf("expected jwt3 to authenticate under consistent v3 generation: %v", err)
+	}
+	if err := authz.AuthorizeRPC(ctx, p, "/sigils.v1.AuthService/ListAuditEvents"); err == nil {
+		t.Fatalf("torn ..data generation allowed viewer alice to pass admin-only ListAuditEvents!")
+	}
+}
+
+func TestReloadConfigRejectsEmptyYAMLAndPreservesBootHTTPGuards(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{name: "zero-byte truncated file", content: ""},
+		{name: "whitespace-only file", content: "   \n\t\n"},
+		{name: "comment-only file", content: "# truncated config\n"},
+		{name: "empty YAML document marker", content: "---\n"},
+		{name: "empty YAML mapping", content: "{}\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+			if err != nil {
+				t.Fatalf("sqlite.Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			km, _ := sigilscrypto.NewEphemeralKeyManager()
+			talosEng := talos.NewEngine(st, km)
+
+			bootHandler, err := boothttp.NewHandler(st, talosEng, boothttp.Options{
+				Enabled:           true,
+				CIDRAllowlist:     []string{"10.0.0.0/8"},
+				ProvisioningToken: "secret-v1",
+			})
+			if err != nil {
+				t.Fatalf("boothttp.NewHandler: %v", err)
+			}
+
+			cfgPath := filepath.Join(t.TempDir(), "server.yaml")
+			yamlV1 := "boot_http:\n  cidr_allowlist: [\"10.0.0.0/8\"]\n  provisioning_token: secret-v1\n"
+			_ = os.WriteFile(cfgPath, []byte(yamlV1), 0o600)
+
+			var initCfg ServerConfigFile
+			initCfg.BootHTTP.CIDRAllowlist = []string{"10.0.0.0/8"}
+			initCfg.BootHTTP.ProvisioningToken = "secret-v1"
+
+			reg := prometheus.NewRegistry()
+			rc := newReloadController(reloadControllerConfig{
+				ConfigFile:       cfgPath,
+				InitialCfg:       initCfg,
+				InitialConfigRaw: []byte(yamlV1),
+				Overrides:        reloadCLIOverrides{bootListenPin: true}, // --boot-http-listen active
+				BootEnabled:      true,
+				BootListen:       ":8888",
+				Store:            st,
+				BootHandler:      bootHandler,
+				Registry:         reg,
+			})
+			defer func() { _ = rc.Close() }()
+
+			_ = os.WriteFile(cfgPath, []byte(tc.content), 0o600)
+			if reloaded, err := rc.ReloadConfig(ctx, false); err == nil || reloaded {
+				t.Fatalf("expected ReloadConfig to reject %s, got reloaded=%v err=%v", tc.name, reloaded, err)
+			}
+			if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "error"); got != 1 {
+				t.Fatalf("expected error counter=1, got %v", got)
+			}
+			if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got != 0 {
+				t.Fatalf("expected success counter=0, got %v", got)
+			}
+
+			// Provisioning token and CIDR guards MUST remain active.
+			reqNoTok := httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
+			reqNoTok.RemoteAddr = "10.0.0.5:1234"
+			recNoTok := httptest.NewRecorder()
+			bootHandler.ServeHTTP(recNoTok, reqNoTok)
+			if recNoTok.Code != http.StatusUnauthorized {
+				t.Fatalf("empty YAML stripped provisioning token guard: got status %d, want 401", recNoTok.Code)
+			}
+			reqBadIP := httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
+			reqBadIP.RemoteAddr = "192.168.1.5:1234"
+			reqBadIP.Header.Set("X-Sigils-Provisioning-Token", "secret-v1")
+			recBadIP := httptest.NewRecorder()
+			bootHandler.ServeHTTP(recBadIP, reqBadIP)
+			if recBadIP.Code != http.StatusForbidden {
+				t.Fatalf("empty YAML stripped CIDR guard: got status %d, want 403", recBadIP.Code)
+			}
+		})
+	}
+}

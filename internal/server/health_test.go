@@ -598,3 +598,57 @@ func TestServerCancelsInFlightEnrichmentAtShutdownTimeout(t *testing.T) {
 	}
 	<-rpcDone
 }
+
+type blockingPingStore struct {
+	store.Store
+	pingStarted chan struct{}
+	releasePing chan struct{}
+}
+
+func (s *blockingPingStore) Ping(ctx context.Context) error {
+	close(s.pingStarted)
+	select {
+	case <-s.releasePing:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestProbeStateCheckReadyRechecksDrainingAfterInFlightPing(t *testing.T) {
+	st := &blockingPingStore{
+		pingStarted: make(chan struct{}),
+		releasePing: make(chan struct{}),
+	}
+	p := NewProbeState(st, 2*time.Second, nil)
+	p.MarkStarted()
+
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.ReadyzHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	}()
+
+	select {
+	case <-st.pingStarted:
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for in-flight Ping to start")
+	}
+
+	// Mark draining while Ping is still in flight, then let Ping succeed.
+	p.MarkDraining()
+	close(st.releasePing)
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for ReadyzHandler to return")
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("in-flight /readyz returned %d after MarkDraining(), want 503 (body=%q)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "server shutting down") {
+		t.Fatalf("expected 'server shutting down' body, got %q", rec.Body.String())
+	}
+}

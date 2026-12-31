@@ -70,6 +70,11 @@ func (p *ProbeState) CheckReady(ctx context.Context) error {
 			return err
 		}
 	}
+	// Recheck draining after blocking checks complete so an in-flight readiness probe
+	// never returns ready once graceful shutdown has begun (S-0013 R1).
+	if p.draining.Load() {
+		return errors.New("server shutting down")
+	}
 	return nil
 }
 

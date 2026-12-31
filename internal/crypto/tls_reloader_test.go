@@ -381,7 +381,42 @@ func TestServerTLSReloaderHotReloadCertAndClientCAViaK8sSymlink(t *testing.T) {
 		t.Fatalf("expected client A to remain rejected (mTLS not downgraded) after empty CA reload")
 	}
 
-	// 7. PrepareServerTLS + ApplyPrepared publishes the validated snapshot without re-reading disk.
+	// 7. Partially truncated 2-CA bundle MUST fail reload and retain LKG ClientCA-B (never silently dropping CA 2).
+	truncatedTwoCA := append(append([]byte(nil), clientCAA_PEM...), clientCAB_PEM[:len(clientCAB_PEM)/2]...)
+	writeK8sSecretDir(t, secretDir, "..v6-truncated-two-ca", map[string][]byte{
+		"tls.crt": srvCert2PEM,
+		"tls.key": srvKey2PEM,
+		"ca.crt":  truncatedTwoCA,
+	})
+	if reloaded, err := reloader.Reload(); err == nil || reloaded {
+		t.Fatalf("expected reload to fail on partially truncated 2-CA bundle, got reloaded=%v err=%v", reloaded, err)
+	}
+	ser, proto, err = dial(cliBPair)
+	if err != nil || ser != 202 || proto != "h2" {
+		t.Fatalf("expected LKG cert 202 + CA-B to remain active after truncated 2-CA bundle reload, got ser=%d proto=%q err=%v", ser, proto, err)
+	}
+	if _, _, err := dial(cliAPair); err == nil {
+		t.Fatalf("expected client A to remain rejected after failed truncated 2-CA reload")
+	}
+
+	// 8. Complete valid 2-CA bundle reloads cleanly and accepts BOTH ClientCA-A and ClientCA-B.
+	validTwoCA := append(append([]byte(nil), clientCAA_PEM...), clientCAB_PEM...)
+	writeK8sSecretDir(t, secretDir, "..v7-valid-two-ca", map[string][]byte{
+		"tls.crt": srvCert2PEM,
+		"tls.key": srvKey2PEM,
+		"ca.crt":  validTwoCA,
+	})
+	if reloaded, err := reloader.Reload(); err != nil || !reloaded {
+		t.Fatalf("expected valid 2-CA bundle reload to succeed, got reloaded=%v err=%v", reloaded, err)
+	}
+	if _, _, err := dial(cliAPair); err != nil {
+		t.Fatalf("expected client A to succeed with valid 2-CA bundle: %v", err)
+	}
+	if _, _, err := dial(cliBPair); err != nil {
+		t.Fatalf("expected client B to succeed with valid 2-CA bundle: %v", err)
+	}
+
+	// 9. PrepareServerTLS + ApplyPrepared publishes the validated snapshot without re-reading disk.
 	nextDir := t.TempDir()
 	nextCertPath := filepath.Join(nextDir, "tls.crt")
 	nextKeyPath := filepath.Join(nextDir, "tls.key")
@@ -412,5 +447,79 @@ func TestServerTLSReloaderHotReloadCertAndClientCAViaK8sSymlink(t *testing.T) {
 	ser, proto, err = dial(cliAPair)
 	if err != nil || ser != 101 || proto != "h2" {
 		t.Fatalf("expected prepared cert 101 + CA-A to be active after ApplyPrepared, got ser=%d proto=%q err=%v", ser, proto, err)
+	}
+}
+
+func TestStrictCABundleValidationTable(t *testing.T) {
+	ca1PEM, _, _, _ := generateTestCertSignedBy(t, 1, "ca-1", true, nil, nil, nil)
+	ca2PEM, _, _, _ := generateTestCertSignedBy(t, 2, "ca-2", true, nil, nil, nil)
+	srvCertPEM, srvKeyPEM, _, _ := generateTestCertSignedBy(t, 10, "localhost", false, nil, nil, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+	srvPair, err := tls.X509KeyPair(srvCertPEM, srvKeyPEM)
+	if err != nil {
+		t.Fatalf("X509KeyPair: %v", err)
+	}
+
+	corruptDERBlock := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not-valid-der")})
+	wrongTypeBlock := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("abc")})
+
+	tests := []struct {
+		name    string
+		caPEM   []byte
+		wantErr bool
+	}{
+		{
+			name:    "valid two-certificate bundle accepted",
+			caPEM:   append(append([]byte(nil), ca1PEM...), ca2PEM...),
+			wantErr: false,
+		},
+		{
+			name:    "valid bundle with leading comments accepted",
+			caPEM:   append(append([]byte("# CA 1\n"), ca1PEM...), append([]byte("# CA 2\n"), ca2PEM...)...),
+			wantErr: false,
+		},
+		{
+			name:    "partially truncated second certificate rejected",
+			caPEM:   append(append([]byte(nil), ca1PEM...), ca2PEM[:len(ca2PEM)/2]...),
+			wantErr: true,
+		},
+		{
+			name:    "truncated header after first certificate rejected",
+			caPEM:   append(append([]byte(nil), ca1PEM...), []byte("-----BEG")...),
+			wantErr: true,
+		},
+		{
+			name:    "corrupt DER in second certificate rejected",
+			caPEM:   append(append([]byte(nil), ca1PEM...), corruptDERBlock...),
+			wantErr: true,
+		},
+		{
+			name:    "truncated certificate sandwiched between two valid certificates rejected",
+			caPEM:   append(append(append([]byte(nil), ca1PEM...), ca2PEM[:len(ca2PEM)/2]...), ca2PEM...),
+			wantErr: true,
+		},
+		{
+			name:    "non-CERTIFICATE PEM block rejected",
+			caPEM:   append(append([]byte(nil), ca1PEM...), wrongTypeBlock...),
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, srvErr := NewServerTLSConfig(TLSOptions{
+				Certificates:   []tls.Certificate{srvPair},
+				ClientCAPEM:    tc.caPEM,
+				RequireClientC: true,
+			})
+			if (srvErr != nil) != tc.wantErr {
+				t.Fatalf("NewServerTLSConfig err=%v, wantErr=%v", srvErr, tc.wantErr)
+			}
+			_, cliErr := NewClientTLSConfig(TLSOptions{
+				RootCAPEM: tc.caPEM,
+			})
+			if (cliErr != nil) != tc.wantErr {
+				t.Fatalf("NewClientTLSConfig err=%v, wantErr=%v", cliErr, tc.wantErr)
+			}
+		})
 	}
 }

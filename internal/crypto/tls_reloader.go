@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -331,6 +330,9 @@ func buildPreparedServerTLS(opts TLSOptions, raw rawServerTLSFiles) (*PreparedSe
 		if len(bytes.TrimSpace(raw.keyBytes)) == 0 {
 			return nil, fmt.Errorf("read server TLS key %s: file is empty", opts.KeyFile)
 		}
+		if _, _, cErr := parseStrictCertPool(raw.certBytes); cErr != nil {
+			return nil, fmt.Errorf("parse server TLS cert %s: %w", opts.CertFile, cErr)
+		}
 		pair, pErr := tls.X509KeyPair(raw.certBytes, raw.keyBytes)
 		if pErr != nil {
 			return nil, fmt.Errorf("load server TLS keypair: %w", pErr)
@@ -350,6 +352,11 @@ func buildPreparedServerTLS(opts TLSOptions, raw rawServerTLSFiles) (*PreparedSe
 			}
 			return nil, errors.New("parse client CA PEM: no certificates found")
 		}
+		var caErr error
+		_, caNotAfter, caErr = parseStrictCertPool(raw.caBytes)
+		if caErr != nil {
+			return nil, fmt.Errorf("parse client CA PEM: %w", caErr)
+		}
 		buildOpts.ClientCAPEM = raw.caBytes
 	}
 	if opts.RequireClientC && len(bytes.TrimSpace(buildOpts.ClientCAPEM)) == 0 {
@@ -359,9 +366,6 @@ func buildPreparedServerTLS(opts TLSOptions, raw rawServerTLSFiles) (*PreparedSe
 	cfg, err := NewServerTLSConfig(buildOpts)
 	if err != nil {
 		return nil, err
-	}
-	if len(buildOpts.ClientCAPEM) > 0 {
-		caNotAfter = earliestPEMCertNotAfter(buildOpts.ClientCAPEM)
 	}
 
 	return &PreparedServerTLS{
@@ -385,27 +389,4 @@ func extractLeafNotAfter(cert tls.Certificate) time.Time {
 		return time.Time{}
 	}
 	return parsed.NotAfter.UTC()
-}
-
-func earliestPEMCertNotAfter(pemBytes []byte) time.Time {
-	var earliest time.Time
-	rest := pemBytes
-	for len(rest) > 0 {
-		var blk *pem.Block
-		blk, rest = pem.Decode(rest)
-		if blk == nil {
-			break
-		}
-		if blk.Type != "CERTIFICATE" {
-			continue
-		}
-		c, err := x509.ParseCertificate(blk.Bytes)
-		if err != nil {
-			continue
-		}
-		if earliest.IsZero() || c.NotAfter.Before(earliest) {
-			earliest = c.NotAfter.UTC()
-		}
-	}
-	return earliest
 }
