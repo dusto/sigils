@@ -1,0 +1,69 @@
+# Live Talos container integration tests
+
+These opt-in tests drive a **real** Sigils control plane (ConnectRPC, auth/RBAC/audit, render pipeline, enrichers,
+local executor, reconcile controller) against **real** Talos Linux containers (`PLATFORM=container`). They are local-only
+and are never run by `go test ./...` or `make test`: every file carries `//go:build integration`.
+
+Design and slice plan: [`openspec/changes/live-talos-integration-tests/`](../../../openspec/changes/live-talos-integration-tests/).
+
+## Run
+
+```sh
+make test-integration-smoke      # 1 control plane: Maintenance Mode -> enrich -> apply -> bootstrap -> Day-2
+```
+
+Equivalent:
+
+```sh
+CGO_ENABLED=0 go test -tags integration -count=1 -timeout 45m -v -run TestSingleNode ./test/integration/talos/
+```
+
+## Prerequisites
+
+- `docker` or rootful `podman` with a cgroups v2 host (rootless podman: see below). Talos runs `--privileged`.
+- Network access to `ghcr.io` (Talos image, plus kubelet/etcd/control-plane images pulled inside the container).
+- Roughly 2 GiB of free RAM per control plane.
+
+| Host | Runtime | Network mode (auto) | Notes |
+|------|---------|---------------------|-------|
+| Linux | docker / rootful podman | `bridge` | Sigils dials container bridge IPs directly. |
+| Linux | rootless podman | `portmap` | **Not working yet.** Talos boots, but nested `runc` inside the container fails (`nsexec: failed to update /proc/self/oom_score_adj: Permission denied`), so `apid` never starts. Use rootful podman or docker. Preflight also requires cgroup v2 delegation of `cpu`, `memory`, `pids`. SELinux hosts get `--security-opt label=disable`. |
+| macOS | Docker Desktop / podman machine | `portmap` | Containers live in a VM; apid/kube-apiserver are published on `127.0.0.1`. |
+| Windows | WSL2 | `portmap` | Detected via `WSL_DISTRO_NAME` or `/proc/version`. |
+
+## Verified
+
+| Host | Runtime | Mode | Suite 1 |
+|------|---------|------|---------|
+| Linux (Fedora, cgroup v2) | docker 29 rootful | `bridge` | pass, ~100s (maintenance ready 2s, bootstrap → node Ready ~95s, ~700 MiB RSS) |
+| Linux (Fedora, cgroup v2) | docker 29 rootful | `portmap` (forced) | pass, ~100s |
+| Linux (Fedora, cgroup v2) | podman rootless | `portmap` | fail: nested runc permission error (see above) |
+
+## Knobs
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SIGILS_IT_TALOS_IMAGE` | `ghcr.io/siderolabs/talos:v1.14.9` | Talos image (pinned to the `go.mod` SDK version) |
+| `SIGILS_IT_CONTAINER_CLI` | `auto` | `auto` (docker, then podman), `docker`, `podman` |
+| `SIGILS_IT_NETWORK_MODE` | `auto` | `auto`, `bridge`, `portmap` |
+| `SIGILS_IT_CP_COUNT` | `1` | Control-plane containers (multi-node suites) |
+| `SIGILS_IT_WORKER_COUNT` | suite default | Worker containers (multi-node suites) |
+| `SIGILS_IT_STORE` | `sqlite` | `sqlite` or `postgres` (uses `SIGILS_TEST_POSTGRES_DSN`; tables are **truncated**, so use a dedicated database) |
+| `SIGILS_IT_KEEP_ON_FAIL` | unset | `1` keeps containers and the network after a failure for debugging |
+| `SIGILS_IT_INCLUDE_K8S_UPGRADE` | unset | `1` enables the slow live `UpgradeKubernetes` test |
+
+## Debugging
+
+On failure the test log includes the last 150 console lines of every Talos container. With `SIGILS_IT_KEEP_ON_FAIL=1`
+the run's containers stay up (`docker ps --filter label=sigils.io/it-run=<run-id>`), and the log prints the cleanup
+command. Every container and network is labeled `sigils.io/it-run=<run-id>`. To sweep aborted runs:
+
+```sh
+docker rm -fv $(docker ps -aq --filter label=sigils.io/it-run); docker network rm $(docker network ls -q --filter label=sigils.io/it-run)
+```
+
+## Out of scope
+
+Talos `PLATFORM=container` has no install disk, bootloader, or kexec, so `UpgradeTalos` and `Reset` back into
+Maintenance Mode (`MoveMachine`, `DecommissionMachine`) can't be exercised live. They stay covered by the fake-`NodeClient`
+E2E tests in `internal/api/e2e_test.go` and `internal/reconcile/local/executor_test.go`.

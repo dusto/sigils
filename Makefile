@@ -9,7 +9,7 @@ LDFLAGS := -s -w \
 	-X 'github.com/dusto/sigils/internal/version.GIT_BRANCH=$(GIT_REF)' \
 	-X 'github.com/dusto/sigils/internal/version.GIT_BUILD=$(GIT_BUILD)'
 
-.PHONY: build build-linux build-darwin generate test check build-docker
+.PHONY: build build-linux build-darwin generate test check build-docker test-integration-smoke
 
 build: build-linux
 
@@ -26,6 +26,13 @@ generate:
 
 test:
 	CGO_ENABLED=0 go test -race ./...
+
+# Live Talos container integration tests (local-only; requires docker or podman).
+# See test/integration/talos/README.md for SIGILS_IT_* knobs.
+INTEGRATION_GO_TEST := CGO_ENABLED=0 go test -tags integration -count=1 -timeout 45m -v
+
+test-integration-smoke:
+	SIGILS_IT_CP_COUNT=1 SIGILS_IT_WORKER_COUNT=0 $(INTEGRATION_GO_TEST) -run 'TestSingleNode' ./test/integration/talos/
 
 check:
 	scripts/gen-adr-index.sh docs/adr --check

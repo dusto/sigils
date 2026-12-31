@@ -183,9 +183,7 @@ func (c *TalosNodeClient) ApplyConfiguration(ctx context.Context, addr string, c
 	if resp != nil && len(resp.Messages) > 0 {
 		msg := resp.Messages[0]
 		outcome.Message = msg.GetModeDetails()
-		//nolint:staticcheck // Retain compatibility with Talos apply modes that explicitly report REBOOT.
-		outcome.RebootRequired = msg.GetMode() == talosmachine.ApplyConfigurationRequest_REBOOT ||
-			strings.Contains(strings.ToLower(outcome.Message), "reboot")
+		outcome.RebootRequired = applyRequiresReboot(msg.GetMode(), outcome.Message)
 	}
 	return outcome, nil
 }
@@ -634,6 +632,21 @@ func (c *TalosNodeClient) UpgradeKubernetes(ctx context.Context, addr string, ta
 		return fmt.Errorf("talos SDK upgrade-k8s (%s -> %s) failed: %w: %s", fromVer, targetVersion, err, strings.TrimSpace(logBuf.String()))
 	}
 	return nil
+}
+
+// applyRequiresReboot interprets a Talos ApplyConfiguration (or DryRun) response. Talos v1.14 resolves
+// AUTO to NO_REBOOT and reports "Applied configuration without a reboot" (prefixed by "Dry run summary:"
+// for dry runs), so the mere word "reboot" must not be read as a reboot requirement.
+func applyRequiresReboot(mode talosmachine.ApplyConfigurationRequest_Mode, details string) bool {
+	//nolint:staticcheck // Retain compatibility with Talos apply modes that explicitly report REBOOT.
+	if mode == talosmachine.ApplyConfigurationRequest_REBOOT || mode == talosmachine.ApplyConfigurationRequest_STAGED {
+		return true
+	}
+	d := strings.ToLower(details)
+	if strings.Contains(d, "without a reboot") {
+		return false
+	}
+	return strings.Contains(d, "reboot")
 }
 
 func normalizeVersion(v string) string {

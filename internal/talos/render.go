@@ -266,7 +266,9 @@ func (e *Engine) render(ctx context.Context, cluster *store.Cluster, m *store.Ma
 		generate.WithInstallImage(resolvedSchematic.InstallerImage),
 		generate.WithHostDNSForwardKubeDNSToHost(true),
 	}
-	input, err := generate.NewInput(cluster.Name, cluster.Endpoint, cluster.KubernetesVersion, genOpts...)
+	// Talos generate expects a bare semver ("1.37.1") and prefixes "v" itself when building
+	// image tags, while Sigils clusters conventionally store "v1.37.1".
+	input, err := generate.NewInput(cluster.Name, cluster.Endpoint, talosKubernetesVersion(cluster.KubernetesVersion), genOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("create talos generate input: %w", err)
 	}
@@ -313,14 +315,17 @@ func (e *Engine) render(ctx context.Context, cluster *store.Cluster, m *store.Ma
 				continue
 			}
 			if replaceKubeNode && d.Kind() == k8s.KubeNodeConfig {
-				// Merge existing labels from base KubeNodeConfig if present.
-				if existing, ok := d.(*k8s.KubeNodeConfigV1Alpha1); ok && existing.LabelsConfig != nil {
-					for _, ed := range extraDocs {
+				// Merge projected labels into a copy of the base KubeNodeConfig so base-generated
+				// fields (control-plane NoSchedule taint, nodeIP, registration settings) survive.
+				if existing, ok := d.(*k8s.KubeNodeConfigV1Alpha1); ok {
+					for i, ed := range extraDocs {
 						if target, ok := ed.(*k8s.KubeNodeConfigV1Alpha1); ok {
+							mergedDoc := existing.DeepCopy()
 							merged := make(map[string]string, len(existing.LabelsConfig)+len(target.LabelsConfig))
 							maps.Copy(merged, existing.LabelsConfig)
 							maps.Copy(merged, target.LabelsConfig)
-							target.LabelsConfig = merged
+							mergedDoc.LabelsConfig = merged
+							extraDocs[i] = mergedDoc
 						}
 					}
 				}
@@ -643,6 +648,11 @@ func roleMatches(targetRole, machineRole string) bool {
 	return strings.EqualFold(targetRole, machineRole)
 }
 
+// talosKubernetesVersion normalizes a cluster Kubernetes version for Talos generate.NewInput.
+func talosKubernetesVersion(v string) string {
+	return strings.TrimPrefix(strings.TrimSpace(v), "v")
+}
+
 func isAtLeastV114(vc *config.VersionContract) bool {
 	if vc == nil {
 		return true
@@ -653,17 +663,34 @@ func isAtLeastV114(vc *config.VersionContract) bool {
 	return vc.Major == 1 && vc.Minor >= 14
 }
 
+// simpleRuntimeMode is the client-side Talos validation.RuntimeMode used to validate rendered
+// configs. In Talos machinery it only gates two checks: RequiresInstall (install disk required
+// when .machine.install is present) and InContainer (hostDNS + forwardKubeDNSToHost required).
 type simpleRuntimeMode struct {
+	name            string
 	requiresInstall bool
+	inContainer     bool
 }
 
-func (m simpleRuntimeMode) String() string        { return "metal" }
+func (m simpleRuntimeMode) String() string        { return m.name }
 func (m simpleRuntimeMode) RequiresInstall() bool { return m.requiresInstall }
-func (m simpleRuntimeMode) InContainer() bool     { return false }
+func (m simpleRuntimeMode) InContainer() bool     { return m.inContainer }
 
+// containerProviderTypes are machine provider_type values that run Talos with PLATFORM=container.
+var containerProviderTypes = map[string]struct{}{
+	"container": {},
+	"docker":    {},
+	"podman":    {},
+}
+
+// runtimeModeForProvider derives the client-side validation mode from the machine's provider_type.
+// requiresInstall is always false so configs can be rendered before a disk selector/patch is bound;
+// container providers additionally enforce Talos's in-container hostDNS requirements at render time.
 func runtimeModeForProvider(providerType string) validation.RuntimeMode {
-	// Use non-install-disk-requiring validation so configs can be rendered before a disk selector/patch is bound.
-	return simpleRuntimeMode{requiresInstall: false}
+	if _, ok := containerProviderTypes[strings.ToLower(strings.TrimSpace(providerType))]; ok {
+		return simpleRuntimeMode{name: "container", inContainer: true}
+	}
+	return simpleRuntimeMode{name: "metal"}
 }
 
 func buildTemplateContext(
