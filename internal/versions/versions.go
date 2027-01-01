@@ -6,6 +6,7 @@
 package versions
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -179,9 +180,19 @@ type CheckError struct {
 	Check   Check
 	Reason  Reason
 	Message string
+	// Err is the underlying cause (e.g. a semver parse error or the SDK's rejection), if any.
+	Err error
 }
 
-func (e *CheckError) Error() string { return e.Message }
+func (e *CheckError) Error() string {
+	if e.Err == nil {
+		return e.Message
+	}
+	return e.Message + ": " + e.Err.Error()
+}
+
+// Unwrap returns the underlying cause so errors.Is / errors.As reach it.
+func (e *CheckError) Unwrap() error { return e.Err }
 
 // Code returns the ConnectRPC code callers should see for this rejection.
 func (e *CheckError) Code() connect.Code {
@@ -197,10 +208,15 @@ func reject(check Check, reason Reason, format string, args ...any) error {
 	return &CheckError{Check: check, Reason: reason, Message: fmt.Sprintf(format, args...)}
 }
 
+// rejectCause is reject with an underlying cause that stays reachable via errors.Is / errors.As.
+func rejectCause(check Check, reason Reason, cause error, format string, args ...any) error {
+	return &CheckError{Check: check, Reason: reason, Message: fmt.Sprintf(format, args...), Err: cause}
+}
+
 func parseFor(check Check, kind, s string) (semver.Version, error) {
 	v, err := Parse(s)
 	if err != nil {
-		return semver.Version{}, reject(check, ReasonInvalidVersion, "invalid %s version: %v", kind, err)
+		return semver.Version{}, rejectCause(check, ReasonInvalidVersion, err, "invalid %s version", kind)
 	}
 	return v, nil
 }
@@ -246,18 +262,18 @@ func checkPairDetailed(check Check, talos, k8s string) (pairFailure, error) {
 	}
 	sdkT, err := sdkTalos(tv)
 	if err != nil {
-		return pairOther, reject(check, ReasonInvalidVersion, "invalid Talos version %q: %v", talos, err)
+		return pairOther, rejectCause(check, ReasonInvalidVersion, err, "invalid Talos version %q", talos)
 	}
 	sdkK, err := compatibility.ParseKubernetesVersion(kv.String())
 	if err != nil {
-		return pairOther, reject(check, ReasonInvalidVersion, "invalid Kubernetes version %q: %v", k8s, err)
+		return pairOther, rejectCause(check, ReasonInvalidVersion, err, "invalid Kubernetes version %q", k8s)
 	}
 	if err := sdkK.SupportedWith(sdkT); err != nil {
 		failure := pairK8sTooNew
 		if MinorOf(kv).Less(rng.Min) {
 			failure = pairK8sTooOld
 		}
-		return failure, reject(check, ReasonK8sOutOfRange,
+		return failure, rejectCause(check, ReasonK8sOutOfRange, err,
 			"Kubernetes v%s is not supported with Talos v%s: Talos %s supports Kubernetes %s",
 			kv, tv, tm, rng)
 	}
@@ -296,11 +312,11 @@ func CheckTalosUpgrade(current, target, clusterK8s string) error {
 	}
 	sdkTgt, err := sdkTalos(tgt)
 	if err != nil {
-		return reject(check, ReasonInvalidVersion, "invalid target Talos version %q: %v", target, err)
+		return rejectCause(check, ReasonInvalidVersion, err, "invalid target Talos version %q", target)
 	}
 	sdkCur, err := sdkTalos(cur)
 	if err != nil {
-		return reject(check, ReasonInvalidVersion, "invalid current Talos version %q: %v", current, err)
+		return rejectCause(check, ReasonInvalidVersion, err, "invalid current Talos version %q", current)
 	}
 	// The one-minor rule above is the upgrade path; any patch of the target minor is allowed, so
 	// v1.13.0 → v1.14.9 is one step. UpgradeableFrom is only an extra guard (denied host versions,
@@ -308,7 +324,7 @@ func CheckTalosUpgrade(current, target, clusterK8s string) error {
 	// older nodes still work alongside the target during a rolling upgrade, not a path that may
 	// skip a minor (S-0014 R2).
 	if err := sdkTgt.UpgradeableFrom(sdkCur); err != nil {
-		return reject(check, ReasonSDKUpgradePath, "Talos SDK rejects v%s → v%s: %v", cur, tgt, err)
+		return rejectCause(check, ReasonSDKUpgradePath, err, "Talos SDK rejects v%s → v%s", cur, tgt)
 	}
 	if strings.TrimSpace(clusterK8s) == "" {
 		return nil
@@ -319,7 +335,7 @@ func CheckTalosUpgrade(current, target, clusterK8s string) error {
 	}
 	if failure == pairK8sTooOld {
 		rng, _ := SupportedRange(tgtM)
-		return reject(check, ReasonUpgradeOtherFirst,
+		return rejectCause(check, ReasonUpgradeOtherFirst, errors.Unwrap(err),
 			"cluster Kubernetes %s is too old for Talos v%s (supports Kubernetes %s); upgrade Kubernetes to %s or newer first",
 			clusterK8s, tgt, rng, rng.Min)
 	}
@@ -358,7 +374,7 @@ func CheckKubernetesUpgrade(clusterTalos, current, target string) error {
 	if failure == pairK8sTooNew {
 		tv, _ := Parse(clusterTalos)
 		rng, _ := SupportedRange(MinorOf(tv))
-		return reject(check, ReasonUpgradeOtherFirst,
+		return rejectCause(check, ReasonUpgradeOtherFirst, errors.Unwrap(err),
 			"Kubernetes v%s is too new for cluster Talos %s (supports Kubernetes %s); upgrade Talos first",
 			tgt, clusterTalos, rng)
 	}

@@ -343,3 +343,35 @@ func TestNilCheckerIsUsable(t *testing.T) {
 		t.Fatalf("nil checker returned %v, want k8s_out_of_range", err)
 	}
 }
+
+func TestCheckErrorWrapsCause(t *testing.T) {
+	tests := []struct {
+		name      string
+		err       error
+		wantCause bool
+	}{
+		{name: "unparsable version keeps the parse error", err: CheckPair("v1.14", "v1.37.1"), wantCause: true},
+		{name: "k8s out of range keeps the SDK error", err: CheckPair("v1.14.9", "v1.31.0"), wantCause: true},
+		{name: "upgrade other first keeps the SDK error", err: CheckTalosUpgrade("v1.13.5", "v1.14.9", "v1.31.4"), wantCause: true},
+		{name: "minor skip is a policy rejection without a cause", err: CheckTalosUpgrade("v1.12.4", "v1.14.9", "v1.34.0")},
+		{name: "above ceiling has no cause", err: CheckPair("v1.15.0", "v1.37.1")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var ce *CheckError
+			if !errors.As(tt.err, &ce) {
+				t.Fatalf("expected *CheckError, got %v", tt.err)
+			}
+			cause := errors.Unwrap(tt.err)
+			if (cause != nil) != tt.wantCause {
+				t.Fatalf("Unwrap = %v, want cause=%v", cause, tt.wantCause)
+			}
+			if cause != nil && !strings.HasSuffix(tt.err.Error(), ": "+cause.Error()) {
+				t.Fatalf("Error() %q does not end with the cause %q", tt.err.Error(), cause.Error())
+			}
+			if errors.As(cause, new(*CheckError)) {
+				t.Fatalf("cause is itself a *CheckError (double wrapping): %v", cause)
+			}
+		})
+	}
+}
