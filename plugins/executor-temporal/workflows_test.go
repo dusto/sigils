@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -161,6 +162,16 @@ func (m *mockOpsSvc) ReportOperationProgress(_ context.Context, req *connect.Req
 		m.failReports--
 		m.mu.Unlock()
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("transient callback outage"))
+	}
+	// Mirror Sigils core: terminal operations reject conflicting status transitions.
+	if op, ok := m.ops[req.Msg.GetOperationId()]; ok {
+		switch op.GetStatus() {
+		case "SUCCEEDED", "FAILED", "CANCELLED":
+			if req.Msg.GetStatus() != "" && req.Msg.GetStatus() != op.GetStatus() {
+				m.mu.Unlock()
+				return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("operation %s is already terminal (%s)", op.GetId(), op.GetStatus()))
+			}
+		}
 	}
 	m.reports = append(m.reports, req.Msg)
 	hook := m.onMaintReady
@@ -559,6 +570,10 @@ func TestTemporalMoveMachineResetsSourceVerifiesMaintenanceAndAppliesDestination
 		},
 		onMaintReady: func(_ string) {
 			currentCluster = "dest-cluster"
+			machineSvc.mu.Lock()
+			machineSvc.machines["m-move"].ClusterId = "dest-cluster"
+			machineSvc.machines["m-move"].Role = "worker"
+			machineSvc.mu.Unlock()
 		},
 	}
 	mux := http.NewServeMux()
@@ -1322,4 +1337,290 @@ func TestMapDescribeWorkflowErrorDistinguishesNotFoundFromTransientErrors(t *tes
 			}
 		})
 	}
+}
+
+func TestTemporalMoveMachinePinsVerifiedEndpointAcrossDestinationApply(t *testing.T) {
+	currentCluster := "source-cluster"
+	machineSvc := &mockMachineSvc{
+		machines: map[string]*sigilsv1.Machine{
+			"m-pin": {Id: "m-pin", Name: "pin-worker", ClusterId: "source-cluster", Role: "worker", ManagementAddress: "10.9.2.1"},
+		},
+	}
+	cfgSvc := &mockConfigSvc{
+		yamlFn: func(_ string) *sigilsv1.RenderMachineConfigResponse {
+			return &sigilsv1.RenderMachineConfigResponse{
+				Yaml:              []byte("cluster: " + currentCluster + "\n"),
+				DesiredConfigHash: "sha384:dest-hash",
+				SchematicId:       "base-schem",
+			}
+		},
+	}
+	credSvc := &mockCredSvc{
+		enforceGrants: true,
+		allowedRoles: map[string][]string{
+			"source-cluster": {"os:admin"},
+		},
+	}
+	opsSvc := &mockOpsSvc{
+		ops: map[string]*sigilsv1.Operation{
+			"op-move-pin": {
+				Id:           "op-move-pin",
+				Kind:         "MOVE_MACHINE",
+				ProgressJson: `{"move":{"source_cluster_id":"source-cluster","source_role":"worker","target_cluster_id":"dest-cluster","target_role":"worker","management_address":"10.9.2.1"}}`,
+			},
+		},
+		onMaintReady: func(_ string) {
+			currentCluster = "dest-cluster"
+			machineSvc.mu.Lock()
+			machineSvc.machines["m-pin"].ClusterId = "dest-cluster"
+			machineSvc.machines["m-pin"].ManagementAddress = "10.9.2.11"
+			machineSvc.mu.Unlock()
+		},
+	}
+	mux := http.NewServeMux()
+	mux.Handle(sigilsv1connect.NewMachineServiceHandler(machineSvc))
+	mux.Handle(sigilsv1connect.NewConfigServiceHandler(cfgSvc))
+	mux.Handle(sigilsv1connect.NewCredentialServiceHandler(credSvc))
+	mux.Handle(sigilsv1connect.NewOperationsServiceHandler(opsSvc))
+	sigilsSrv := httptest.NewServer(mux)
+	defer sigilsSrv.Close()
+
+	var ts testsuite.WorkflowTestSuite
+	env := ts.NewTestWorkflowEnvironment()
+	runner := &recordingRunner{}
+	acts := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "tok", HTTPClient: sigilsSrv.Client(), Runner: runner}
+	env.RegisterWorkflow(SigilsOperationWorkflow)
+	env.RegisterActivity(acts)
+	env.ExecuteWorkflow(SigilsOperationWorkflow, OperationWorkflowInput{
+		OperationID: "op-move-pin",
+		Kind:        "MOVE_MACHINE",
+		ClusterID:   "dest-cluster",
+		MachineIDs:  []string{"m-pin"},
+	})
+	if env.GetWorkflowError() == nil {
+		t.Fatalf("expected MOVE_MACHINE workflow to fail when management_address drifted from 10.9.2.1 to 10.9.2.11")
+	}
+	if len(runner.appliedConfigs) != 0 {
+		t.Fatalf("destination config MUST NOT be pushed to drifted address 10.9.2.11 (got %d apply calls)", len(runner.appliedConfigs))
+	}
+}
+
+func TestTemporalMoveMachineRejectsReassignmentToUnintendedCluster(t *testing.T) {
+	currentCluster := "cluster-a"
+	machineSvc := &mockMachineSvc{
+		machines: map[string]*sigilsv1.Machine{
+			"m-re": {Id: "m-re", Name: "move-worker", ClusterId: "cluster-a", Role: "worker", ManagementAddress: "10.9.2.1"},
+		},
+	}
+	cfgSvc := &mockConfigSvc{
+		yamlFn: func(_ string) *sigilsv1.RenderMachineConfigResponse {
+			return &sigilsv1.RenderMachineConfigResponse{
+				Yaml:              []byte("cluster: " + currentCluster + "\n"),
+				DesiredConfigHash: "sha384:hash-" + currentCluster,
+				SchematicId:       "base-schem",
+			}
+		},
+	}
+	credSvc := &mockCredSvc{
+		enforceGrants: true,
+		allowedRoles: map[string][]string{
+			"cluster-a": {"os:admin"},
+		},
+	}
+	opsSvc := &mockOpsSvc{
+		ops: map[string]*sigilsv1.Operation{
+			"op-move-b": {
+				Id:           "op-move-b",
+				Kind:         "MOVE_MACHINE",
+				ClusterId:    "cluster-b",
+				ProgressJson: `{"move":{"source_cluster_id":"cluster-a","source_role":"worker","target_cluster_id":"cluster-b","target_role":"worker","management_address":"10.9.2.1"}}`,
+			},
+		},
+		onMaintReady: func(_ string) {
+			// Machine gets reassigned to cluster-c (same endpoint 10.9.2.1) before destination apply!
+			currentCluster = "cluster-c"
+			machineSvc.mu.Lock()
+			machineSvc.machines["m-re"].ClusterId = "cluster-c"
+			machineSvc.mu.Unlock()
+		},
+	}
+	mux := http.NewServeMux()
+	mux.Handle(sigilsv1connect.NewMachineServiceHandler(machineSvc))
+	mux.Handle(sigilsv1connect.NewConfigServiceHandler(cfgSvc))
+	mux.Handle(sigilsv1connect.NewCredentialServiceHandler(credSvc))
+	mux.Handle(sigilsv1connect.NewOperationsServiceHandler(opsSvc))
+	sigilsSrv := httptest.NewServer(mux)
+	defer sigilsSrv.Close()
+
+	var ts testsuite.WorkflowTestSuite
+	env := ts.NewTestWorkflowEnvironment()
+	runner := &recordingRunner{}
+	acts := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "tok", HTTPClient: sigilsSrv.Client(), Runner: runner}
+	env.RegisterWorkflow(SigilsOperationWorkflow)
+	env.RegisterActivity(acts)
+	env.ExecuteWorkflow(SigilsOperationWorkflow, OperationWorkflowInput{
+		OperationID: "op-move-b",
+		Kind:        "MOVE_MACHINE",
+		ClusterID:   "cluster-b",
+		MachineIDs:  []string{"m-re"},
+	})
+	if env.GetWorkflowError() == nil {
+		t.Fatalf("expected MOVE_MACHINE targeting cluster-b to fail when machine was reassigned to cluster-c")
+	}
+	if len(runner.appliedConfigs) != 0 {
+		t.Fatalf("cluster-c configuration MUST NOT be applied during cluster-b move (got %d apply calls)", len(runner.appliedConfigs))
+	}
+}
+
+func TestTemporalDecommissionFailsClosedWithoutOperationMetadata(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name string
+		ops  map[string]*sigilsv1.Operation
+	}{
+		{
+			name: "missing operation record fails closed without resetting replacement address",
+			ops:  map[string]*sigilsv1.Operation{},
+		},
+		{
+			name: "operation without pinned management_address fails closed",
+			ops: map[string]*sigilsv1.Operation{
+				"op-decomm-1": {
+					Id:           "op-decomm-1",
+					Kind:         "DECOMMISSION_MACHINE",
+					ClusterId:    "c-1",
+					ProgressJson: `{"force":false}`,
+				},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			machineSvc := &mockMachineSvc{
+				machines: map[string]*sigilsv1.Machine{
+					"m-dc": {Id: "m-dc", Name: "dc-w1", ClusterId: "c-1", Role: "worker", ManagementAddress: "10.9.9.2"},
+				},
+			}
+			credSvc := &mockCredSvc{
+				enforceGrants: true,
+				allowedRoles:  map[string][]string{"c-1": {"os:admin"}},
+			}
+			opsSvc := &mockOpsSvc{ops: tc.ops}
+			mux := http.NewServeMux()
+			mux.Handle(sigilsv1connect.NewMachineServiceHandler(machineSvc))
+			mux.Handle(sigilsv1connect.NewCredentialServiceHandler(credSvc))
+			mux.Handle(sigilsv1connect.NewOperationsServiceHandler(opsSvc))
+			sigilsSrv := httptest.NewServer(mux)
+			defer sigilsSrv.Close()
+
+			runner := &recordingRunner{}
+			acts := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "tok", HTTPClient: sigilsSrv.Client(), Runner: runner}
+			_, err := acts.ExecuteDecommissionNode(ctx, DecommissionInput{
+				OperationID: "op-decomm-1",
+				ClusterID:   "c-1",
+				MachineID:   "m-dc",
+			})
+			if err == nil {
+				t.Fatalf("expected ExecuteDecommissionNode to fail closed")
+			}
+			if runner.resetCalls.Load() != 0 {
+				t.Fatalf("decommission reset replacement node (%d calls), want 0", runner.resetCalls.Load())
+			}
+		})
+	}
+}
+
+func TestTemporalDestructiveStepsRefuseTerminalOperations(t *testing.T) {
+	ctx := context.Background()
+	newActs := func(t *testing.T, ops map[string]*sigilsv1.Operation) (*Activities, *recordingRunner, *mockOpsSvc) {
+		t.Helper()
+		machineSvc := &mockMachineSvc{
+			machines: map[string]*sigilsv1.Machine{
+				"m-1": {Id: "m-1", Name: "w1", ClusterId: "c-src", Role: "worker", ManagementAddress: "10.9.7.1"},
+			},
+		}
+		credSvc := &mockCredSvc{
+			enforceGrants: true,
+			allowedRoles:  map[string][]string{"c-src": {"os:admin"}},
+		}
+		opsSvc := &mockOpsSvc{ops: ops}
+		mux := http.NewServeMux()
+		mux.Handle(sigilsv1connect.NewMachineServiceHandler(machineSvc))
+		mux.Handle(sigilsv1connect.NewCredentialServiceHandler(credSvc))
+		mux.Handle(sigilsv1connect.NewOperationsServiceHandler(opsSvc))
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+		runner := &recordingRunner{}
+		return &Activities{SigilsEndpoint: srv.URL, ServiceToken: "tok", HTTPClient: srv.Client(), Runner: runner}, runner, opsSvc
+	}
+	assertNoClaimOrReset := func(t *testing.T, runner *recordingRunner, opsSvc *mockOpsSvc) {
+		t.Helper()
+		if n := runner.resetCalls.Load(); n != 0 {
+			t.Fatalf("destructive reset executed %d times for a terminal operation, want 0", n)
+		}
+		opsSvc.mu.Lock()
+		defer opsSvc.mu.Unlock()
+		for _, r := range opsSvc.reports {
+			if r.GetStatus() == "RUNNING" {
+				t.Fatalf("claim recorded for terminal operation: %+v", r)
+			}
+		}
+	}
+
+	for _, status := range []string{"FAILED", "CANCELLED"} {
+		t.Run("move reset refused for "+status+" operation", func(t *testing.T) {
+			acts, runner, opsSvc := newActs(t, map[string]*sigilsv1.Operation{
+				"op-mv": {
+					Id:           "op-mv",
+					Kind:         "MOVE_MACHINE",
+					ClusterId:    "c-dst",
+					Status:       status,
+					ProgressJson: `{"move":{"source_cluster_id":"c-src","source_role":"worker","target_cluster_id":"c-dst","target_role":"worker","management_address":"10.9.7.1"}}`,
+				},
+			})
+			if _, err := acts.MoveResetSource(ctx, MoveResetInput{OperationID: "op-mv", MachineID: "m-1"}); err == nil {
+				t.Fatalf("expected MoveResetSource to refuse a %s operation", status)
+			}
+			assertNoClaimOrReset(t, runner, opsSvc)
+		})
+		t.Run("decommission refused for "+status+" operation", func(t *testing.T) {
+			acts, runner, opsSvc := newActs(t, map[string]*sigilsv1.Operation{
+				"op-dc": {
+					Id:           "op-dc",
+					Kind:         "DECOMMISSION_MACHINE",
+					ClusterId:    "c-src",
+					Status:       status,
+					ProgressJson: `{"force":false,"management_address":"10.9.7.1"}`,
+				},
+			})
+			if _, err := acts.ExecuteDecommissionNode(ctx, DecommissionInput{OperationID: "op-dc", ClusterID: "c-src", MachineID: "m-1"}); err == nil {
+				t.Fatalf("expected ExecuteDecommissionNode to refuse a %s operation", status)
+			}
+			assertNoClaimOrReset(t, runner, opsSvc)
+		})
+	}
+
+	t.Run("decommission claims ownership before reset for an active operation", func(t *testing.T) {
+		acts, runner, opsSvc := newActs(t, map[string]*sigilsv1.Operation{
+			"op-dc": {
+				Id:           "op-dc",
+				Kind:         "DECOMMISSION_MACHINE",
+				ClusterId:    "c-src",
+				Status:       "RUNNING",
+				ProgressJson: `{"force":false,"management_address":"10.9.7.1"}`,
+			},
+		})
+		if _, err := acts.ExecuteDecommissionNode(ctx, DecommissionInput{OperationID: "op-dc", ClusterID: "c-src", MachineID: "m-1"}); err != nil {
+			t.Fatalf("ExecuteDecommissionNode: %v", err)
+		}
+		if runner.resetCalls.Load() != 1 {
+			t.Fatalf("reset calls = %d, want 1", runner.resetCalls.Load())
+		}
+		opsSvc.mu.Lock()
+		defer opsSvc.mu.Unlock()
+		if len(opsSvc.reports) == 0 || opsSvc.reports[0].GetStatus() != "RUNNING" || opsSvc.reports[0].GetMachineId() != "m-1" {
+			t.Fatalf("expected a RUNNING ownership claim before reset, got %+v", opsSvc.reports)
+		}
+	})
 }

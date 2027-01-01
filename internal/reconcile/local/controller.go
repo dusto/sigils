@@ -259,6 +259,7 @@ func (c *ReconcileController) RecoverStaleApplying(ctx context.Context) error {
 			}
 			fresh.SyncStatus = recoverStatus
 			fresh.ApplyingOwner = ""
+			fresh.OperationGeneration++
 			if err := tx.UpdateMachine(ctx, fresh); err != nil {
 				return err
 			}
@@ -628,6 +629,7 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		fresh.DesiredConfigHash = res.DesiredConfigHash
 		fresh.SyncStatus = "applying"
 		fresh.ApplyingOwner = claimOwner
+		fresh.OperationGeneration++
 		if err := tx.UpdateMachine(ctx, fresh); err != nil {
 			return err
 		}
@@ -704,6 +706,7 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 			}
 			fresh.SyncStatus = nextStatus
 			fresh.ApplyingOwner = ""
+			fresh.OperationGeneration++
 			if err := tx.UpdateMachine(cleanupCtx, fresh); err != nil {
 				return err
 			}
@@ -760,6 +763,7 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		}
 		fresh.DesiredConfigHash = res.DesiredConfigHash
 		fresh.ApplyingOwner = ""
+		fresh.OperationGeneration++
 		if strings.TrimSpace(fresh.ManagementAddress) == mgmtAddr {
 			fresh.AppliedConfigHash = res.DesiredConfigHash
 			fresh.SyncStatus = "in_sync"

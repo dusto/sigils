@@ -10,7 +10,12 @@ Design and slice plan: [`openspec/changes/live-talos-integration-tests/`](../../
 
 ```sh
 make test-integration-smoke      # 1 control plane: Maintenance Mode -> enrich -> apply -> bootstrap -> Day-2
+make test-integration-multi      # 1 CP + 2 workers: webhook -> static enricher chain, selectors, ReconcileCluster
+make test-integration-ha         # 3 CP + 1 worker: multi + etcd quorum guard (pause / unpause / EtcdLeave)
 ```
+
+`SIGILS_IT_CP_COUNT` / `SIGILS_IT_WORKER_COUNT` resize `TestMultiNode*` directly (HA checks run whenever there are
+at least 3 control planes).
 
 Equivalent:
 
@@ -38,6 +43,11 @@ CGO_ENABLED=0 go test -tags integration -count=1 -timeout 45m -v -run TestSingle
 | Linux (Fedora, cgroup v2) | docker 29 rootful | `bridge` | pass, ~100s (maintenance ready 2s, bootstrap → node Ready ~95s, ~700 MiB RSS) |
 | Linux (Fedora, cgroup v2) | docker 29 rootful | `portmap` (forced) | pass, ~100s |
 | Linux (Fedora, cgroup v2) | podman rootless | `portmap` | fail: nested runc permission error (see above) |
+
+| Host | Runtime | Mode | Suite | Result |
+|------|---------|------|-------|--------|
+| Linux (Fedora, cgroup v2) | docker 29 rootful | `bridge` | 2 multi (1 CP + 2 W) | pass, ~107s (nodes Ready 1.5–2m after bootstrap; CP ~750 MiB, workers ~250 MiB) |
+| Linux (Fedora, cgroup v2) | docker 29 rootful | `bridge` | 2 HA (3 CP + 1 W) | pass, ~80s (CPs 560–730 MiB, worker ~300 MiB) |
 
 ## Knobs
 

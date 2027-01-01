@@ -49,6 +49,8 @@ type ProvenanceEntry struct {
 type RenderResult struct {
 	YAML              []byte
 	DesiredConfigHash string
+	ClusterID         string
+	Role              string
 	EffectiveLabels   map[string]string
 	K8sLabels         map[string]string
 	SchematicID       string
@@ -66,6 +68,15 @@ type Engine struct {
 // NewEngine returns a Talos configuration rendering Engine.
 func NewEngine(s store.Store, km sigilscrypto.KeyManager) *Engine {
 	return &Engine{store: s, km: km}
+}
+
+// WithStore returns a copy of e that reads through s (for example an active transaction) so
+// renders observe the same consistent snapshot as the caller's transactional checks.
+func (e *Engine) WithStore(s store.Store) *Engine {
+	if e == nil {
+		return nil
+	}
+	return &Engine{store: s, km: e.km}
 }
 
 // RenderBootstrapConfig executes Stage-1 rendering (excluding post_enrich patches) (S-0006 R3).
@@ -559,6 +570,8 @@ func (e *Engine) render(ctx context.Context, cluster *store.Cluster, m *store.Ma
 	return &RenderResult{
 		YAML:              yamlBytes,
 		DesiredConfigHash: sigilscrypto.SHA384Hex(yamlBytes),
+		ClusterID:         cluster.ID,
+		Role:              m.Role,
 		EffectiveLabels:   effectiveLabels,
 		K8sLabels:         k8sLabels,
 		SchematicID:       resolvedSchematic.SchematicID,

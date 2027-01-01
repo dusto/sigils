@@ -169,11 +169,18 @@ func SigilsOperationWorkflow(ctx workflow.Context, input OperationWorkflowInput)
 					return failWorkflow(mID, "commit_move_membership", fmt.Errorf("machine %s commit move membership failed: %w", mID, err))
 				}
 			}
-			// Step 4 (non-retryable on live apply): push destination cluster config in Maintenance Mode.
+			// Step 4 (non-retryable on live apply): push destination cluster config to the SAME verified endpoint in Maintenance Mode.
+			expectedDestCluster := resetOut.TargetClusterID
+			if expectedDestCluster == "" {
+				expectedDestCluster = input.ClusterID
+			}
 			var stepRes MachineStepResult
 			if err := workflow.ExecuteActivity(applyCtx, acts.ExecuteMoveApplyDestination, MoveApplyInput{
 				OperationID:       input.OperationID,
 				MachineID:         mID,
+				ManagementAddress: resetOut.ManagementAddress,
+				ExpectedClusterID: expectedDestCluster,
+				ExpectedRole:      resetOut.TargetRole,
 				ApplyMode:         input.ApplyMode,
 				TryTimeoutSeconds: input.TryTimeoutSeconds,
 				DryRun:            input.DryRun,

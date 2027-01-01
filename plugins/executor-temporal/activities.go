@@ -35,9 +35,11 @@ type MoveResetInput struct {
 	DryRun      bool   `json:"dry_run"`
 }
 
-// MoveResetOutput carries non-secret handoff metadata to WaitMaintenanceReady and CommitMoveMembership.
+// MoveResetOutput carries non-secret handoff metadata to WaitMaintenanceReady, CommitMoveMembership, and ExecuteMoveApplyDestination.
 type MoveResetOutput struct {
 	ManagementAddress    string `json:"management_address"`
+	TargetClusterID      string `json:"target_cluster_id"`
+	TargetRole           string `json:"target_role"`
 	NeedsMaintenanceWait bool   `json:"needs_maintenance_wait"`
 }
 
@@ -54,10 +56,13 @@ type CommitMoveInput struct {
 	ManagementAddress string `json:"management_address"`
 }
 
-// MoveApplyInput carries ONLY IDs and apply options for destination apply during MOVE_MACHINE.
+// MoveApplyInput carries ONLY IDs, pinned endpoint, expected destination, and apply options for destination apply during MOVE_MACHINE.
 type MoveApplyInput struct {
 	OperationID       string `json:"operation_id"`
 	MachineID         string `json:"machine_id"`
+	ManagementAddress string `json:"management_address"`
+	ExpectedClusterID string `json:"expected_cluster_id"`
+	ExpectedRole      string `json:"expected_role"`
 	ApplyMode         string `json:"apply_mode"`
 	TryTimeoutSeconds int32  `json:"try_timeout_seconds"`
 	DryRun            bool   `json:"dry_run"`
@@ -283,6 +288,31 @@ func (a *Activities) ReportOperationProgress(ctx context.Context, in ReportProgr
 	return nil
 }
 
+// claimDestructiveStep refuses to continue for a terminal operation and then reports a fresh
+// per-machine RUNNING claim to Sigils core. Core rejects the claim unless the operation is
+// still active and still durably owns the machine (same generation, cluster, pinned endpoint,
+// and S-0005 R3 restrictions), so a destructive Reset never runs for a failed, cancelled, or
+// superseded operation. Callers must re-read the machine after a successful claim.
+func (a *Activities) claimDestructiveStep(ctx context.Context, op *sigilsv1.Operation, machineID, step string) error {
+	if op == nil {
+		return fmt.Errorf("cannot %s machine %s: operation metadata unavailable", step, machineID)
+	}
+	switch st := strings.ToUpper(strings.TrimSpace(op.GetStatus())); st {
+	case "SUCCEEDED", "FAILED", "CANCELLED":
+		return fmt.Errorf("refusing %s for machine %s: operation %s is already %s", step, machineID, op.GetId(), st)
+	}
+	if err := a.ReportOperationProgress(ctx, ReportProgressInput{
+		OperationID: op.GetId(),
+		MachineID:   machineID,
+		Status:      "RUNNING",
+		Step:        step,
+		Message:     fmt.Sprintf("claiming machine %s for %s", machineID, step),
+	}); err != nil {
+		return fmt.Errorf("refusing %s for machine %s: ownership claim rejected: %w", step, machineID, err)
+	}
+	return nil
+}
+
 // ExecuteApplyConfig applies rendered machine config to one node (run with MaximumAttempts=1 on live runs).
 func (a *Activities) ExecuteApplyConfig(ctx context.Context, in ApplyConfigInput) (*MachineStepResult, error) {
 	if a.Runner == nil {
@@ -297,6 +327,17 @@ func (a *Activities) ExecuteApplyConfig(ctx context.Context, in ApplyConfigInput
 	cfgCli := sigilsv1connect.NewConfigServiceClient(hc, ep)
 	credCli := sigilsv1connect.NewCredentialServiceClient(hc, ep)
 
+	// Claim the machine (pinning its current endpoint in Sigils core) before reading the
+	// endpoint, so a completion for a replacement endpoint is rejected by core.
+	if err := a.ReportOperationProgress(ctx, ReportProgressInput{
+		OperationID: in.OperationID,
+		MachineID:   in.MachineID,
+		Status:      "RUNNING",
+		Step:        "apply_config",
+		Message:     "claiming machine for apply_config",
+	}); err != nil {
+		return nil, fmt.Errorf("refusing apply_config for machine %s: ownership claim rejected: %w", in.MachineID, err)
+	}
 	_, managementAddr, err := a.fetchMachine(ctx, machineCli, in.MachineID)
 	if err != nil {
 		return nil, err
@@ -357,7 +398,10 @@ func (a *Activities) MoveResetSource(ctx context.Context, in MoveResetInput) (*M
 	}
 	sourceClusterID := m.GetClusterId()
 	sourceRole := m.GetRole()
+	targetClusterID := strings.TrimSpace(opResp.Msg.GetOperation().GetClusterId())
 	targetRole := ""
+	pinnedAddr := ""
+	forceMove := false
 	membershipCommitted := false
 	if raw := opResp.Msg.GetOperation().GetProgressJson(); raw != "" {
 		var prog map[string]any
@@ -369,12 +413,36 @@ func (a *Activities) MoveResetSource(ctx context.Context, in MoveResetInput) (*M
 				if v, ok := mv["source_role"].(string); ok && v != "" {
 					sourceRole = v
 				}
-				if v, ok := mv["target_role"].(string); ok && v != "" {
-					targetRole = v
+				if v, ok := mv["target_cluster_id"].(string); ok && strings.TrimSpace(v) != "" {
+					targetClusterID = strings.TrimSpace(v)
 				}
+				if v, ok := mv["target_role"].(string); ok && v != "" {
+					targetRole = strings.TrimSpace(v)
+				}
+				if v, ok := mv["management_address"].(string); ok {
+					pinnedAddr = strings.TrimSpace(v)
+				}
+				forceMove, _ = mv["force"].(bool)
 				membershipCommitted, _ = mv["membership_committed"].(bool)
 			}
 		}
+	}
+	// Claim BEFORE any destructive step and re-read the machine afterwards so every check
+	// below runs against post-claim state.
+	if !membershipCommitted {
+		if err := a.claimDestructiveStep(ctx, opResp.Msg.GetOperation(), in.MachineID, "move_reset_source"); err != nil {
+			return nil, err
+		}
+		m, managementAddr, err = a.fetchMachine(ctx, machineCli, in.MachineID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !forceMove && (m.GetClusterLocked() || (m.GetManagedBy() != "" && m.GetManagedBy() != "sigils")) {
+		return nil, fmt.Errorf("refusing to move machine %s (locked=%v, managed_by=%q) without force=true (S-0005 R3)", in.MachineID, m.GetClusterLocked(), m.GetManagedBy())
+	}
+	if pinnedAddr != "" && strings.TrimSpace(managementAddr) != pinnedAddr {
+		return nil, fmt.Errorf("machine %s management_address changed before move reset (%q -> %q)", in.MachineID, pinnedAddr, managementAddr)
 	}
 
 	effectiveTargetRole := targetRole
@@ -387,7 +455,11 @@ func (a *Activities) MoveResetSource(ctx context.Context, in MoveResetInput) (*M
 		return nil, errors.New("refusing to reset node for MOVE_MACHINE to controlplane destination: external executor-worker cannot fetch control-plane configs (S-0008 R3)")
 	}
 
-	out := &MoveResetOutput{ManagementAddress: managementAddr}
+	out := &MoveResetOutput{
+		ManagementAddress: managementAddr,
+		TargetClusterID:   targetClusterID,
+		TargetRole:        targetRole,
+	}
 	if !in.DryRun && sourceClusterID != "" && !membershipCommitted {
 		sourceTC, err := a.mintEphemeral(ctx, credCli, sourceClusterID, managementAddr, "MOVE_MACHINE")
 		if err != nil {
@@ -429,7 +501,7 @@ func (a *Activities) CommitMoveMembership(ctx context.Context, in CommitMoveInpu
 	})
 }
 
-// ExecuteMoveApplyDestination renders destination config and pushes it in Maintenance Mode (MaximumAttempts=1).
+// ExecuteMoveApplyDestination renders destination config and pushes it to the verified endpoint in Maintenance Mode (MaximumAttempts=1).
 func (a *Activities) ExecuteMoveApplyDestination(ctx context.Context, in MoveApplyInput) (*MachineStepResult, error) {
 	if a.Runner == nil {
 		return nil, errors.New("no NodeRunner configured on Temporal worker")
@@ -442,9 +514,24 @@ func (a *Activities) ExecuteMoveApplyDestination(ctx context.Context, in MoveApp
 	machineCli := sigilsv1connect.NewMachineServiceClient(hc, ep)
 	cfgCli := sigilsv1connect.NewConfigServiceClient(hc, ep)
 
-	_, managementAddr, err := a.fetchMachine(ctx, machineCli, in.MachineID)
+	curMachine, curAddr, err := a.fetchMachine(ctx, machineCli, in.MachineID)
 	if err != nil {
 		return nil, err
+	}
+	targetAddr := strings.TrimSpace(in.ManagementAddress)
+	if targetAddr != "" && strings.TrimSpace(curAddr) != targetAddr {
+		return nil, fmt.Errorf("machine %s management_address changed during move (verified %q, current %q)", in.MachineID, targetAddr, curAddr)
+	}
+	if targetAddr == "" {
+		targetAddr = strings.TrimSpace(curAddr)
+	}
+	expectedCluster := strings.TrimSpace(in.ExpectedClusterID)
+	expectedRole := strings.TrimSpace(in.ExpectedRole)
+	if expectedCluster != "" && strings.TrimSpace(curMachine.GetClusterId()) != expectedCluster {
+		return nil, fmt.Errorf("machine %s cluster %q does not match planned move destination %q", in.MachineID, curMachine.GetClusterId(), expectedCluster)
+	}
+	if expectedRole != "" && strings.TrimSpace(curMachine.GetRole()) != expectedRole {
+		return nil, fmt.Errorf("machine %s role %q does not match planned move destination role %q", in.MachineID, curMachine.GetRole(), expectedRole)
 	}
 	renderReq := connect.NewRequest(&sigilsv1.RenderMachineConfigRequest{MachineId: in.MachineID})
 	a.authHeader(renderReq)
@@ -452,9 +539,42 @@ func (a *Activities) ExecuteMoveApplyDestination(ctx context.Context, in MoveApp
 	if err != nil {
 		return nil, fmt.Errorf("fetch destination config: %w", err)
 	}
+	// Re-verify membership and pinned endpoint right before pushing configuration over the wire.
+	preApplyMachine, preApplyAddr, err := a.fetchMachine(ctx, machineCli, in.MachineID)
+	if err != nil {
+		return nil, fmt.Errorf("verify pre-apply move machine %s: %w", in.MachineID, err)
+	}
+	if strings.TrimSpace(preApplyAddr) != targetAddr {
+		return nil, fmt.Errorf("machine %s management_address changed before move apply (verified %q, current %q)", in.MachineID, targetAddr, preApplyAddr)
+	}
+	if expectedCluster != "" && strings.TrimSpace(preApplyMachine.GetClusterId()) != expectedCluster {
+		return nil, fmt.Errorf("machine %s cluster %q does not match planned move destination %q before apply", in.MachineID, preApplyMachine.GetClusterId(), expectedCluster)
+	}
+	if expectedRole != "" && strings.TrimSpace(preApplyMachine.GetRole()) != expectedRole {
+		return nil, fmt.Errorf("machine %s role %q does not match planned move destination role %q before apply", in.MachineID, preApplyMachine.GetRole(), expectedRole)
+	}
 	tryTimeout := time.Duration(in.TryTimeoutSeconds) * time.Second
-	if err := a.Runner.ApplyConfiguration(ctx, managementAddr, renderResp.Msg.GetYaml(), nil, in.ApplyMode, tryTimeout, true, in.DryRun); err != nil {
+	if err := a.Runner.ApplyConfiguration(ctx, targetAddr, renderResp.Msg.GetYaml(), nil, in.ApplyMode, tryTimeout, true, in.DryRun); err != nil {
 		return nil, err
+	}
+	if !in.DryRun {
+		afterMachine, afterAddr, err := a.fetchMachine(ctx, machineCli, in.MachineID)
+		if err != nil {
+			return nil, fmt.Errorf("verify post-move machine %s: %w", in.MachineID, err)
+		}
+		if strings.TrimSpace(afterAddr) != targetAddr {
+			return nil, fmt.Errorf("machine %s management_address changed during move apply (applied to %q, current %q)", in.MachineID, targetAddr, afterAddr)
+		}
+		wantCluster := expectedCluster
+		if wantCluster == "" {
+			wantCluster = strings.TrimSpace(curMachine.GetClusterId())
+		}
+		if wantCluster != "" && strings.TrimSpace(afterMachine.GetClusterId()) != wantCluster {
+			return nil, fmt.Errorf("machine %s cluster changed during move apply (%q -> %q)", in.MachineID, wantCluster, afterMachine.GetClusterId())
+		}
+		if expectedRole != "" && strings.TrimSpace(afterMachine.GetRole()) != expectedRole {
+			return nil, fmt.Errorf("machine %s role changed during move apply (%q -> %q)", in.MachineID, expectedRole, afterMachine.GetRole())
+		}
 	}
 	res := &MachineStepResult{
 		MachineID: in.MachineID,
@@ -479,12 +599,54 @@ func (a *Activities) ExecuteDecommissionNode(ctx context.Context, in Decommissio
 	hc := a.httpClient()
 	machineCli := sigilsv1connect.NewMachineServiceClient(hc, ep)
 	credCli := sigilsv1connect.NewCredentialServiceClient(hc, ep)
+	opsCli := sigilsv1connect.NewOperationsServiceClient(hc, ep)
+
+	// Fail closed: operation metadata (including the pinned management_address and force flag
+	// recorded at dispatch time) is required so decommission can never fall back to a replacement
+	// node's current address.
+	if strings.TrimSpace(in.OperationID) == "" {
+		return nil, errors.New("cannot decommission: operation_id is required")
+	}
+	opReq := connect.NewRequest(&sigilsv1.GetOperationRequest{Id: in.OperationID})
+	a.authHeader(opReq)
+	opResp, oErr := opsCli.GetOperation(ctx, opReq)
+	if oErr != nil {
+		return nil, fmt.Errorf("cannot decommission: fetch operation %s metadata: %w", in.OperationID, oErr)
+	}
+	rawProg := strings.TrimSpace(opResp.Msg.GetOperation().GetProgressJson())
+	if rawProg == "" {
+		return nil, fmt.Errorf("cannot decommission: operation %s has no recorded metadata", in.OperationID)
+	}
+	var prog map[string]any
+	if err := json.Unmarshal([]byte(rawProg), &prog); err != nil {
+		return nil, fmt.Errorf("cannot decommission: decode operation %s metadata: %w", in.OperationID, err)
+	}
+	forceDecommission, _ := prog["force"].(bool)
+	expectedAddr := ""
+	if v, ok := prog["management_address"].(string); ok {
+		expectedAddr = strings.TrimSpace(v)
+	}
+	if expectedAddr == "" {
+		return nil, fmt.Errorf("cannot decommission: operation %s has no pinned management_address", in.OperationID)
+	}
+	if err := a.claimDestructiveStep(ctx, opResp.Msg.GetOperation(), in.MachineID, "decommission"); err != nil {
+		return nil, err
+	}
 
 	m, managementAddr, err := a.fetchMachine(ctx, machineCli, in.MachineID)
 	if err != nil {
 		return nil, err
 	}
-	ephemeralTC, err := a.mintEphemeral(ctx, credCli, in.ClusterID, managementAddr, "DECOMMISSION_MACHINE")
+	if in.ClusterID != "" && m.GetClusterId() != in.ClusterID {
+		return nil, fmt.Errorf("machine %s cluster %q does not match decommission cluster %q", in.MachineID, m.GetClusterId(), in.ClusterID)
+	}
+	if !forceDecommission && (m.GetClusterLocked() || (m.GetManagedBy() != "" && m.GetManagedBy() != "sigils")) {
+		return nil, fmt.Errorf("refusing to decommission machine %s (locked=%v, managed_by=%q) without force=true (S-0005 R3)", in.MachineID, m.GetClusterLocked(), m.GetManagedBy())
+	}
+	if strings.TrimSpace(managementAddr) != expectedAddr {
+		return nil, fmt.Errorf("machine %s management_address changed before decommission (%q -> %q)", in.MachineID, expectedAddr, managementAddr)
+	}
+	ephemeralTC, err := a.mintEphemeral(ctx, credCli, in.ClusterID, expectedAddr, "DECOMMISSION_MACHINE")
 	if err != nil {
 		return nil, err
 	}
@@ -492,12 +654,22 @@ func (a *Activities) ExecuteDecommissionNode(ctx context.Context, in Decommissio
 
 	if !in.DryRun {
 		if m.GetRole() == "controlplane" {
-			if err := a.Runner.EtcdLeave(ctx, managementAddr, ephemeralTC); err != nil {
+			if err := a.Runner.EtcdLeave(ctx, expectedAddr, ephemeralTC); err != nil {
 				return nil, err
 			}
 		}
-		if err := a.Runner.Reset(ctx, managementAddr, ephemeralTC, true); err != nil {
+		if err := a.Runner.Reset(ctx, expectedAddr, ephemeralTC, true); err != nil {
 			return nil, err
+		}
+		after, afterAddr, err := a.fetchMachine(ctx, machineCli, in.MachineID)
+		if err != nil {
+			return nil, fmt.Errorf("verify post-decommission machine %s: %w", in.MachineID, err)
+		}
+		if strings.TrimSpace(afterAddr) != expectedAddr {
+			return nil, fmt.Errorf("machine %s management_address changed during decommission (reset %q, current %q)", in.MachineID, expectedAddr, afterAddr)
+		}
+		if in.ClusterID != "" && after.GetClusterId() != in.ClusterID {
+			return nil, fmt.Errorf("machine %s cluster changed during decommission (%q -> %q)", in.MachineID, in.ClusterID, after.GetClusterId())
 		}
 	}
 	return &MachineStepResult{

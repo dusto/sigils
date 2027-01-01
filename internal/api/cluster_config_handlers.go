@@ -739,9 +739,10 @@ func (h *ConfigHandler) RenderBootstrapConfig(ctx context.Context, req *connect.
 			if !strings.EqualFold(strings.TrimSpace(cur.ProviderType), strings.TrimSpace(providerType)) {
 				return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("machine %q provider_type changed concurrently to %q, which does not match rendered provider_type %q", cur.Name, cur.ProviderType, providerType))
 			}
-			if cur.SyncStatus == "" || cur.SyncStatus == "pending_bootstrap" {
+			if cur.ApplyingOwner == "" && (cur.SyncStatus == "" || cur.SyncStatus == "pending_bootstrap") {
 				cur.SyncStatus = "bootstrap_applied"
 				cur.DesiredConfigHash = res.DesiredConfigHash
+				cur.OperationGeneration++
 				return tx.UpdateMachine(ctx, cur)
 			}
 			return nil

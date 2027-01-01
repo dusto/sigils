@@ -202,23 +202,97 @@ func (h *Handler) handleMachineConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if matched.ProvisioningState == "pending_enrichment" || matched.ClusterID == nil || *matched.ClusterID == "" {
-		w.Header().Set("Retry-After", "5")
-		http.Error(w, "machine pending enrichment or cluster assignment", http.StatusServiceUnavailable)
-		return
-	}
+	const maxRenderAttempts = 3
+	var res *talos.RenderResult
+	for range maxRenderAttempts {
+		if matched.ProvisioningState == "pending_enrichment" || matched.ClusterID == nil || *matched.ClusterID == "" {
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "machine pending enrichment or cluster assignment", http.StatusServiceUnavailable)
+			return
+		}
+		expectedCluster := *matched.ClusterID
+		expectedRole := matched.Role
 
-	res, err := h.engine.RenderMachineConfig(r.Context(), matched.ID)
-	if err != nil {
-		http.Error(w, "failed to render machine configuration", http.StatusInternalServerError)
-		return
-	}
+		rendered, err := h.engine.RenderMachineConfig(r.Context(), matched.ID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				http.Error(w, "machine not found", http.StatusNotFound)
+				return
+			}
+			if cur, gErr := h.store.GetMachine(r.Context(), matched.ID); gErr == nil {
+				if cur.ProvisioningState == "pending_enrichment" || cur.ClusterID == nil || *cur.ClusterID == "" {
+					w.Header().Set("Retry-After", "5")
+					http.Error(w, "machine pending enrichment or cluster assignment", http.StatusServiceUnavailable)
+					return
+				}
+			} else if errors.Is(gErr, store.ErrNotFound) {
+				http.Error(w, "machine not found", http.StatusNotFound)
+				return
+			}
+			http.Error(w, "failed to render machine configuration", http.StatusInternalServerError)
+			return
+		}
 
-	// Mark machine as bootstrap_applied once initial config is served to a booting node.
-	if matched.SyncStatus == "" || matched.SyncStatus == "pending_bootstrap" {
-		matched.SyncStatus = "bootstrap_applied"
-		matched.DesiredConfigHash = res.DesiredConfigHash
-		_ = h.store.UpdateMachine(r.Context(), matched)
+		// Re-read inside a transaction to confirm membership still matches the rendered config
+		// (rerendering or aborting rather than serving obsolete cluster YAML) and conditionally
+		// transition pending_bootstrap -> bootstrap_applied without rolling back
+		// operation_generation or erasing an active applying_owner claim.
+		var (
+			retryMachine *store.Machine
+			notFound     bool
+			pending      bool
+		)
+		txErr := h.store.WithTx(r.Context(), func(tx store.Store) error {
+			cur, gErr := tx.GetMachine(r.Context(), matched.ID)
+			if gErr != nil {
+				if errors.Is(gErr, store.ErrNotFound) {
+					notFound = true
+					return nil
+				}
+				return gErr
+			}
+			if cur.ProvisioningState == "pending_enrichment" || cur.ClusterID == nil || *cur.ClusterID == "" {
+				pending = true
+				return nil
+			}
+			if *cur.ClusterID != expectedCluster || cur.Role != expectedRole ||
+				(rendered.ClusterID != "" && rendered.ClusterID != *cur.ClusterID) ||
+				(rendered.Role != "" && rendered.Role != cur.Role) {
+				retryMachine = cur
+				return nil
+			}
+			if cur.ApplyingOwner == "" && (cur.SyncStatus == "" || cur.SyncStatus == "pending_bootstrap") {
+				cur.SyncStatus = "bootstrap_applied"
+				cur.DesiredConfigHash = rendered.DesiredConfigHash
+				cur.OperationGeneration++
+				return tx.UpdateMachine(r.Context(), cur)
+			}
+			return nil
+		})
+		if txErr != nil {
+			http.Error(w, "failed to confirm machine bootstrap state", http.StatusInternalServerError)
+			return
+		}
+		if notFound {
+			http.Error(w, "machine not found", http.StatusNotFound)
+			return
+		}
+		if pending {
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "machine pending enrichment or cluster assignment", http.StatusServiceUnavailable)
+			return
+		}
+		if retryMachine != nil {
+			matched = retryMachine
+			continue
+		}
+		res = rendered
+		break
+	}
+	if res == nil {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "machine cluster membership changed concurrently; retry", http.StatusServiceUnavailable)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/yaml")

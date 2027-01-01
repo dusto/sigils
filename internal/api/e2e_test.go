@@ -366,6 +366,25 @@ func TestRemoteMoveCommitsMembershipOnlyOnMaintenanceReady(t *testing.T) {
 			gotM.Msg.GetMachine().GetClusterId(), gotM.Msg.GetMachine().GetRole())
 	}
 
+	// Overlapping MoveMachine while the first move still owns the machine MUST be rejected.
+	if _, err := opsCli.MoveMachine(ctx, connect.NewRequest(&sigilsv1.MoveMachineRequest{
+		MachineId:       mID,
+		TargetClusterId: srcID,
+		TargetRole:      "worker",
+	})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition for overlapping MoveMachine while first move owns machine, got %v", err)
+	}
+
+	// Complete the first move before dispatching the subsequent move back to srcID.
+	if _, err := opsCli.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+		OperationId: opID,
+		MachineId:   mID,
+		Status:      "SUCCEEDED",
+		Step:        "apply_destination",
+	})); err != nil {
+		t.Fatalf("ReportOperationProgress(SUCCEEDED): %v", err)
+	}
+
 	// Verify UpgradeTalos populates secret-free target-version upgrade_targets (NOT cluster's old version).
 	upgResp, err := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 		ClusterId:          dstID,

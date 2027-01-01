@@ -30,15 +30,21 @@ Local-only: none of these slices add GitHub Actions jobs. Revisit CI after Slice
 
 ## Slice 2: Multi-node & enrichment chain
 
-1. [ ] Parameterize CP/worker counts (`SIGILS_IT_CP_COUNT`, `SIGILS_IT_WORKER_COUNT`); `controlplane_selector` vs
-       `worker_selector` assignment (`S-0005 R1`, `S-0005 R2`).
-2. [ ] Chained enrichers: `HTTPWebhookEnricher` (cloud metadata: address, NICs, hardware facts) → `StaticFileEnricher`
-       or subprocess gRPC plugin (CMDB: `topology_path`, rack metadata) + CEL `LabelRule`s (`S-0008 R1`, `S-0008 R2`).
-3. [ ] Maintenance apply to all nodes, `BootstrapCluster` on CP-1, all workers `Ready` with expected names/labels.
-4. [ ] `OperationsService.ReconcileCluster` + `WatchOperation` streaming across live nodes.
-5. [ ] When `SIGILS_IT_CP_COUNT >= 3`: 3-member etcd (`EtcdMemberList`/`EtcdStatus`),
-       `VerifyEtcdQuorumForDisruption` passes at 3/3 and rejects with one CP paused (`<cli> pause`), `EtcdLeave`.
-6. [ ] `make test-integration-multi` / `make test-integration-ha`.
+1. [x] Parameterize CP/worker counts (`SIGILS_IT_CP_COUNT`, `SIGILS_IT_WORKER_COUNT`); `controlplane_selector` vs
+       `worker_selector` assignment over manual + enricher-supplied labels (`S-0005 R1`, `S-0005 R2`).
+2. [x] Chained enrichers: `HTTPWebhookEnricher` (cloud metadata: address, NICs, instance type, `it-role`) →
+       `StaticFileEnricher` (CMDB: `topology_path`, rack/asset facts) + CEL `LabelRule`s over `topology` and nested
+       `facts` (`S-0008 R1`, `S-0008 R2`).
+3. [x] Concurrent Maintenance apply to all nodes, `BootstrapCluster` on CP-1, all nodes `Ready` with expected names/labels.
+4. [x] `OperationsService.ReconcileCluster` (`NO_REBOOT`) + `WatchOperation` across live nodes; no container restarts.
+       Live applies finish before the stream subscribes, so per-machine results are asserted from `progress_json`.
+5. [x] Core fix found by the live run: a per-machine `SUCCEEDED` report now records the applied hash as
+       `desired_config_hash` (`ReconcileCluster` left machines `in_sync` with a stale desired hash); table-driven test
+       (`S-0011 R1`).
+6. [x] When `SIGILS_IT_CP_COUNT >= 3`: all control planes become etcd voters, `VerifyEtcdQuorumForDisruption` passes at
+       full strength, rejects with one CP frozen (`<cli> pause`) while kube-apiserver stays up, recovers on unpause, and
+       after `EtcdLeave` rejects 2-voter disruption.
+7. [x] `make test-integration-multi` (1 CP + 2 workers) / `make test-integration-ha` (3 CP + 1 worker).
 
 ## Slice 3: Topology matrix & provisioning variants
 

@@ -4,20 +4,29 @@ package talos
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	talosmachine "github.com/siderolabs/talos/pkg/machinery/api/machine"
 	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
 	clientconfig "github.com/siderolabs/talos/pkg/machinery/client/config"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"gopkg.in/yaml.v3"
 
 	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
+	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/plugin"
 	"github.com/dusto/sigils/internal/store"
 )
@@ -208,4 +217,175 @@ func retryableBootstrapErr(msg string) bool {
 		}
 	}
 	return false
+}
+
+// ApplyMaintenance pushes each machine's rendered config to its Maintenance Mode apid concurrently
+// (one ApplyMachineConfig operation per machine, S-0007 R1) and fails unless every operation SUCCEEDED.
+func (s *Sigils) ApplyMaintenance(ctx context.Context, t testing.TB, machineIDs ...string) {
+	t.Helper()
+	g, gctx := errgroup.WithContext(ctx)
+	for _, id := range machineIDs {
+		g.Go(func() error {
+			resp, err := s.Operations.ApplyMachineConfig(gctx, connect.NewRequest(&sigilsv1.ApplyMachineConfigRequest{
+				MachineId:               id,
+				InsecureMaintenanceMode: true,
+			}))
+			if err != nil {
+				return fmt.Errorf("ApplyMachineConfig(%s): %w", id, err)
+			}
+			op, err := s.AwaitOperation(gctx, resp.Msg.GetOperation().GetId(), 3*time.Minute)
+			if err != nil {
+				return err
+			}
+			if op.GetStatus() != "SUCCEEDED" {
+				return fmt.Errorf("ApplyMachineConfig(%s) finished %s: %s", id, op.GetStatus(), op.GetErrorMessage())
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// WaitReadyNodes waits until exactly the named Kubernetes nodes are registered and Ready.
+func WaitReadyNodes(ctx context.Context, t testing.TB, kube *KubeClient, names []string, timeout time.Duration) []KubeNode {
+	t.Helper()
+	want := map[string]bool{}
+	for _, n := range names {
+		want[n] = true
+	}
+	nodes, err := kube.WaitNodes(ctx, timeout, func(ns []KubeNode) error {
+		got := make([]string, 0, len(ns))
+		var notReady []string
+		for _, n := range ns {
+			got = append(got, n.Name)
+			if !n.Ready {
+				notReady = append(notReady, n.Name)
+			}
+		}
+		sort.Strings(got)
+		if len(ns) != len(want) {
+			return fmt.Errorf("want nodes %v, got %v", sortedKeys(want), got)
+		}
+		for _, n := range ns {
+			if !want[n.Name] {
+				return fmt.Errorf("unexpected node %q (want %v)", n.Name, sortedKeys(want))
+			}
+		}
+		if len(notReady) > 0 {
+			return fmt.Errorf("nodes not Ready: %v", notReady)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return nodes
+}
+
+// WaitNodeLabels waits until every named node carries the wanted labels (Talos applies
+// KubeNodeConfig labels asynchronously after registration). A wanted value of "" asserts absence.
+func WaitNodeLabels(ctx context.Context, t testing.TB, kube *KubeClient, want map[string]map[string]string, timeout time.Duration) []KubeNode {
+	t.Helper()
+	nodes, err := kube.WaitNodes(ctx, timeout, func(ns []KubeNode) error {
+		byName := map[string]KubeNode{}
+		for _, n := range ns {
+			byName[n.Name] = n
+		}
+		for name, labels := range want {
+			n, ok := byName[name]
+			if !ok {
+				return fmt.Errorf("node %s not registered", name)
+			}
+			for k, v := range labels {
+				got, present := n.Labels[k]
+				if v == "" && present {
+					return fmt.Errorf("node %s must not carry label %s (=%q)", name, k, got)
+				}
+				if v != "" && got != v {
+					return fmt.Errorf("node %s label %s = %q, want %q (labels=%v)", name, k, got, v, n.Labels)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return nodes
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// MetadataWebhook serves a cloud-metadata-style enrichment endpoint consumed by the built-in
+// HTTPWebhookEnricher (S-0008 R2). respond returns nil for machines it does not know.
+type MetadataWebhook struct {
+	URL string
+
+	mu    sync.Mutex
+	calls []inventory.EnrichRequest
+}
+
+// NewMetadataWebhook starts an httptest server that requires the bearer token and answers with respond.
+func NewMetadataWebhook(t testing.TB, token string, respond func(*inventory.EnrichRequest) *inventory.EnrichResponse) *MetadataWebhook {
+	t.Helper()
+	w := &MetadataWebhook{}
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer "+token {
+			http.Error(rw, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var req inventory.EnrichRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(rw, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.mu.Lock()
+		w.calls = append(w.calls, req)
+		w.mu.Unlock()
+		resp := respond(&req)
+		if resp == nil {
+			resp = &inventory.EnrichResponse{}
+		}
+		rw.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(rw).Encode(resp)
+	}))
+	t.Cleanup(srv.Close)
+	w.URL = srv.URL
+	return w
+}
+
+// Calls returns the enrichment requests received so far.
+func (w *MetadataWebhook) Calls() []inventory.EnrichRequest {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]inventory.EnrichRequest(nil), w.calls...)
+}
+
+// EtcdMembers lists etcd members as seen by node n.
+func EtcdMembers(ctx context.Context, talosconfigYAML []byte, n *Node) ([]*talosmachine.EtcdMember, error) {
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cli, err := DialTalos(cctx, talosconfigYAML, n.MgmtAddr)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = cli.Close() }()
+	resp, err := cli.EtcdMemberList(cctx, &talosmachine.EtcdMemberListRequest{})
+	if err != nil {
+		return nil, err
+	}
+	var out []*talosmachine.EtcdMember
+	for _, msg := range resp.GetMessages() {
+		out = append(out, msg.GetMembers()...)
+	}
+	return out, nil
 }

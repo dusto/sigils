@@ -99,6 +99,7 @@ type Machine struct {
 	CreatedAt            pgtype.Timestamptz
 	UpdatedAt            pgtype.Timestamptz
 	ApplyingOwner        string
+	OperationGeneration  int64
 }
 
 type MachineIdentifier struct {
