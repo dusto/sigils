@@ -57,6 +57,8 @@ func TestTopologyPatchMatrixAndLabelPrecedence(t *testing.T) {
 		rec := ContainerRecord(env, n, paths[n.Name], nil)
 		if n == w2 {
 			rec.SuggestedLabels["it-tier"] = "auto" // tier 4, overridden by w-2's manual label
+			// Tier 4 vs tier 3 with no manual override, so auto-over-pool ordering is observable.
+			rec.SuggestedLabels["it.sigils.dev/auto-vs-pool"] = "auto"
 		}
 		inv[n.Name] = rec
 	}
@@ -91,7 +93,7 @@ func TestTopologyPatchMatrixAndLabelPrecedence(t *testing.T) {
 		ClusterId:    clusterID,
 		Role:         "worker",
 		ProviderType: ProviderType,
-		Labels:       map[string]string{"it-tier": "pool", "it.sigils.dev/pool": "az1"},
+		Labels:       map[string]string{"it-tier": "pool", "it.sigils.dev/pool": "az1", "it.sigils.dev/auto-vs-pool": "pool"},
 	}))
 	if err != nil {
 		t.Fatalf("CreatePool: %v", err)
@@ -232,9 +234,9 @@ func TestTopologyPatchMatrixAndLabelPrecedence(t *testing.T) {
 		},
 	}, 5*time.Minute)
 	WaitNodeLabels(ctx, t, kube, map[string]map[string]string{
-		cp1.Name: {"it-tier": "cabinet", "it.sigils.dev/site": "dc1"}, // tier 1: leaf over root
-		w1.Name:  {"it-tier": "pool", "it.sigils.dev/pool": "az1"},    // tier 3 over tier 1
-		w2.Name:  {"it-tier": "manual", "it.sigils.dev/pool": "az1"},  // tier 5 over tiers 4, 3, 1
+		cp1.Name: {"it-tier": "cabinet", "it.sigils.dev/site": "dc1"},                                      // tier 1: leaf over root
+		w1.Name:  {"it-tier": "pool", "it.sigils.dev/pool": "az1", "it.sigils.dev/auto-vs-pool": "pool"},   // tier 3 over tier 1; no auto value
+		w2.Name:  {"it-tier": "manual", "it.sigils.dev/pool": "az1", "it.sigils.dev/auto-vs-pool": "auto"}, // tier 5 over 4, 3, 1; tier 4 over 3
 	}, 5*time.Minute)
 
 	// Day-2 secondary links (tier 2): a gpu group outranks primary topology on cp-1 but not
