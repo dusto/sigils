@@ -63,7 +63,7 @@ func compileIssuer(ctx context.Context, cfg JWTIssuerConfig) (*compiledIssuer, e
 	mode := cfg.Mode
 	if mode == "" {
 		switch {
-		case cfg.PublicKeyFile != "" || len(cfg.PublicKeyPEM) > 0 || cfg.JWKSFile != "":
+		case cfg.PublicKeyFile != "" || len(cfg.PublicKeyPEM) > 0 || cfg.JWKSFile != "" || len(cfg.JWKSBytes) > 0:
 			mode = JWTModeStaticKeys
 		case cfg.JWKSURL != "":
 			mode = JWTModeJWKS
@@ -128,10 +128,14 @@ func compileIssuer(ctx context.Context, cfg JWTIssuerConfig) (*compiledIssuer, e
 }
 
 func loadStaticKeys(cfg JWTIssuerConfig) ([]crypto.PublicKey, error) {
-	if cfg.JWKSFile != "" {
-		raw, err := os.ReadFile(cfg.JWKSFile)
-		if err != nil {
-			return nil, fmt.Errorf("read jwks_file %s: %w", cfg.JWKSFile, err)
+	if len(cfg.JWKSBytes) > 0 || cfg.JWKSFile != "" {
+		raw := cfg.JWKSBytes
+		if len(raw) == 0 {
+			var err error
+			raw, err = os.ReadFile(cfg.JWKSFile)
+			if err != nil {
+				return nil, fmt.Errorf("read jwks_file %s: %w", cfg.JWKSFile, err)
+			}
 		}
 		var jwks jose.JSONWebKeySet
 		if err := json.Unmarshal(raw, &jwks); err != nil {

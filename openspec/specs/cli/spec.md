@@ -33,14 +33,18 @@ targets without requiring a C compiler. (Constrained by: `S-0001 R3`)
 The CLI SHALL provide `sigils server` supporting SQLite and PostgreSQL backends,
 ConnectRPC (`:9090`), optional separately bindable Boot HTTP (disabled by default;
 enabled via `boot_http.enabled` / `--boot-http-listen`, default `:8888` when enabled),
-Metrics (`:9001`), `--bootstrap` Day-0 laptop mode, `--tls-pqc-only`, and
-`executor: local | grpc` configuration.
-(Constrained by: `S-0001 R2`, `S-0002 R1`, `S-0003 R2`, `S-0007 R1`, `S-0008 R2`)
+Metrics and Kubernetes probe endpoints (`:9001`), `--bootstrap` Day-0 laptop mode,
+`--tls-pqc-only`, `--tls-require-client-cert`, `executor: local | grpc`, Kubernetes
+lifecycle flags (`--shutdown-timeout`, `--shutdown-delay`, `--reload-interval`),
+environment variable fallbacks (`SIGILS_POSTGRES_DSN`, `SIGILS_SERVER_CONFIG`,
+`SIGILS_KEY_FILE`, `SIGILS_TLS_CERT`, `SIGILS_TLS_KEY`, `SIGILS_TLS_CLIENT_CA`),
+and cross-platform `fsnotify` + Unix `SIGHUP` hot-reload.
+(Constrained by: `S-0001 R2`, `S-0002 R1`, `S-0003 R2`, `S-0007 R1`, `S-0008 R2`, `S-0013 R1`, `S-0013 R2`, `S-0013 R3`)
 
 #### Scenario: Production server startup with PostgreSQL
-- **WHEN** `sigils server` starts with a PostgreSQL DSN and TLS 1.3 cert/key (default Boot HTTP disabled)
-- **THEN** ConnectRPC (`:9090`) and Metrics (`:9001`) start cleanly, Boot HTTP is not started unless explicitly enabled, and active listeners drain gracefully on `SIGTERM`
+- **WHEN** `sigils server` starts with a PostgreSQL DSN (flag or `SIGILS_POSTGRES_DSN`) and TLS 1.3 cert/key (default Boot HTTP disabled)
+- **THEN** ConnectRPC (`:9090`) and Metrics/Probes (`:9001`) start cleanly, Boot HTTP is not started unless explicitly enabled, `/healthz` and `/readyz` report healthy, and active listeners drain gracefully on `SIGTERM`
 
 #### Scenario: Server startup with Boot HTTP enabled
 - **WHEN** `sigils server` starts with `--boot-http-listen :8888` (or `boot_http.enabled: true`)
-- **THEN** ConnectRPC (`:9090`), Boot HTTP (`:8888`), and Metrics (`:9001`) start cleanly and drain gracefully on `SIGTERM`
+- **THEN** ConnectRPC (`:9090`), Boot HTTP (`:8888`), and Metrics/Probes (`:9001`) start cleanly and drain gracefully on `SIGTERM`

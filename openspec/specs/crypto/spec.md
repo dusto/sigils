@@ -16,6 +16,22 @@ SHALL support a strict `--tls-pqc-only` mode that rejects classical-only handsha
 - **WHEN** `--tls-pqc-only` is enabled and a client offers only classical curves
 - **THEN** the handshake is rejected
 
+### Requirement: Zero-downtime TLS and mTLS hot-reload
+The system SHALL reload file-backed server TLS keypairs, mTLS `ClientCAs`, and
+`ClientAuth` policy dynamically via `tls.Config.GetConfigForClient` backed by an
+atomically swapped immutable `*tls.Config` preserving TLS 1.3, hybrid PQC curves,
+and `h2` ALPN, and SHALL retain the last-known-good `*tls.Config` on read, parse,
+or key-mismatch errors.
+(Constrained by: `S-0002 R1`, `S-0002 R3`, `S-0003 R1`, `S-0013 R2`)
+
+#### Scenario: Rotate server certificate and mTLS client CA via symlink swap
+- **WHEN** Kubernetes atomically swaps `..data` for mounted TLS cert/key and `client_ca_file`
+- **THEN** new TLS 1.3 handshakes immediately present the rotated server certificate, accept clients signed by the new client CA, and reject clients signed only by the superseded client CA
+
+#### Scenario: Corrupt certificate file retains last-known-good TLS config
+- **WHEN** a malformed certificate or mismatched key is written to disk and reload runs
+- **THEN** reload returns an error, increments `sigils_tls_reloads_total{result="error"}`, and subsequent TLS handshakes continue using the last-known-good certificate and client CA bundle
+
 ### Requirement: Crypto-agile PQC envelope encryption and key rotation
 The system SHALL encrypt every `secrets.Bundle` and portable export through
 `KeyManager` using a self-describing envelope defaulting to ML-KEM-1024 (`crypto/hpke`)

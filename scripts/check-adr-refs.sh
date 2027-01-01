@@ -35,7 +35,36 @@ strip_discussion() {
     { print }
   ' "$1"
 }
-status_of() { strip_discussion "$1" | sed -n 's/^- Status: *//p' | head -1; }
+status_of() {
+  awk '
+    /^<!-- adr-discussion:start -->/ { in_disc = 1; next }
+    /^<!-- adr-discussion:end -->/   { in_disc = 0; next }
+    !in_disc && /^- Status: */ { sub(/^- Status: */, ""); print; exit }
+  ' "$1"
+}
+superseded_by_of() {
+  awk '
+    /^<!-- adr-discussion:start -->/ { in_disc = 1; next }
+    /^<!-- adr-discussion:end -->/   { in_disc = 0; next }
+    !in_disc && /^- Superseded-by: */ { sub(/^- Superseded-by: */, ""); print; exit }
+  ' "$1"
+}
+has_outcome() {
+  awk '
+    /^<!-- adr-discussion:start -->/ { in_disc = 1; next }
+    /^<!-- adr-discussion:end -->/   { in_disc = 0; next }
+    !in_disc && /^## Outcome/ { found = 1; exit }
+    END { exit !found }
+  ' "$1"
+}
+has_rule() {
+  awk -v prefix="- **$2**" '
+    /^<!-- adr-discussion:start -->/ { in_disc = 1; next }
+    /^<!-- adr-discussion:end -->/   { in_disc = 0; next }
+    !in_disc && index($0, prefix) == 1 { found = 1; exit }
+    END { exit !found }
+  ' "$1"
+}
 
 # 1. Validate every ADR file in docs/adr/
 for f in "$adr_dir"/*.md; do
@@ -52,10 +81,10 @@ for f in "$adr_dir"/*.md; do
   case $s in
     proposed|accepted) ;;
     rejected|withdrawn)
-      strip_discussion "$f" | grep -q '^## Outcome' || err "$fr: $s ADR needs an '## Outcome' section"
+      has_outcome "$f" || err "$fr: $s ADR needs an '## Outcome' section"
       ;;
     superseded)
-      sb=$(strip_discussion "$f" | sed -n 's/^- Superseded-by: *//p' | head -1)
+      sb=$(superseded_by_of "$f")
       [[ $sb =~ ^${prefix}-[0-9]{4}$ ]] || err "$fr: superseded ADR must name its successor in Superseded-by"
       ;;
     *) err "$fr: invalid Status '$s'" ;;
@@ -93,7 +122,7 @@ while IFS= read -r file; do
     if [ $in_adr -eq 0 ] && [ "$s" != "accepted" ]; then
       case $s in
         superseded)
-          err "$where: $id is superseded by $(strip_discussion "${adr[0]}" | sed -n 's/^- Superseded-by: *//p' | head -1); cite that instead (S-0010 R3)"
+          err "$where: $id is superseded by $(superseded_by_of "${adr[0]}"); cite that instead (S-0010 R3)"
           ;;
         proposed)
           err "$where: $id is not decided yet; accept its ADR first (S-0010 R3)"
@@ -104,7 +133,7 @@ while IFS= read -r file; do
       esac
       continue
     fi
-    if [ -n "$rule" ] && ! strip_discussion "${adr[0]}" | grep -q "^- \*\*$rule\*\*"; then
+    if [ -n "$rule" ] && ! has_rule "${adr[0]}" "$rule"; then
       err "$where: $id has no rule $rule"
     fi
   done < <({

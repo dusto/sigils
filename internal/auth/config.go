@@ -26,6 +26,7 @@ type JWTIssuerConfig struct {
 	PublicKeyFile           string        `yaml:"public_key_file,omitempty" json:"public_key_file,omitempty"`
 	PublicKeyPEM            []byte        `yaml:"-" json:"-"`
 	JWKSFile                string        `yaml:"jwks_file,omitempty" json:"jwks_file,omitempty"`
+	JWKSBytes               []byte        `yaml:"-" json:"-"`
 	Header                  string        `yaml:"header,omitempty" json:"header,omitempty"` // default: "Authorization"
 	HeaderPrefix            string        `yaml:"header_prefix,omitempty" json:"header_prefix,omitempty"`
 	Audiences               []string      `yaml:"audiences,omitempty" json:"audiences,omitempty"`

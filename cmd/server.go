@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,7 +17,6 @@ import (
 	"connectrpc.com/connect"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v3"
 
 	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
 	"github.com/dusto/sigils/internal/api"
@@ -50,10 +51,28 @@ type EnricherConfig struct {
 	PQCOnly  bool     `yaml:"pqc_only,omitempty"`
 }
 
+// ServerTLSConfigFile configures file-backed TLS/mTLS settings in YAML server config (S-0002 R1, S-0013 R2).
+type ServerTLSConfigFile struct {
+	CertFile          string `yaml:"cert_file,omitempty"`
+	KeyFile           string `yaml:"key_file,omitempty"`
+	ClientCAFile      string `yaml:"client_ca_file,omitempty"`
+	PQCOnly           bool   `yaml:"pqc_only,omitempty"`
+	RequireClientCert bool   `yaml:"require_client_cert,omitempty"`
+}
+
+// ServerLifecycleConfigFile configures Kubernetes drain and hot-reload intervals in YAML server config (S-0013 R1..R3).
+type ServerLifecycleConfigFile struct {
+	ShutdownTimeout string `yaml:"shutdown_timeout,omitempty"`
+	ShutdownDelay   string `yaml:"shutdown_delay,omitempty"`
+	ReloadInterval  string `yaml:"reload_interval,omitempty"`
+}
+
 // ServerConfigFile is the declarative YAML server configuration file.
 type ServerConfigFile struct {
-	Auth      auth.Config      `yaml:"auth"`
-	Enrichers []EnricherConfig `yaml:"enrichers,omitempty"`
+	Auth      auth.Config               `yaml:"auth"`
+	TLS       ServerTLSConfigFile       `yaml:"tls,omitempty"`
+	Server    ServerLifecycleConfigFile `yaml:"server,omitempty"`
+	Enrichers []EnricherConfig          `yaml:"enrichers,omitempty"`
 	Reconcile struct {
 		Interval string `yaml:"interval,omitempty"`
 		Disabled bool   `yaml:"disabled,omitempty"`
@@ -77,6 +96,56 @@ type ServerConfigFile struct {
 // BuildEnricherRouter constructs an EnricherRouter from declarative server enricher configs
 // (built-in static_file/http_webhook/dns, remote grpc, and Unix-socket subprocess plugins — S-0008 R1, R2).
 func BuildEnricherRouter(ctx context.Context, st store.Store, cel *inventory.CELEngine, cfgs []EnricherConfig) (*inventory.EnricherRouter, func() error, error) {
+	return buildEnricherRouterWithFiles(ctx, ctx, st, cel, cfgs, nil)
+}
+
+func buildEnricherRouterWithFiles(lifeCtx, startupCtx context.Context, st store.Store, cel *inventory.CELEngine, cfgs []EnricherConfig, preRead map[string][]byte) (*inventory.EnricherRouter, func() error, error) {
+	enrichers, cleanup, err := buildEnrichersWithFiles(lifeCtx, startupCtx, cfgs, preRead)
+	if err != nil {
+		return nil, nil, err
+	}
+	router := inventory.NewEnricherRouter(st, cel)
+	router.ReplaceEnrichers(enrichers, cleanup)
+	return router, router.Close, nil
+}
+
+func readPreReadOrFile(path string, preRead map[string][]byte) ([]byte, error) {
+	p := strings.TrimSpace(path)
+	if raw, ok := preRead[p]; ok {
+		return raw, nil
+	}
+	return os.ReadFile(p)
+}
+
+func materializeAuthConfig(cfg auth.Config, preRead map[string][]byte) (auth.Config, error) {
+	if len(preRead) == 0 || len(cfg.JWTIssuers) == 0 {
+		return cfg, nil
+	}
+	out := cfg
+	out.JWTIssuers = append([]auth.JWTIssuerConfig(nil), cfg.JWTIssuers...)
+	for i := range out.JWTIssuers {
+		iss := &out.JWTIssuers[i]
+		if p := strings.TrimSpace(iss.PublicKeyFile); p != "" && len(iss.PublicKeyPEM) == 0 {
+			if raw, ok := preRead[p]; ok {
+				if len(bytes.TrimSpace(raw)) == 0 {
+					return auth.Config{}, fmt.Errorf("init JWT issuer %q: read public_key_file %s: file is empty", iss.Issuer, p)
+				}
+				iss.PublicKeyPEM = raw
+			}
+		}
+		if p := strings.TrimSpace(iss.JWKSFile); p != "" && len(iss.JWKSBytes) == 0 {
+			if raw, ok := preRead[p]; ok {
+				if len(bytes.TrimSpace(raw)) == 0 {
+					return auth.Config{}, fmt.Errorf("init JWT issuer %q: read jwks_file %s: file is empty", iss.Issuer, p)
+				}
+				iss.JWKSBytes = raw
+			}
+		}
+	}
+	return out, nil
+}
+
+func buildEnrichersWithFiles(lifeCtx, startupCtx context.Context, cfgs []EnricherConfig, preRead map[string][]byte) ([]inventory.Enricher, func() error, error) {
 	var (
 		enrichers []inventory.Enricher
 		subprocs  []*plugin.SubprocessPlugin
@@ -118,10 +187,43 @@ func BuildEnricherRouter(ctx context.Context, st store.Store, cel *inventory.CEL
 			var tlsOpts *sigilscrypto.TLSOptions
 			if cfg.CAFile != "" || cfg.CertFile != "" || cfg.KeyFile != "" || cfg.PQCOnly {
 				tlsOpts = &sigilscrypto.TLSOptions{
-					RootCAFile: cfg.CAFile,
-					CertFile:   cfg.CertFile,
-					KeyFile:    cfg.KeyFile,
-					PQCOnly:    cfg.PQCOnly,
+					PQCOnly: cfg.PQCOnly,
+				}
+				if strings.TrimSpace(cfg.CAFile) != "" {
+					caBytes, err := readPreReadOrFile(cfg.CAFile, preRead)
+					if err != nil {
+						_ = cleanup()
+						return nil, nil, fmt.Errorf("enricher %q (grpc): read ca_file %s: %w", name, cfg.CAFile, err)
+					}
+					if len(bytes.TrimSpace(caBytes)) == 0 {
+						_ = cleanup()
+						return nil, nil, fmt.Errorf("enricher %q (grpc): read ca_file %s: file is empty", name, cfg.CAFile)
+					}
+					tlsOpts.RootCAPEM = caBytes
+				}
+				hasCert := strings.TrimSpace(cfg.CertFile) != ""
+				hasKey := strings.TrimSpace(cfg.KeyFile) != ""
+				if hasCert != hasKey {
+					_ = cleanup()
+					return nil, nil, fmt.Errorf("enricher %q (grpc): both cert_file and key_file must be provided", name)
+				}
+				if hasCert {
+					certBytes, err := readPreReadOrFile(cfg.CertFile, preRead)
+					if err != nil {
+						_ = cleanup()
+						return nil, nil, fmt.Errorf("enricher %q (grpc): read cert_file %s: %w", name, cfg.CertFile, err)
+					}
+					keyBytes, err := readPreReadOrFile(cfg.KeyFile, preRead)
+					if err != nil {
+						_ = cleanup()
+						return nil, nil, fmt.Errorf("enricher %q (grpc): read key_file %s: %w", name, cfg.KeyFile, err)
+					}
+					pair, err := tls.X509KeyPair(certBytes, keyBytes)
+					if err != nil {
+						_ = cleanup()
+						return nil, nil, fmt.Errorf("enricher %q (grpc): load client TLS keypair: %w", name, err)
+					}
+					tlsOpts.Certificates = []tls.Certificate{pair}
 				}
 			}
 			re, err := plugin.NewRemoteEnricher(plugin.ClientConfig{
@@ -146,7 +248,7 @@ func BuildEnricherRouter(ctx context.Context, st store.Store, cel *inventory.CEL
 				Args:       cfg.Args,
 				Env:        cfg.Env,
 			}
-			if err := sp.Start(ctx, 10*time.Second); err != nil {
+			if err := sp.StartWithStartupContext(lifeCtx, startupCtx, 10*time.Second); err != nil {
 				_ = cleanup()
 				return nil, nil, fmt.Errorf("enricher %q (subprocess): %w", name, err)
 			}
@@ -167,7 +269,7 @@ func BuildEnricherRouter(ctx context.Context, st store.Store, cel *inventory.CEL
 		}
 	}
 
-	return inventory.NewEnricherRouter(st, cel, enrichers...), cleanup, nil
+	return enrichers, cleanup, nil
 }
 
 // BootstrapInit initializes Day-0 local SQLite, PQC keyfile, and local bootstrap bearer token in clientConfigPath (S-0007 R1).
@@ -217,12 +319,16 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 		tlsKey                    string
 		tlsClientCA               string
 		tlsPQCOnly                bool
+		tlsRequireClientCert      bool
 		h2cEnabled                bool
 		executorMode              string
 		executorEndpoint          string
 		executorIssuer            string
 		executorSubject           string
 		reconcileInterval         time.Duration
+		shutdownTimeout           time.Duration
+		shutdownDelay             time.Duration
+		reloadInterval            time.Duration
 	)
 
 	cmd := &cobra.Command{
@@ -232,17 +338,61 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
 
-			var fileCfg ServerConfigFile
-			if configFile != "" {
-				raw, err := os.ReadFile(configFile)
-				if err != nil {
-					return fmt.Errorf("read server config %s: %w", configFile, err)
-				}
-				if err := yaml.Unmarshal(raw, &fileCfg); err != nil {
-					return fmt.Errorf("parse server config %s: %w", configFile, err)
-				}
+			// Resolve Kubernetes-friendly environment variable fallbacks when CLI flags are unset.
+			configFile = resolveFlagOrEnv(cmd, "server-config", configFile, "SIGILS_SERVER_CONFIG")
+			postgresDSN = resolveFlagOrEnv(cmd, "postgres-dsn", postgresDSN, "SIGILS_POSTGRES_DSN")
+			keyFile = resolveFlagOrEnv(cmd, "key-file", keyFile, "SIGILS_KEY_FILE")
+			tlsCert, tlsCertPinned := resolveFlagOrEnvPinned(cmd, "tls-cert", tlsCert, "SIGILS_TLS_CERT")
+			tlsKey, tlsKeyPinned := resolveFlagOrEnvPinned(cmd, "tls-key", tlsKey, "SIGILS_TLS_KEY")
+			tlsClientCA, tlsClientCAPinned := resolveFlagOrEnvPinned(cmd, "tls-client-ca", tlsClientCA, "SIGILS_TLS_CLIENT_CA")
+
+			overrides := reloadCLIOverrides{
+				executorModeChanged:      cmd.Flags().Changed("executor"),
+				flagExecutorMode:         executorMode,
+				flagExecutorEndpoint:     executorEndpoint,
+				flagExecutorIssuer:       executorIssuer,
+				flagExecutorSubject:      executorSubject,
+				reconcileIntervalChanged: cmd.Flags().Changed("reconcile-interval"),
+				flagReconcileInterval:    reconcileInterval,
+				bootCIDRsOverride:        bootCIDRs,
+				bootAutoDiscoverOverride: bootAutoDiscover,
+				bootListenPin:            bootHTTPListen != "",
+				tlsCertPin:               tlsCertPinned,
+				flagTLSCert:              tlsCert,
+				tlsKeyPin:                tlsKeyPinned,
+				flagTLSKey:               tlsKey,
+				tlsClientCAPin:           tlsClientCAPinned,
+				flagTLSClientCA:          tlsClientCA,
+				tlsPQCOnlyPin:            cmd.Flags().Changed("tls-pqc-only"),
+				flagTLSPQCOnly:           tlsPQCOnly,
+				tlsRequireClientCertPin:  cmd.Flags().Changed("tls-require-client-cert"),
+				flagTLSRequireClientCert: tlsRequireClientCert,
+				h2cOrBootstrap:           h2cEnabled || bootstrapMode,
 			}
 
+			var (
+				fileCfg             ServerConfigFile
+				fileCfgRaw          []byte
+				initialWatchedFiles map[string][]byte
+			)
+			if configFile != "" {
+				configPath := strings.TrimSpace(configFile)
+				var extraTLSPathsFn func(ServerConfigFile) []string
+				if !overrides.h2cOrBootstrap {
+					extraTLSPathsFn = func(cfg ServerConfigFile) []string {
+						return candidateTLSFiles(cfg.TLS, overrides)
+					}
+				}
+				raw, parsedCfg, _, watched, err := readConsistentConfigSnapshot(configPath, extraTLSPathsFn, nil)
+				if err != nil {
+					return err
+				}
+				fileCfg = parsedCfg
+				fileCfgRaw = raw
+				initialWatchedFiles = watched
+			}
+
+			var bootstrapTokens []auth.StaticBootstrapToken
 			if bootstrapMode {
 				// Day-0 laptop bootstrap mode (S-0001 R3, S-0007 R1):
 				// strict 127.0.0.1:9090, boot HTTP disabled unless --boot-http-listen is explicitly passed,
@@ -256,20 +406,74 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				sqlitePath = dbPath
 				keyFile = kPath
 				postgresDSN = ""
-				fileCfg.Auth.StaticTokens = append(fileCfg.Auth.StaticTokens, auth.StaticBootstrapToken{
+				bootTok := auth.StaticBootstrapToken{
 					TokenHash: tokHash,
 					Subject:   "bootstrap-admin",
 					Roles:     []string{"admin"},
-				})
+				}
+				bootstrapTokens = append(bootstrapTokens, bootTok)
+				fileCfg.Auth.StaticTokens = append(fileCfg.Auth.StaticTokens, bootTok)
 				logger.Info("Day-0 bootstrap mode initialized", "listen", listenAddr, "sqlite", sqlitePath, "key_file", keyFile)
 			}
 
+			if err := validateLifecycleDurations(fileCfg.Server); err != nil {
+				return err
+			}
+			if _, err := resolveReconcileInterval(cmd.Flags().Changed("reconcile-interval"), reconcileInterval, fileCfg.Reconcile.Interval); err != nil {
+				return err
+			}
+			effectiveShutdownTimeout, err := resolveDurationSetting(cmd.Flags().Changed("shutdown-timeout"), shutdownTimeout, fileCfg.Server.ShutdownTimeout, "server.shutdown_timeout")
+			if err != nil {
+				return err
+			}
+			effectiveShutdownDelay, err := resolveDurationSetting(cmd.Flags().Changed("shutdown-delay"), shutdownDelay, fileCfg.Server.ShutdownDelay, "server.shutdown_delay")
+			if err != nil {
+				return err
+			}
+			effectiveReloadInterval, err := resolveDurationSetting(cmd.Flags().Changed("reload-interval"), reloadInterval, fileCfg.Server.ReloadInterval, "server.reload_interval")
+			if err != nil {
+				return err
+			}
+
+			// Fail closed on incomplete TLS settings before opening storage or external connections.
+			tlsOpts, err := resolveTLSOptions(fileCfg.TLS, overrides)
+			if err != nil {
+				return err
+			}
+			if tlsOpts == nil && !h2cEnabled {
+				return errors.New("TLS certificate and key are required unless explicit --h2c or --bootstrap mode is enabled")
+			}
+			effectivePQCOnly := tlsPQCOnly
+			if tlsOpts != nil {
+				effectivePQCOnly = tlsOpts.PQCOnly
+			}
+
+			var tlsReloader *sigilscrypto.ServerTLSReloader
+			if tlsOpts != nil {
+				if len(initialWatchedFiles) > 0 {
+					preparedTLS, pErr := sigilscrypto.PrepareServerTLSFromBytes(
+						*tlsOpts,
+						initialWatchedFiles[strings.TrimSpace(tlsOpts.CertFile)],
+						initialWatchedFiles[strings.TrimSpace(tlsOpts.KeyFile)],
+						initialWatchedFiles[strings.TrimSpace(tlsOpts.ClientCAFile)],
+					)
+					if pErr != nil {
+						return fmt.Errorf("init server TLS reloader: %w", pErr)
+					}
+					tlsReloader, err = sigilscrypto.NewServerTLSReloaderFromPrepared(preparedTLS, logger)
+				} else {
+					tlsReloader, err = sigilscrypto.NewServerTLSReloader(*tlsOpts, logger)
+				}
+				if err != nil {
+					return fmt.Errorf("init server TLS reloader: %w", err)
+				}
+			}
+
 			var st store.Store
-			var err error
 			if postgresDSN != "" {
 				st, err = postgres.Open(ctx, postgres.OpenOptions{
 					DSN:                    postgresDSN,
-					PQCOnly:                tlsPQCOnly,
+					PQCOnly:                effectivePQCOnly,
 					AllowInsecurePlaintext: postgresInsecurePlaintext,
 				})
 			} else {
@@ -278,39 +482,49 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			if err != nil {
 				return fmt.Errorf("open store: %w", err)
 			}
+			storeOwnedByServer := false
+			defer func() {
+				if !storeOwnedByServer {
+					_ = st.Close()
+				}
+			}()
 
 			km, err := sigilscrypto.LoadOrCreateKeyFile(keyFile)
 			if err != nil {
-				_ = st.Close()
 				return fmt.Errorf("init key manager: %w", err)
 			}
 
 			celEng, err := inventory.NewCELEngine()
 			if err != nil {
-				_ = st.Close()
 				return err
 			}
 
 			talosEng := talos.NewEngine(st, km)
 			authz, err := auth.NewAuthorizer(st, fileCfg.Auth.Policies)
 			if err != nil {
-				_ = st.Close()
 				return fmt.Errorf("init authorizer: %w", err)
 			}
 			auditLogger := auth.NewAuditLogger(st, logger)
 
-			enricherRouter, cleanupEnrichers, err := BuildEnricherRouter(ctx, st, celEng, fileCfg.Enrichers)
+			// Keep startup-created subprocess enrichers alive across SIGTERM / ShutdownDelay / request drain,
+			// matching reloaded subprocess enrichers; only their initial startup wait uses the signal ctx.
+			subprocLifeCtx, cancelSubprocLife := context.WithCancel(context.Background())
+			enricherRouter, rawCleanupEnrichers, err := buildEnricherRouterWithFiles(subprocLifeCtx, ctx, st, celEng, fileCfg.Enrichers, initialWatchedFiles)
 			if err != nil {
-				_ = st.Close()
+				cancelSubprocLife()
 				return fmt.Errorf("init enrichers: %w", err)
 			}
-			defer func() { _ = cleanupEnrichers() }()
+			cleanupEnrichers := func() error {
+				cancelSubprocLife()
+				return rawCleanupEnrichers()
+			}
 
 			stateMgr := state.NewManager(st, km, nil)
 			if _, err := stateMgr.ReconcileMasterKey(ctx); err != nil {
 				logger.Warn("failed to reconcile pending master key activation on startup", "error", err)
 			}
 
+			credHandler := api.NewCredentialHandler(st, km, nil, authz, fileCfg.Auth.DefaultKubeconfigAuth)
 			svcs := api.NewServices(api.Dependencies{
 				Store:          st,
 				KeyManager:     km,
@@ -321,7 +535,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				RenderAccess:   api.RenderAccessFromAuthorizer(authz),
 				OpAccess:       api.OpAccessFromAuthorizer(authz),
 				AuthHandler:    api.NewAuthHandler(st),
-				CredHandler:    api.NewCredentialHandler(st, km, nil, authz, fileCfg.Auth.DefaultKubeconfigAuth),
+				CredHandler:    credHandler,
 			})
 
 			// Wire executor: built-in local (default) or remote gRPC/Unix-socket plugin (S-0008 R1, R2).
@@ -336,22 +550,23 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				executorSubject,
 			)
 			if err != nil {
-				_ = st.Close()
+				_ = cleanupEnrichers()
 				return err
 			}
-			var bgTasks []func(ctx context.Context) error
+			var (
+				bgTasks          []func(ctx context.Context) error
+				reconcileUpdates chan local.ReconcileSettings
+			)
 			if mode == "grpc" {
 				remoteExec, err := plugin.NewRemoteExecutor(plugin.ClientConfig{
 					Endpoint:    ep,
 					BearerToken: fileCfg.Executor.Token,
 				}, nil)
 				if err != nil {
-					_ = st.Close()
+					_ = cleanupEnrichers()
 					return fmt.Errorf("init remote executor: %w", err)
 				}
-				svcs.Operations.SetExecutor(remoteExec)
-				svcs.Operations.SetRemoteExecutor(true)
-				svcs.Operations.SetExecutorIdentity(execIssuer, execSubject)
+				svcs.Operations.ConfigureExecutor(remoteExec, true, execIssuer, execSubject)
 			} else {
 				localExec := local.NewExecutor(st, km, nil, talosEng, nil, func(ctx context.Context, ev *local.ProgressUpdate) error {
 					internalCtx := auth.WithPrincipal(ctx, &auth.Principal{
@@ -374,58 +589,49 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 					}))
 					return err
 				})
-				svcs.Operations.SetExecutor(localExec)
-				svcs.Operations.SetExecutorIdentity(execIssuer, execSubject)
+				svcs.Operations.ConfigureExecutor(localExec, false, execIssuer, execSubject)
 				if err := localExec.RecoverOrphanedOperations(ctx); err != nil {
 					logger.Warn("failed to recover orphaned local operations on startup", "error", err)
 				}
 
-				// Start the automatic reconciliation controller loop unless explicitly disabled (S-0008 R2).
-				if !fileCfg.Reconcile.Disabled {
-					interval := reconcileInterval
-					if !cmd.Flags().Changed("reconcile-interval") && strings.TrimSpace(fileCfg.Reconcile.Interval) != "" {
-						parsed, pErr := time.ParseDuration(strings.TrimSpace(fileCfg.Reconcile.Interval))
-						if pErr != nil {
-							_ = st.Close()
-							return fmt.Errorf("invalid reconcile.interval %q: %w", fileCfg.Reconcile.Interval, pErr)
-						}
-						interval = parsed
-					}
-					reconcileCtrl := local.NewReconcileController(st, talosEng, nil, localExec)
-					reconcileCtrl.SetLogger(logger)
-					bgTasks = append(bgTasks, func(bgCtx context.Context) error {
-						return reconcileCtrl.Run(bgCtx, interval)
-					})
+				// Always start the dynamic reconciliation loop in local mode so reconcile.disabled
+				// and reconcile.interval can be hot-reloaded without restarting the pod (S-0008 R2, S-0013 R3).
+				interval, rErr := resolveReconcileInterval(cmd.Flags().Changed("reconcile-interval"), reconcileInterval, fileCfg.Reconcile.Interval)
+				if rErr != nil {
+					_ = cleanupEnrichers()
+					return rErr
 				}
+				reconcileUpdates = make(chan local.ReconcileSettings, 1)
+				reconcileCtrl := local.NewReconcileController(st, talosEng, nil, localExec)
+				reconcileCtrl.SetLogger(logger)
+				initialReconcile := local.ReconcileSettings{
+					Interval: interval,
+					Disabled: fileCfg.Reconcile.Disabled,
+				}
+				bgTasks = append(bgTasks, func(bgCtx context.Context) error {
+					return reconcileCtrl.RunDynamic(bgCtx, initialReconcile, reconcileUpdates)
+				})
 			}
 
 			// Always install authentication, RBAC, and fail-closed audit interceptors (S-0009 R1..R3).
-			chain, err := auth.NewChain(ctx, st, fileCfg.Auth)
+			startupAuthCfg, err := materializeAuthConfig(fileCfg.Auth, initialWatchedFiles)
 			if err != nil {
-				_ = st.Close()
+				_ = cleanupEnrichers()
 				return fmt.Errorf("init auth chain: %w", err)
 			}
+			chain, err := auth.NewChain(ctx, st, startupAuthCfg)
+			if err != nil {
+				_ = cleanupEnrichers()
+				return fmt.Errorf("init auth chain: %w", err)
+			}
+			authz.BindChain(chain)
 			interceptor, err := auth.NewConnectInterceptor(chain, authz, auditLogger)
 			if err != nil {
-				_ = st.Close()
+				_ = cleanupEnrichers()
 				return fmt.Errorf("init auth interceptor: %w", err)
 			}
 			handlerOpts := []connect.HandlerOption{
 				connect.WithInterceptors(interceptor),
-			}
-
-			if (tlsCert != "") != (tlsKey != "") {
-				_ = st.Close()
-				return fmt.Errorf("incomplete TLS flags: both --tls-cert and --tls-key must be set")
-			}
-			var tlsOpts *sigilscrypto.TLSOptions
-			if tlsCert != "" && tlsKey != "" && !bootstrapMode {
-				tlsOpts = &sigilscrypto.TLSOptions{
-					CertFile:     tlsCert,
-					KeyFile:      tlsKey,
-					ClientCAFile: tlsClientCA,
-					PQCOnly:      tlsPQCOnly,
-				}
 			}
 
 			bootEnabled := fileCfg.BootHTTP.Enabled || bootHTTPListen != ""
@@ -433,16 +639,29 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			if bootHTTPListen != "" {
 				bootAddr = bootHTTPListen
 			}
+			if bootEnabled && bootAddr == "" {
+				bootAddr = ":8888"
+			}
 			cidrs := fileCfg.BootHTTP.CIDRAllowlist
 			if len(bootCIDRs) > 0 {
 				cidrs = bootCIDRs
 			}
 
+			var reloadCtrl *reloadController
+			if configFile != "" || tlsReloader != nil {
+				bgTasks = append(bgTasks, func(bgCtx context.Context) error {
+					return reloadCtrl.Run(bgCtx)
+				})
+			}
+
 			srv, err := server.New(server.Config{
 				ControlPlaneAddr: listenAddr,
 				MetricsAddr:      metricsAddr,
-				TLS:              tlsOpts,
+				TLSReloader:      tlsReloader,
 				H2C:              h2cEnabled,
+				ShutdownTimeout:  effectiveShutdownTimeout,
+				ShutdownDelay:    effectiveShutdownDelay,
+				OnShutdown:       svcs.Operations.Broker().Close,
 				HTTPMiddleware:   auth.HTTPContextMiddleware,
 				HandlerOpts:      handlerOpts,
 				BackgroundTasks:  bgTasks,
@@ -457,35 +676,136 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				Registry: registry,
 			}, st, svcs, talosEng)
 			if err != nil {
-				_ = st.Close()
+				_ = cleanupEnrichers()
 				return err
 			}
+
+			if configFile != "" || tlsReloader != nil {
+				reloadCtrl = newReloadController(reloadControllerConfig{
+					ConfigFile:          configFile,
+					InitialCfg:          fileCfg,
+					InitialConfigRaw:    fileCfgRaw,
+					InitialWatchedFiles: initialWatchedFiles,
+					BootstrapTokens:     bootstrapTokens,
+					Overrides:           overrides,
+					ActiveExecutorMode:  mode,
+					BootEnabled:         bootEnabled,
+					BootListen:          bootAddr,
+					Store:               st,
+					CELEngine:           celEng,
+					Chain:               chain,
+					Authorizer:          authz,
+					CredHandler:         credHandler,
+					EnricherRouter:      enricherRouter,
+					CleanupEnrichers:    cleanupEnrichers,
+					SubprocLifeCtx:      subprocLifeCtx,
+					SubprocLifeCancel:   cancelSubprocLife,
+					OpsHandler:          svcs.Operations,
+					BootHandler:         srv.BootHandler(),
+					ReconcileUpdates:    reconcileUpdates,
+					TLSReloader:         srv.TLSReloader(),
+					ReloadInterval:      effectiveReloadInterval,
+					Logger:              logger,
+					Registry:            registry,
+				})
+				defer func() { _ = reloadCtrl.Close() }()
+			} else {
+				defer func() { _ = cleanupEnrichers() }()
+			}
+
+			storeOwnedByServer = true
 			return srv.Run(ctx)
 		},
 	}
 
-	cmd.Flags().StringVar(&configFile, "server-config", "", "Path to YAML server configuration file")
+	cmd.Flags().StringVar(&configFile, "server-config", "", "Path to YAML server configuration file (env: SIGILS_SERVER_CONFIG)")
 	cmd.Flags().BoolVar(&bootstrapMode, "bootstrap", false, "Day-0 laptop bootstrap mode (127.0.0.1:9090, local SQLite + PQC key + local bearer token)")
 	cmd.Flags().StringVar(&sqlitePath, "sqlite", filepath.Join(".", "sigils.db"), "Path to SQLite database file")
-	cmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "PostgreSQL DSN (uses PostgreSQL backend when set)")
+	cmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "PostgreSQL DSN (uses PostgreSQL backend when set; env: SIGILS_POSTGRES_DSN)")
 	cmd.Flags().BoolVar(&postgresInsecurePlaintext, "postgres-insecure-plaintext", false, "Explicitly allow plaintext PostgreSQL TCP connections (local test or trusted mesh only)")
-	cmd.Flags().StringVar(&keyFile, "key-file", filepath.Join(".", "sigils.key"), "Path to local ML-KEM-1024 master keyfile")
+	cmd.Flags().StringVar(&keyFile, "key-file", filepath.Join(".", "sigils.key"), "Path to local ML-KEM-1024 master keyfile (env: SIGILS_KEY_FILE)")
 	cmd.Flags().StringVar(&listenAddr, "listen", ":9090", "ConnectRPC control-plane listen address")
-	cmd.Flags().StringVar(&metricsAddr, "metrics-listen", ":9001", "Prometheus metrics listen address")
+	cmd.Flags().StringVar(&metricsAddr, "metrics-listen", ":9001", "Prometheus metrics and Kubernetes probe (/healthz, /readyz) listen address")
 	cmd.Flags().StringVar(&bootHTTPListen, "boot-http-listen", "", "Enable optional Boot HTTP listener at address (e.g. :8888; disabled by default)")
 	cmd.Flags().StringSliceVar(&bootCIDRs, "boot-cidr-allowlist", nil, "Optional CIDR allowlist for Boot HTTP requests")
 	cmd.Flags().BoolVar(&bootAutoDiscover, "boot-auto-discover", false, "Record unknown Boot HTTP callers as discovered machines")
-	cmd.Flags().StringVar(&tlsCert, "tls-cert", "", "Path to TLS certificate PEM")
-	cmd.Flags().StringVar(&tlsKey, "tls-key", "", "Path to TLS private key PEM")
-	cmd.Flags().StringVar(&tlsClientCA, "tls-client-ca", "", "Optional client CA bundle PEM for mTLS")
+	cmd.Flags().StringVar(&tlsCert, "tls-cert", "", "Path to TLS certificate PEM (env: SIGILS_TLS_CERT)")
+	cmd.Flags().StringVar(&tlsKey, "tls-key", "", "Path to TLS private key PEM (env: SIGILS_TLS_KEY)")
+	cmd.Flags().StringVar(&tlsClientCA, "tls-client-ca", "", "Optional client CA bundle PEM for mTLS (env: SIGILS_TLS_CLIENT_CA)")
 	cmd.Flags().BoolVar(&tlsPQCOnly, "tls-pqc-only", false, "Require hybrid/post-quantum TLS 1.3 key exchange")
+	cmd.Flags().BoolVar(&tlsRequireClientCert, "tls-require-client-cert", false, "Require verified mTLS client certificates on TLS listeners")
 	cmd.Flags().BoolVar(&h2cEnabled, "h2c", false, "Allow plaintext HTTP/2 (h2c) behind an internal mesh")
 	cmd.Flags().StringVar(&executorMode, "executor", "local", "Operation executor mode (local | grpc)")
 	cmd.Flags().StringVar(&executorEndpoint, "executor-endpoint", "", "Remote or unix:// ExecutorPluginService endpoint (when --executor=grpc)")
 	cmd.Flags().StringVar(&executorSubject, "executor-subject", "", "Principal subject bound to operations dispatched to the remote executor (required when --executor=grpc)")
 	cmd.Flags().StringVar(&executorIssuer, "executor-issuer", "", "Principal issuer bound to operations dispatched to the remote executor (required when --executor=grpc)")
 	cmd.Flags().DurationVar(&reconcileInterval, "reconcile-interval", 30*time.Second, "Automatic reconciliation controller poll interval")
+	cmd.Flags().DurationVar(&shutdownTimeout, "shutdown-timeout", 25*time.Second, "Maximum time to drain in-flight requests during graceful shutdown")
+	cmd.Flags().DurationVar(&shutdownDelay, "shutdown-delay", 0, "Pre-shutdown drain delay after marking /readyz unready (e.g. 5s in Kubernetes)")
+	cmd.Flags().DurationVar(&reloadInterval, "reload-interval", 30*time.Second, "Fallback poll interval alongside fsnotify for config and TLS hot-reload (0 disables fallback polling)")
 	return cmd
+}
+
+func resolveFlagOrEnv(cmd *cobra.Command, flagName, flagVal, envName string) string {
+	val, _ := resolveFlagOrEnvPinned(cmd, flagName, flagVal, envName)
+	return val
+}
+
+func resolveFlagOrEnvPinned(cmd *cobra.Command, flagName, flagVal, envName string) (string, bool) {
+	if cmd != nil && cmd.Flags().Changed(flagName) {
+		return flagVal, true
+	}
+	if envVal, ok := os.LookupEnv(envName); ok && strings.TrimSpace(envVal) != "" {
+		return strings.TrimSpace(envVal), true
+	}
+	return flagVal, false
+}
+
+func validateLifecycleDurations(lc ServerLifecycleConfigFile) error {
+	if _, err := resolveDurationSetting(false, 0, lc.ShutdownTimeout, "server.shutdown_timeout"); err != nil {
+		return err
+	}
+	if _, err := resolveDurationSetting(false, 0, lc.ShutdownDelay, "server.shutdown_delay"); err != nil {
+		return err
+	}
+	if _, err := resolveDurationSetting(false, 0, lc.ReloadInterval, "server.reload_interval"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func resolveReconcileInterval(flagChanged bool, flagVal time.Duration, yamlVal string) (time.Duration, error) {
+	interval := flagVal
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	if strings.TrimSpace(yamlVal) != "" {
+		parsed, err := time.ParseDuration(strings.TrimSpace(yamlVal))
+		if err != nil {
+			return 0, fmt.Errorf("invalid reconcile.interval %q: %w", yamlVal, err)
+		}
+		if parsed <= 0 {
+			return 0, fmt.Errorf("invalid reconcile.interval %q: duration must be positive", yamlVal)
+		}
+		if !flagChanged {
+			interval = parsed
+		}
+	}
+	return interval, nil
+}
+
+func resolveDurationSetting(flagChanged bool, flagVal time.Duration, yamlVal, fieldName string) (time.Duration, error) {
+	if flagChanged || strings.TrimSpace(yamlVal) == "" {
+		return flagVal, nil
+	}
+	parsed, err := time.ParseDuration(strings.TrimSpace(yamlVal))
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", fieldName, yamlVal, err)
+	}
+	if parsed < 0 {
+		return 0, fmt.Errorf("invalid %s %q: duration must be non-negative", fieldName, yamlVal)
+	}
+	return parsed, nil
 }
 
 func resolveExecutorSettings(fileCfg ServerConfigFile, modeFlagChanged bool, flagMode, flagEndpoint, flagIssuer, flagSubject string) (mode, endpoint, issuer, subject string, err error) {

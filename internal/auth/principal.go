@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/x509"
 	"net/http"
+
+	"github.com/dusto/sigils/internal/store"
 )
 
 // Principal is the normalized authenticated identity produced by any Authenticator (S-0009 R1).
@@ -25,7 +27,17 @@ const (
 	ctxKeyPeerCerts
 	ctxKeyRemoteAddr
 	ctxKeyAuthorizedRoles
+	ctxKeyStaticPolicies
 )
+
+func withStaticPoliciesSnapshot(ctx context.Context, policies []store.ClusterAccessPolicy) context.Context {
+	return context.WithValue(ctx, ctxKeyStaticPolicies, policies)
+}
+
+func staticPoliciesFromContext(ctx context.Context) ([]store.ClusterAccessPolicy, bool) {
+	policies, ok := ctx.Value(ctxKeyStaticPolicies).([]store.ClusterAccessPolicy)
+	return policies, ok
+}
 
 // WithAuthorizedRoles records the subset of a principal's effective roles that matched
 // the active RPC's declared sigils.v1.rpc_auth policy so downstream handler authorization

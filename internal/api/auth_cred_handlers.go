@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
@@ -172,13 +173,13 @@ func (h *AuthHandler) ListAuditEvents(ctx context.Context, req *connect.Request[
 	return connect.NewResponse(resp), nil
 }
 
-// CredentialHandler implements sigilsv1connect.CredentialServiceHandler (S-0002 R4, S-0009 R2).
+// CredentialHandler implements sigilsv1connect.CredentialServiceHandler (S-0002 R4, S-0009 R2, S-0013 R3).
 type CredentialHandler struct {
 	store                 store.Store
 	km                    sigilscrypto.KeyManager
 	signer                sigilscrypto.CertSigner
 	authz                 *auth.Authorizer
-	defaultKubeconfigAuth *store.KubeconfigAuthConfig
+	defaultKubeconfigAuth atomic.Pointer[store.KubeconfigAuthConfig]
 }
 
 // NewCredentialHandler constructs or handles NewCredentialHandler.
@@ -192,13 +193,27 @@ func NewCredentialHandler(
 	if signer == nil {
 		signer = sigilscrypto.NewDefaultCertSigner()
 	}
-	return &CredentialHandler{
-		store:                 s,
-		km:                    km,
-		signer:                signer,
-		authz:                 authz,
-		defaultKubeconfigAuth: defaultKubeconfigAuth,
+	h := &CredentialHandler{
+		store:  s,
+		km:     km,
+		signer: signer,
+		authz:  authz,
 	}
+	h.SetDefaultKubeconfigAuth(defaultKubeconfigAuth)
+	return h
+}
+
+// SetDefaultKubeconfigAuth atomically replaces the server-level default kubeconfig auth config (S-0013 R3).
+func (h *CredentialHandler) SetDefaultKubeconfigAuth(cfg *store.KubeconfigAuthConfig) {
+	if h == nil {
+		return
+	}
+	if cfg == nil {
+		h.defaultKubeconfigAuth.Store(nil)
+		return
+	}
+	cp := *cfg
+	h.defaultKubeconfigAuth.Store(&cp)
 }
 
 // RenderAccessFromAuthorizer adapts auth.Authorizer into a ConfigHandler RenderAccessFunc (S-0008 R3).
@@ -264,7 +279,7 @@ func (h *CredentialHandler) GetKubeconfig(ctx context.Context, req *connect.Requ
 	yamlBytes, err := talos.BuildOIDCKubeconfig(
 		bundle.Certs.K8s.Crt,
 		cluster,
-		h.defaultKubeconfigAuth,
+		h.defaultKubeconfigAuth.Load(),
 		req.Msg.GetContextName(),
 		req.Msg.GetNamespace(),
 	)

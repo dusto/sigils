@@ -44,3 +44,18 @@ panicking on omitted parameters, returning Talos `v1.14+` multi-doc
 #### Scenario: Missing query parameters
 - **WHEN** a client calls `GET /machineconfig` with no lookup parameters
 - **THEN** the server responds with HTTP `400 Bad Request`
+
+### Requirement: Boot HTTP readiness probe and hot-reloadable runtime guards
+When enabled, the Boot HTTP listener SHALL expose `GET /readyz` reflecting server
+readiness (including graceful drain and bounded `Store.Ping`) alongside `GET /healthz`,
+and SHALL support atomic hot-reload of `cidr_allowlist`, `provisioning_token`, and
+`auto_discover` without restarting the listener.
+(Constrained by: `S-0003 R2`, `S-0013 R1`, `S-0013 R3`)
+
+#### Scenario: Live Boot HTTP CIDR and provisioning token rotation
+- **WHEN** `boot_http.cidr_allowlist` and `boot_http.provisioning_token` are updated in `--server-config`
+- **THEN** subsequent `GET /machineconfig` requests immediately enforce the updated allowlist and token without restarting the Boot HTTP listener
+
+#### Scenario: Readiness reflects shutdown drain
+- **WHEN** the server enters graceful shutdown drain
+- **THEN** Boot HTTP `GET /readyz` immediately responds with HTTP `503 Service Unavailable`

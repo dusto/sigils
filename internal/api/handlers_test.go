@@ -1774,3 +1774,187 @@ func TestUpgradeTalosGroupsIdenticallyNamedFailureDomainsAcrossSitesSeparately(t
 		t.Fatalf("unexpected wave labels: %+v and %+v", w0["domain"], w1["domain"])
 	}
 }
+
+type hookCreateOpStore struct {
+	store.Store
+	onCreateOp func()
+}
+
+func (s *hookCreateOpStore) CreateOperation(ctx context.Context, op *store.Operation) error {
+	if err := s.Store.CreateOperation(ctx, op); err != nil {
+		return err
+	}
+	if s.onCreateOp != nil {
+		s.onCreateOp()
+	}
+	return nil
+}
+
+func (s *hookCreateOpStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
+	var created bool
+	err := s.Store.WithTx(ctx, func(tx store.Store) error {
+		return fn(&hookCreateOpTxStore{
+			Store: tx,
+			onCreate: func() {
+				created = true
+			},
+		})
+	})
+	if err == nil && created && s.onCreateOp != nil {
+		s.onCreateOp()
+	}
+	return err
+}
+
+type hookCreateOpTxStore struct {
+	store.Store
+	onCreate func()
+}
+
+func (s *hookCreateOpTxStore) CreateOperation(ctx context.Context, op *store.Operation) error {
+	if err := s.Store.CreateOperation(ctx, op); err != nil {
+		return err
+	}
+	if s.onCreate != nil {
+		s.onCreate()
+	}
+	return nil
+}
+
+func TestOperationsDispatchCapturesExecutorAndIdentityAtomicallyAcrossReload(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		run  func(t *testing.T, ops sigilsv1connect.OperationsServiceClient, clusterID, machineID string) (*sigilsv1.Operation, error)
+	}{
+		{
+			name: "ApplyMachineConfig persists and dispatches to same executor across rotation",
+			run: func(_ *testing.T, ops sigilsv1connect.OperationsServiceClient, _, machineID string) (*sigilsv1.Operation, error) {
+				resp, err := ops.ApplyMachineConfig(ctx, connect.NewRequest(&sigilsv1.ApplyMachineConfigRequest{
+					MachineId: machineID,
+					ApplyMode: "AUTO",
+				}))
+				if err != nil {
+					return nil, err
+				}
+				return resp.Msg.GetOperation(), nil
+			},
+		},
+		{
+			name: "ReconcileCluster dispatch persists and dispatches to same executor across rotation",
+			run: func(_ *testing.T, ops sigilsv1connect.OperationsServiceClient, clusterID, _ string) (*sigilsv1.Operation, error) {
+				resp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+					ClusterId: clusterID,
+					ApplyMode: "AUTO",
+				}))
+				if err != nil {
+					return nil, err
+				}
+				return resp.Msg.GetOperation(), nil
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawStore, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+			if err != nil {
+				t.Fatalf("sqlite.Open: %v", err)
+			}
+			defer func() { _ = rawStore.Close() }()
+
+			km, _ := sigilscrypto.NewEphemeralKeyManager()
+			celEng, _ := inventory.NewCELEngine()
+			exec1 := &spyExecutor{status: "RUNNING"}
+			exec2 := &spyExecutor{status: "RUNNING"}
+
+			wrapped := &hookCreateOpStore{Store: rawStore}
+			svcs := api.NewServices(api.Dependencies{
+				Store:      wrapped,
+				KeyManager: km,
+				CELEngine:  celEng,
+				Executor:   exec1,
+			})
+			svcs.Operations.ConfigureExecutor(exec1, true, "https://issuer-1", "worker-1")
+
+			srv := httptest.NewServer(api.NewMux(svcs))
+			defer srv.Close()
+
+			clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+			machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+			ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+			cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+				Name:              "exec-rot",
+				Endpoint:          "https://exec-rot.internal:6443",
+				TalosVersion:      "v1.14.9",
+				KubernetesVersion: "v1.33.0",
+				WorkerSelector:    map[string]string{"env": "rot"},
+			}))
+			if err != nil {
+				t.Fatalf("CreateCluster: %v", err)
+			}
+			mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+				Name:              "rot-node-1",
+				ManagementAddress: "10.8.0.1",
+				ManualLabels:      map[string]string{"env": "rot"},
+			}))
+			if err != nil {
+				t.Fatalf("CreateMachine: %v", err)
+			}
+
+			// Rotate executor to exec2/worker-2 right after CreateOperation persists the operation
+			// and right before StartOperation is invoked!
+			rotated := false
+			wrapped.onCreateOp = func() {
+				if !rotated {
+					rotated = true
+					svcs.Operations.ConfigureExecutor(exec2, true, "https://issuer-2", "worker-2")
+				}
+			}
+
+			op, err := tc.run(t, ops, cResp.Msg.GetCluster().GetId(), mResp.Msg.GetMachine().GetId())
+			if err != nil {
+				t.Fatalf("dispatch RPC failed: %v", err)
+			}
+			if !rotated {
+				t.Fatalf("expected CreateOperation hook to trigger executor rotation")
+			}
+
+			var prog map[string]any
+			if err := json.Unmarshal([]byte(op.GetProgressJson()), &prog); err != nil {
+				t.Fatalf("unmarshal progress: %v", err)
+			}
+			assigned, _ := prog["assigned_executor"].(map[string]any)
+			if assigned["issuer"] != "https://issuer-1" || assigned["subject"] != "worker-1" {
+				t.Fatalf("expected assigned_executor=issuer-1/worker-1, got %+v", assigned)
+			}
+			if exec1.startCalls.Load() != 1 || exec2.startCalls.Load() != 0 {
+				t.Fatalf("expected operation to dispatch to captured exec1 (1) and NOT rotated exec2 (0); got exec1=%d exec2=%d",
+					exec1.startCalls.Load(), exec2.startCalls.Load())
+			}
+
+			// A subsequent operation MUST pick up the rotated exec2 and worker-2 identity.
+			wrapped.onCreateOp = nil
+			op2, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+				ClusterId: cResp.Msg.GetCluster().GetId(),
+				ApplyMode: "AUTO",
+			}))
+			if err != nil {
+				t.Fatalf("second ReconcileCluster failed: %v", err)
+			}
+			var prog2 map[string]any
+			if err := json.Unmarshal([]byte(op2.Msg.GetOperation().GetProgressJson()), &prog2); err != nil {
+				t.Fatalf("unmarshal progress2: %v", err)
+			}
+			assigned2, _ := prog2["assigned_executor"].(map[string]any)
+			if assigned2["issuer"] != "https://issuer-2" || assigned2["subject"] != "worker-2" {
+				t.Fatalf("expected second op assigned_executor=issuer-2/worker-2, got %+v", assigned2)
+			}
+			if exec2.startCalls.Load() != 1 {
+				t.Fatalf("expected second op to dispatch to exec2, got %d", exec2.startCalls.Load())
+			}
+		})
+	}
+}
