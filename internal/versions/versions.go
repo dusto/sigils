@@ -193,11 +193,11 @@ func (e *CheckError) Code() connect.Code {
 	}
 }
 
-func reject(check Check, reason Reason, format string, args ...any) *CheckError {
+func reject(check Check, reason Reason, format string, args ...any) error {
 	return &CheckError{Check: check, Reason: reason, Message: fmt.Sprintf(format, args...)}
 }
 
-func parseFor(check Check, kind, s string) (semver.Version, *CheckError) {
+func parseFor(check Check, kind, s string) (semver.Version, error) {
 	v, err := Parse(s)
 	if err != nil {
 		return semver.Version{}, reject(check, ReasonInvalidVersion, "invalid %s version: %v", kind, err)
@@ -207,10 +207,8 @@ func parseFor(check Check, kind, s string) (semver.Version, *CheckError) {
 
 // CheckPair reports whether Kubernetes k8s is supported with Talos talos according to the SDK.
 func CheckPair(talos, k8s string) error {
-	if err := checkPair(CheckNamePair, talos, k8s); err != nil {
-		return err
-	}
-	return nil
+	_, err := checkPairDetailed(CheckNamePair, talos, k8s)
+	return err
 }
 
 // pairFailure classifies an SDK pair rejection so upgrade checks can suggest which side to move.
@@ -223,19 +221,16 @@ const (
 	pairOther
 )
 
-func checkPair(check Check, talos, k8s string) *CheckError {
-	_, err := checkPairDetailed(check, talos, k8s)
-	return err
-}
-
-func checkPairDetailed(check Check, talos, k8s string) (pairFailure, *CheckError) {
-	tv, cerr := parseFor(check, "Talos", talos)
-	if cerr != nil {
-		return pairOther, cerr
+// checkPairDetailed is CheckPair plus which side of the Kubernetes range failed, so upgrade
+// checks can say which component to upgrade first.
+func checkPairDetailed(check Check, talos, k8s string) (pairFailure, error) {
+	tv, err := parseFor(check, "Talos", talos)
+	if err != nil {
+		return pairOther, err
 	}
-	kv, cerr := parseFor(check, "Kubernetes", k8s)
-	if cerr != nil {
-		return pairOther, cerr
+	kv, err := parseFor(check, "Kubernetes", k8s)
+	if err != nil {
+		return pairOther, err
 	}
 	tm := MinorOf(tv)
 	if AboveCeiling(tv) {
@@ -272,21 +267,14 @@ func checkPairDetailed(check Check, talos, k8s string) (pairFailure, *CheckError
 // CheckTalosUpgrade reports whether a cluster on Talos current (running Kubernetes clusterK8s)
 // may upgrade or downgrade to Talos target: one minor at a time, any patch within it (S-0014 R2).
 func CheckTalosUpgrade(current, target, clusterK8s string) error {
-	if err := checkTalosUpgrade(current, target, clusterK8s); err != nil {
+	const check = CheckNameTalosUpgrade
+	cur, err := parseFor(check, "current Talos", current)
+	if err != nil {
 		return err
 	}
-	return nil
-}
-
-func checkTalosUpgrade(current, target, clusterK8s string) *CheckError {
-	const check = CheckNameTalosUpgrade
-	cur, cerr := parseFor(check, "current Talos", current)
-	if cerr != nil {
-		return cerr
-	}
-	tgt, cerr := parseFor(check, "target Talos", target)
-	if cerr != nil {
-		return cerr
+	tgt, err := parseFor(check, "target Talos", target)
+	if err != nil {
+		return err
 	}
 	if AboveCeiling(tgt) {
 		tm := MinorOf(tgt)
@@ -325,8 +313,8 @@ func checkTalosUpgrade(current, target, clusterK8s string) *CheckError {
 	if strings.TrimSpace(clusterK8s) == "" {
 		return nil
 	}
-	failure, perr := checkPairDetailed(check, target, clusterK8s)
-	if perr == nil {
+	failure, err := checkPairDetailed(check, target, clusterK8s)
+	if err == nil {
 		return nil
 	}
 	if failure == pairK8sTooOld {
@@ -335,27 +323,20 @@ func checkTalosUpgrade(current, target, clusterK8s string) *CheckError {
 			"cluster Kubernetes %s is too old for Talos v%s (supports Kubernetes %s); upgrade Kubernetes to %s or newer first",
 			clusterK8s, tgt, rng, rng.Min)
 	}
-	return perr
+	return err
 }
 
 // CheckKubernetesUpgrade reports whether a cluster on Talos clusterTalos may move Kubernetes
 // from current to target (S-0014 R2).
 func CheckKubernetesUpgrade(clusterTalos, current, target string) error {
-	if err := checkKubernetesUpgrade(clusterTalos, current, target); err != nil {
+	const check = CheckNameK8sUpgrade
+	cur, err := parseFor(check, "current Kubernetes", current)
+	if err != nil {
 		return err
 	}
-	return nil
-}
-
-func checkKubernetesUpgrade(clusterTalos, current, target string) *CheckError {
-	const check = CheckNameK8sUpgrade
-	cur, cerr := parseFor(check, "current Kubernetes", current)
-	if cerr != nil {
-		return cerr
-	}
-	tgt, cerr := parseFor(check, "target Kubernetes", target)
-	if cerr != nil {
-		return cerr
+	tgt, err := parseFor(check, "target Kubernetes", target)
+	if err != nil {
+		return err
 	}
 	curM, tgtM := MinorOf(cur), MinorOf(tgt)
 	if cur.Major != tgt.Major {
@@ -370,8 +351,8 @@ func checkKubernetesUpgrade(clusterTalos, current, target string) *CheckError {
 			"Kubernetes upgrades must not skip minor versions: %s → %s; upgrade to the newest v%d.%d patch first",
 			curM, tgtM, cur.Major, cur.Minor+1)
 	}
-	failure, perr := checkPairDetailed(check, clusterTalos, target)
-	if perr == nil {
+	failure, err := checkPairDetailed(check, clusterTalos, target)
+	if err == nil {
 		return nil
 	}
 	if failure == pairK8sTooNew {
@@ -381,5 +362,5 @@ func checkKubernetesUpgrade(clusterTalos, current, target string) *CheckError {
 			"Kubernetes v%s is too new for cluster Talos %s (supports Kubernetes %s); upgrade Talos first",
 			tgt, clusterTalos, rng)
 	}
-	return perr
+	return err
 }
