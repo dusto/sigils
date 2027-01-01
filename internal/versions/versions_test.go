@@ -162,7 +162,7 @@ func TestCheckPair(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assertRejection(t, CheckPair(tt.talos, tt.k8s), CheckNamePair, tt.want)
+			assertRejection(t, CheckPair(CheckNamePair, tt.talos, tt.k8s), CheckNamePair, tt.want)
 		})
 	}
 }
@@ -280,12 +280,12 @@ func TestCheckerRecordsRejections(t *testing.T) {
 	}{
 		{
 			name:  "accepted pair records nothing",
-			run:   func(c *Checker) error { return c.CheckPair("v1.14.9", "v1.37.1") },
+			run:   func(c *Checker) error { return c.CheckPair(CheckNamePair, "v1.14.9", "v1.37.1") },
 			check: CheckNamePair, reason: ReasonK8sOutOfRange, delta: 0,
 		},
 		{
 			name:  "pair out of range",
-			run:   func(c *Checker) error { return c.CheckPair("v1.14.9", "v1.31.0") },
+			run:   func(c *Checker) error { return c.CheckPair(CheckNamePair, "v1.14.9", "v1.31.0") },
 			check: CheckNamePair, reason: ReasonK8sOutOfRange, delta: 1,
 		},
 		{
@@ -335,11 +335,11 @@ sigils_version_sdk_ceiling_info{sdk_version=%q,talos_minor=%q} 1
 
 func TestNilCheckerIsUsable(t *testing.T) {
 	var c *Checker
-	if err := c.CheckPair("v1.14.9", "v1.37.1"); err != nil {
+	if err := c.CheckPair(CheckNamePair, "v1.14.9", "v1.37.1"); err != nil {
 		t.Fatalf("nil checker rejected a supported pair: %v", err)
 	}
 	var ce *CheckError
-	if err := c.CheckPair("v1.14.9", "v1.20.0"); !errors.As(err, &ce) || ce.Reason != ReasonK8sOutOfRange {
+	if err := c.CheckPair(CheckNamePair, "v1.14.9", "v1.20.0"); !errors.As(err, &ce) || ce.Reason != ReasonK8sOutOfRange {
 		t.Fatalf("nil checker returned %v, want k8s_out_of_range", err)
 	}
 }
@@ -350,11 +350,11 @@ func TestCheckErrorWrapsCause(t *testing.T) {
 		err       error
 		wantCause bool
 	}{
-		{name: "unparsable version keeps the parse error", err: CheckPair("v1.14", "v1.37.1"), wantCause: true},
-		{name: "k8s out of range keeps the SDK error", err: CheckPair("v1.14.9", "v1.31.0"), wantCause: true},
+		{name: "unparsable version keeps the parse error", err: CheckPair(CheckNamePair, "v1.14", "v1.37.1"), wantCause: true},
+		{name: "k8s out of range keeps the SDK error", err: CheckPair(CheckNamePair, "v1.14.9", "v1.31.0"), wantCause: true},
 		{name: "upgrade other first keeps the SDK error", err: CheckTalosUpgrade("v1.13.5", "v1.14.9", "v1.31.4"), wantCause: true},
 		{name: "minor skip is a policy rejection without a cause", err: CheckTalosUpgrade("v1.12.4", "v1.14.9", "v1.34.0")},
-		{name: "above ceiling has no cause", err: CheckPair("v1.15.0", "v1.37.1")},
+		{name: "above ceiling has no cause", err: CheckPair(CheckNamePair, "v1.15.0", "v1.37.1")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

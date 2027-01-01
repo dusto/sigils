@@ -72,7 +72,9 @@ func (c *Checker) Observe(err error) error {
 }
 
 // CheckPair runs CheckPair and records any rejection.
-func (c *Checker) CheckPair(talos, k8s string) error { return c.Observe(CheckPair(talos, k8s)) }
+func (c *Checker) CheckPair(check Check, talos, k8s string) error {
+	return c.Observe(CheckPair(check, talos, k8s))
+}
 
 // CheckTalosUpgrade runs CheckTalosUpgrade and records any rejection.
 func (c *Checker) CheckTalosUpgrade(current, target, clusterK8s string) error {

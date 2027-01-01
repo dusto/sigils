@@ -182,7 +182,19 @@ type CheckError struct {
 	Message string
 	// Err is the underlying cause (e.g. a semver parse error or the SDK's rejection), if any.
 	Err error
+
+	// k8sSide records which end of the supported Kubernetes range a k8s_out_of_range pair
+	// rejection fell off, so the upgrade checks can say which component to upgrade first.
+	k8sSide k8sSide
 }
+
+type k8sSide int
+
+const (
+	k8sInRange k8sSide = iota
+	k8sTooOld
+	k8sTooNew
+)
 
 func (e *CheckError) Error() string {
 	if e.Err == nil {
@@ -222,62 +234,56 @@ func parseFor(check Check, kind, s string) (semver.Version, error) {
 }
 
 // CheckPair reports whether Kubernetes k8s is supported with Talos talos according to the SDK.
-func CheckPair(talos, k8s string) error {
-	_, err := checkPairDetailed(CheckNamePair, talos, k8s)
-	return err
-}
-
-// pairFailure classifies an SDK pair rejection so upgrade checks can suggest which side to move.
-type pairFailure int
-
-const (
-	pairOK pairFailure = iota
-	pairK8sTooOld
-	pairK8sTooNew
-	pairOther
-)
-
-// checkPairDetailed is CheckPair plus which side of the Kubernetes range failed, so upgrade
-// checks can say which component to upgrade first.
-func checkPairDetailed(check Check, talos, k8s string) (pairFailure, error) {
+// check names the caller's check in the returned *CheckError (usually CheckNamePair).
+func CheckPair(check Check, talos, k8s string) error {
 	tv, err := parseFor(check, "Talos", talos)
 	if err != nil {
-		return pairOther, err
+		return err
 	}
 	kv, err := parseFor(check, "Kubernetes", k8s)
 	if err != nil {
-		return pairOther, err
+		return err
 	}
 	tm := MinorOf(tv)
 	if AboveCeiling(tv) {
-		return pairOther, reject(check, ReasonAboveCeiling,
+		return reject(check, ReasonAboveCeiling,
 			"Talos %s requires a Sigils release built with Talos SDK ≥ %s (this build uses %s)", tm, tm, SDKVersion())
 	}
 	rng, ok := SupportedRange(tm)
 	if !ok {
 		minors := SupportedTalosMinors()
-		return pairOther, reject(check, ReasonInvalidVersion,
+		return reject(check, ReasonInvalidVersion,
 			"Talos %s is not supported by Talos SDK %s (supported Talos minors: %s–%s)",
 			tm, SDKVersion(), minors[0], minors[len(minors)-1])
 	}
 	sdkT, err := sdkTalos(tv)
 	if err != nil {
-		return pairOther, rejectCause(check, ReasonInvalidVersion, err, "invalid Talos version %q", talos)
+		return rejectCause(check, ReasonInvalidVersion, err, "invalid Talos version %q", talos)
 	}
 	sdkK, err := compatibility.ParseKubernetesVersion(kv.String())
 	if err != nil {
-		return pairOther, rejectCause(check, ReasonInvalidVersion, err, "invalid Kubernetes version %q", k8s)
+		return rejectCause(check, ReasonInvalidVersion, err, "invalid Kubernetes version %q", k8s)
 	}
 	if err := sdkK.SupportedWith(sdkT); err != nil {
-		failure := pairK8sTooNew
+		side := k8sTooNew
 		if MinorOf(kv).Less(rng.Min) {
-			failure = pairK8sTooOld
+			side = k8sTooOld
 		}
-		return failure, rejectCause(check, ReasonK8sOutOfRange, err,
-			"Kubernetes v%s is not supported with Talos v%s: Talos %s supports Kubernetes %s",
-			kv, tv, tm, rng)
+		return &CheckError{
+			Check: check, Reason: ReasonK8sOutOfRange, Err: err, k8sSide: side,
+			Message: fmt.Sprintf("Kubernetes v%s is not supported with Talos v%s: Talos %s supports Kubernetes %s", kv, tv, tm, rng),
+		}
 	}
-	return pairOK, nil
+	return nil
+}
+
+// k8sSideOf returns which end of the Kubernetes range a CheckPair rejection fell off.
+func k8sSideOf(err error) k8sSide {
+	var ce *CheckError
+	if errors.As(err, &ce) {
+		return ce.k8sSide
+	}
+	return k8sInRange
 }
 
 // CheckTalosUpgrade reports whether a cluster on Talos current (running Kubernetes clusterK8s)
@@ -329,11 +335,11 @@ func CheckTalosUpgrade(current, target, clusterK8s string) error {
 	if strings.TrimSpace(clusterK8s) == "" {
 		return nil
 	}
-	failure, err := checkPairDetailed(check, target, clusterK8s)
+	err = CheckPair(check, target, clusterK8s)
 	if err == nil {
 		return nil
 	}
-	if failure == pairK8sTooOld {
+	if k8sSideOf(err) == k8sTooOld {
 		rng, _ := SupportedRange(tgtM)
 		return rejectCause(check, ReasonUpgradeOtherFirst, errors.Unwrap(err),
 			"cluster Kubernetes %s is too old for Talos v%s (supports Kubernetes %s); upgrade Kubernetes to %s or newer first",
@@ -367,11 +373,11 @@ func CheckKubernetesUpgrade(clusterTalos, current, target string) error {
 			"Kubernetes upgrades must not skip minor versions: %s → %s; upgrade to the newest v%d.%d patch first",
 			curM, tgtM, cur.Major, cur.Minor+1)
 	}
-	failure, err := checkPairDetailed(check, clusterTalos, target)
+	err = CheckPair(check, clusterTalos, target)
 	if err == nil {
 		return nil
 	}
-	if failure == pairK8sTooNew {
+	if k8sSideOf(err) == k8sTooNew {
 		tv, _ := Parse(clusterTalos)
 		rng, _ := SupportedRange(MinorOf(tv))
 		return rejectCause(check, ReasonUpgradeOtherFirst, errors.Unwrap(err),
