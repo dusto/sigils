@@ -64,7 +64,7 @@ cmd                        `sigils versions …`, server wiring, `versions:` con
 
 `talos_release_artifacts(talos_version, kind ∈ {extension, overlay}, name, ref, digest, description)` is filled by
 sync from `/version/{v}/extensions/official` and `/version/{v}/overlays/official` for supported releases that have
-no artifacts yet (releases are immutable, so each is fetched once; at most 20 per run). `GetTalosRelease` returns
+no artifacts yet (releases are immutable, so each is fetched once; at most 20 upstream fetches per run; the mirror document is already in memory, so its entries are not budgeted). `GetTalosRelease` returns
 them so operators can check which extensions and overlays a target release offers before editing the
 `SchematicRule` that selects the schematic; `SchematicRule` resolution itself is unchanged.
 

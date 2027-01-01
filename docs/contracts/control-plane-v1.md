@@ -45,7 +45,7 @@
 ### `ClusterService`
 - `CreateCluster`, `ImportCluster`, `GetCluster`, `ListClusters`, `UpdateCluster`, `DeleteCluster` (clusters may define `kubeconfig_auth` options — OIDC / `exec` plugin command, args, env, scopes, server URL override, and default namespace — overriding server-level defaults)
 - `CreateCluster` / `ImportCluster`: omitted `talos_version` / `kubernetes_version` resolve from the global default (or the newest known release compatible with the one given); the resulting pair, and any pair produced by `UpdateCluster`, must pass the SDK compatibility check before anything is persisted. Versions are stored as `vMAJOR.MINOR.PATCH` (`S-0014 R1`, `S-0014 R3`, `S-0014 R4`)
-- `UpdateCluster` enforces upgrade paths for version edits when machines are assigned, including edits to both components in one request (`S-0014 R2`).
+- `UpdateCluster` enforces upgrade paths for version edits when machines are assigned, including edits to both components in one request, and rejects version edits with `FailedPrecondition` while an `UPGRADE_TALOS` or `UPGRADE_KUBERNETES` operation on the cluster is in progress (`S-0014 R1`, `S-0014 R2`).
 - `ListClusterMachines`, `PreviewSelectorMatches`
 - Selector changes re-evaluate affected machines transactionally and fail with `CodeFailedPrecondition` on overlap or unforced locked/IaC eviction (`S-0005 R2`, `S-0005 R3`)
 
@@ -86,7 +86,7 @@
 - `ReconcileCluster`
 - `DecommissionMachine` (idempotent drain + etcd leave + Talos reset)
 - `MoveMachine` (guarded by `cluster_locked` / `managed_by` unless `force=true` — `S-0005 R3`)
-- `UpgradeTalos`, `UpgradeKubernetes` (Phase 5 failure-domain-aware rolling upgrades); targets are checked before any wave is planned: one minor at a time, no Kubernetes minor downgrade, SDK upgrade path, and the other component's compatibility ("upgrade Talos/Kubernetes first") (`S-0014 R1`, `S-0014 R2`)
+- `UpgradeTalos`, `UpgradeKubernetes` (Phase 5 failure-domain-aware rolling upgrades); targets are checked before any wave is planned: one minor at a time, no Kubernetes minor downgrade, SDK upgrade path, and the other component's compatibility ("upgrade Talos/Kubernetes first"). On success the cluster version advances only if the resulting pair still passes the SDK check against the cluster's current other component; otherwise progress records `version_rejected` and the version is left unchanged (`S-0014 R1`, `S-0014 R2`)
 - `ReportOperationProgress` (callback RPC for remote/Temporal executors to update step state, `applied_config_hash`, `observed_talos_version`, `observed_k8s_version`, `observed_schematic_id`)
 - `GetOperation`, `ListOperations`, `WatchOperation` (server-streaming progress events)
 
@@ -96,7 +96,7 @@
 - `GetDefaultVersions` *(any authenticated)*, `SetDefaultVersions(mode, talos_version, kubernetes_version)` *(admin, audited)*: `LATEST` follows the newest supported pair; `PINNED` stores a checked pair that is re-checked on every use
 - `AddRelease(kind, version, released_at)` *(admin, audited)*: records a release manually; cannot make an SDK-unsupported release usable
 - `SyncVersions(dry_run)` *(admin, audited)*: runs upstream sync now; per-source results are returned (`skipped` when another replica holds the sync lock)
-- `GetSyncStatus` *(admin, operator, viewer)*: last run and last success per source, whether scheduled sync is enabled, and the next run
+- `GetSyncStatus` *(admin, operator, viewer)*: last run and last success per source, whether scheduled sync is enabled, the next run, and `mirror_url` without userinfo, query, or fragment
 - `GetTalosRelease(version)` *(any authenticated)*: one Talos release with its Image Factory extensions and overlays
 
 ## Standard Error Mapping

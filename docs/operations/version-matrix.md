@@ -49,6 +49,11 @@ cluster that is far behind alternates:
 Talos v1.12 / K8s v1.34  →  Talos v1.13  →  K8s v1.35 → K8s v1.36  →  Talos v1.14  →  K8s v1.37
 ```
 
+Version edits through `UpdateCluster` are refused with `FailedPrecondition` while an upgrade operation on
+the cluster is running. If the other component still changes during an upgrade (for example two upgrades
+run concurrently), the finished upgrade does not advance the cluster version when the resulting pair is
+unsupported; its operation progress shows `version_rejected`.
+
 Dry-run any step before starting it:
 
 ```sh
@@ -91,7 +96,9 @@ versions:
 
 Changes to `versions:` need a restart (hot-reload validates them and logs a warning). Upstream requests
 use TLS 1.3 with hybrid PQC key exchange (`S-0002 R1`). Plain HTTP requires `--bootstrap` and the
-literal address `127.0.0.1`. Registry pagination must stay on the same origin.
+literal address `127.0.0.1`. Registry pagination must stay on the same origin. URLs may carry
+credentials or a signed query string; `sync status`, recorded run errors, and logs show them only as
+`scheme://host/path` (a query appears as `?<redacted>`).
 
 ```sh
 sigils versions sync --dry-run   # what would be added
@@ -113,7 +120,8 @@ sigils versions sync status      # last run per source, last success, next sched
 
 ### Air-gapped mirror document
 
-`mirror_url` points at one JSON document:
+`mirror_url` points at one JSON document. Entries in `talos_artifacts` are optional; a release without
+one is simply skipped, and the 20-per-run Image Factory fetch budget does not apply to the mirror:
 
 ```json
 {
