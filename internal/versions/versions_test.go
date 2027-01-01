@@ -179,11 +179,13 @@ func TestCheckTalosUpgrade(t *testing.T) {
 		{name: "patch downgrade", current: "v1.14.9", target: "v1.14.2", clusterK8s: "v1.35.0"},
 		{name: "same version", current: "v1.14.9", target: "v1.14.9", clusterK8s: "v1.35.0"},
 		{name: "one minor up", current: "v1.13.5", target: "v1.14.9", clusterK8s: "v1.36.2"},
+		{name: "oldest patch to newest patch of the next minor", current: "v1.13.0", target: "v1.14.9", clusterK8s: "v1.35.0"},
 		{name: "one minor down", current: "v1.14.9", target: "v1.13.5", clusterK8s: "v1.35.0"},
 		{name: "no cluster k8s skips pair check", current: "v1.13.5", target: "v1.14.9"},
 		{
-			name: "minor skip allowed by SDK is still rejected", current: "v1.12.4", target: "v1.14.9", clusterK8s: "v1.34.0",
-			want: &wantRejection{ReasonMinorSkip, connect.CodeInvalidArgument, "upgrade to v1.13 first"},
+			// Talos 1.14 still works alongside 1.12 nodes (SDK host bound), but that is not an upgrade path.
+			name: "minor skip rejected despite SDK host compatibility", current: "v1.12.4", target: "v1.14.9", clusterK8s: "v1.34.0",
+			want: &wantRejection{ReasonMinorSkip, connect.CodeInvalidArgument, "upgrade to the newest v1.13 patch first"},
 		},
 		{
 			name: "two minors down", current: "v1.14.9", target: "v1.12.4", clusterK8s: "v1.34.0",
@@ -234,7 +236,7 @@ func TestCheckKubernetesUpgrade(t *testing.T) {
 		{name: "one minor up", clusterTalos: "v1.14.9", current: "v1.36.2", target: "v1.37.1"},
 		{
 			name: "minor skip", clusterTalos: "v1.14.9", current: "v1.34.0", target: "v1.36.0",
-			want: &wantRejection{ReasonMinorSkip, connect.CodeInvalidArgument, "upgrade to v1.35 first"},
+			want: &wantRejection{ReasonMinorSkip, connect.CodeInvalidArgument, "upgrade to the newest v1.35 patch first"},
 		},
 		{
 			name: "minor downgrade", clusterTalos: "v1.14.9", current: "v1.36.0", target: "v1.35.9",

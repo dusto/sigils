@@ -270,7 +270,7 @@ func checkPairDetailed(check Check, talos, k8s string) (pairFailure, *CheckError
 }
 
 // CheckTalosUpgrade reports whether a cluster on Talos current (running Kubernetes clusterK8s)
-// may upgrade or downgrade to Talos target (S-0014 R2).
+// may upgrade or downgrade to Talos target: one minor at a time, any patch within it (S-0014 R2).
 func CheckTalosUpgrade(current, target, clusterK8s string) error {
 	if err := checkTalosUpgrade(current, target, clusterK8s); err != nil {
 		return err
@@ -300,7 +300,7 @@ func checkTalosUpgrade(current, target, clusterK8s string) *CheckError {
 	switch diff := int64(tgt.Minor) - int64(cur.Minor); {
 	case diff > 1:
 		return reject(check, ReasonMinorSkip,
-			"Talos upgrades must not skip minor versions: %s → %s; upgrade to v%d.%d first",
+			"Talos upgrades must not skip minor versions: %s → %s; upgrade to the newest v%d.%d patch first",
 			curM, tgtM, cur.Major, cur.Minor+1)
 	case diff < -1:
 		return reject(check, ReasonDowngrade,
@@ -314,6 +314,11 @@ func checkTalosUpgrade(current, target, clusterK8s string) *CheckError {
 	if err != nil {
 		return reject(check, ReasonInvalidVersion, "invalid current Talos version %q: %v", current, err)
 	}
+	// The one-minor rule above is the upgrade path; any patch of the target minor is allowed, so
+	// v1.13.0 → v1.14.9 is one step. UpgradeableFrom is only an extra guard (denied host versions,
+	// downgrade bounds): its MinimumHostUpgradeVersion (e.g. 1.12 for Talos 1.14) describes which
+	// older nodes still work alongside the target during a rolling upgrade, not a path that may
+	// skip a minor (S-0014 R2).
 	if err := sdkTgt.UpgradeableFrom(sdkCur); err != nil {
 		return reject(check, ReasonSDKUpgradePath, "Talos SDK rejects v%s → v%s: %v", cur, tgt, err)
 	}
@@ -362,7 +367,7 @@ func checkKubernetesUpgrade(clusterTalos, current, target string) *CheckError {
 			"Kubernetes cannot be downgraded across minor versions: %s → %s", curM, tgtM)
 	case diff > 1:
 		return reject(check, ReasonMinorSkip,
-			"Kubernetes upgrades must not skip minor versions: %s → %s; upgrade to v%d.%d first",
+			"Kubernetes upgrades must not skip minor versions: %s → %s; upgrade to the newest v%d.%d patch first",
 			curM, tgtM, cur.Major, cur.Minor+1)
 	}
 	failure, perr := checkPairDetailed(check, clusterTalos, target)
