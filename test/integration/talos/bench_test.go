@@ -180,3 +180,35 @@ func TestBenchFileWriteFailuresAreReported(t *testing.T) {
 		t.Fatalf("bench file = %q, want %q", got, want)
 	}
 }
+
+func TestRecordBenchResultReportsFailedWrite(t *testing.T) {
+	if _, err := os.Stat("/dev/full"); err != nil {
+		t.Skip("/dev/full unavailable")
+	}
+	res := &BenchResult{Test: "t", Passed: true}
+	raw, writeErr, err := recordBenchResult(res, "/dev/full")
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if writeErr == nil {
+		t.Fatal("writing to /dev/full succeeded, want ENOSPC")
+	}
+	var got BenchResult
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal logged result: %v (%s)", err, raw)
+	}
+	if got.Passed || got.WriteError == "" {
+		t.Fatalf("logged result after failed write = passed:%v write_error:%q, want passed:false with write_error", got.Passed, got.WriteError)
+	}
+
+	ok := filepath.Join(t.TempDir(), "bench.jsonl")
+	res = &BenchResult{Test: "t", Passed: true}
+	raw, writeErr, err = recordBenchResult(res, ok)
+	if err != nil || writeErr != nil {
+		t.Fatalf("recordBenchResult: err=%v writeErr=%v", err, writeErr)
+	}
+	got = BenchResult{}
+	if err := json.Unmarshal(raw, &got); err != nil || !got.Passed || got.WriteError != "" {
+		t.Fatalf("logged result after successful write = %s (err=%v), want passed:true without write_error", raw, err)
+	}
+}

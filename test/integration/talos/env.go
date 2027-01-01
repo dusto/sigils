@@ -94,8 +94,10 @@ func NewEnv(t testing.TB, cfg Config) *Env {
 		t.Fatalf("create network: %v", err)
 	}
 	t.Logf("live Talos run %s: runtime=%s rootless=%v network-mode=%s image=%s", e.RunID, rt.Bin, rt.Rootless, e.Mode, cfg.Image)
-	e.startBench()
+	// Register cleanup before startBench: its SIGILS_IT_BENCH_FILE preflight can Fatalf, and the
+	// per-run network created above must still be swept.
 	t.Cleanup(e.cleanup)
+	e.startBench()
 	return e
 }
 

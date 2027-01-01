@@ -42,6 +42,9 @@ type BenchResult struct {
 	DiskMiB        float64            `json:"disk_mib,omitempty"`
 	DiskNote       string             `json:"disk_note,omitempty"`
 	Phases         map[string]float64 `json:"phases_seconds,omitempty"`
+	// WriteError records a failure to append this result to SIGILS_IT_BENCH_FILE; the run then
+	// fails, so Passed is false on the logged result.
+	WriteError string `json:"write_error,omitempty"`
 }
 
 type benchSampler struct {
@@ -203,7 +206,7 @@ func (e *Env) finishBench(ctx context.Context) {
 	}
 
 	path := benchFilePath()
-	raw, err := json.Marshal(res)
+	raw, writeErr, err := recordBenchResult(&res, path)
 	if err != nil {
 		if path != "" {
 			e.T.Errorf("bench: marshal result for requested SIGILS_IT_BENCH_FILE %s: %v", path, err)
@@ -212,14 +215,28 @@ func (e *Env) finishBench(ctx context.Context) {
 		}
 		return
 	}
-	e.T.Logf("SIGILS_IT_BENCH %s", raw)
-	if path != "" {
-		// An explicitly requested results file is an artifact of the run: failing to produce it
-		// fails the test rather than silently dropping the measurement.
-		if err := appendBenchLine(path, raw); err != nil {
-			e.T.Errorf("bench: %v", err)
-		}
+	// An explicitly requested results file is an artifact of the run: failing to produce it fails
+	// the test rather than silently dropping the measurement.
+	if writeErr != nil {
+		e.T.Errorf("bench: %v", writeErr)
 	}
+	e.T.Logf("SIGILS_IT_BENCH %s", raw)
+}
+
+// recordBenchResult appends res to path (when set) and returns the JSON to log. When the append
+// fails, the returned JSON reports passed=false with write_error set, matching the failed test.
+func recordBenchResult(res *BenchResult, path string) (raw []byte, writeErr, err error) {
+	raw, err = json.Marshal(res)
+	if err != nil || path == "" {
+		return raw, nil, err
+	}
+	if writeErr = appendBenchLine(path, raw); writeErr == nil {
+		return raw, nil, nil
+	}
+	res.Passed = false
+	res.WriteError = writeErr.Error()
+	raw, err = json.Marshal(res)
+	return raw, writeErr, err
 }
 
 // benchFilePath returns the operator-requested SIGILS_IT_BENCH_FILE, or "" when unset.
