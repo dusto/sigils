@@ -32,6 +32,8 @@ import (
 	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
+	"github.com/dusto/sigils/internal/versions"
+	"github.com/dusto/sigils/internal/versions/catalog"
 )
 
 // EnricherConfig configures a single enricher in the server's ordered enrichment chain (S-0008 R1, R2).
@@ -485,6 +487,19 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 					_ = st.Close()
 				}
 			}()
+
+			// Seed the release inventory and default version policy (S-0014); support itself is
+			// always computed from the compiled Talos SDK.
+			seedRes, err := catalog.Seed(ctx, st, logger)
+			if err != nil {
+				return fmt.Errorf("seed version inventory: %w", err)
+			}
+			logger.Info("version inventory seeded",
+				"talos_added", seedRes.TalosAdded,
+				"kubernetes_added", seedRes.KubernetesAdded,
+				"defaults_initialized", seedRes.DefaultsInitialized,
+				"sdk_version", versions.SDKVersion(),
+				"talos_ceiling", versions.Ceiling().String())
 
 			km, err := sigilscrypto.LoadOrCreateKeyFile(keyFile)
 			if err != nil {

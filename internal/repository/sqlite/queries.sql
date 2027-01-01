@@ -287,3 +287,95 @@ WHERE (CAST(sqlc.arg(action) AS TEXT) = '' OR action = CAST(sqlc.arg(action) AS 
   AND (CAST(sqlc.arg(outcome) AS TEXT) = '' OR outcome = CAST(sqlc.arg(outcome) AS TEXT))
 ORDER BY timestamp DESC
 LIMIT sqlc.arg(limit_count);
+
+-- Version inventory, defaults, and sync runs (S-0014)
+
+-- name: InsertTalosRelease :execrows
+INSERT INTO talos_releases (version, minor, source, released_at, discovered_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(version) DO NOTHING;
+
+-- name: FillTalosReleaseReleasedAt :exec
+UPDATE talos_releases SET released_at = ? WHERE version = ? AND released_at IS NULL;
+
+-- name: GetTalosRelease :one
+SELECT * FROM talos_releases WHERE version = ?;
+
+-- name: ListTalosReleases :many
+SELECT * FROM talos_releases ORDER BY version;
+
+-- name: InsertKubernetesRelease :execrows
+INSERT INTO kubernetes_releases (version, minor, source, released_at, discovered_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(version) DO NOTHING;
+
+-- name: FillKubernetesReleaseReleasedAt :exec
+UPDATE kubernetes_releases SET released_at = ? WHERE version = ? AND released_at IS NULL;
+
+-- name: GetKubernetesRelease :one
+SELECT * FROM kubernetes_releases WHERE version = ?;
+
+-- name: ListKubernetesReleases :many
+SELECT * FROM kubernetes_releases ORDER BY version;
+
+-- name: DeleteTalosReleaseArtifacts :exec
+DELETE FROM talos_release_artifacts WHERE talos_version = ?;
+
+-- name: InsertTalosReleaseArtifact :exec
+INSERT INTO talos_release_artifacts (talos_version, kind, name, ref, digest, description)
+VALUES (?, ?, ?, ?, ?, ?);
+
+-- name: ListTalosReleaseArtifacts :many
+SELECT * FROM talos_release_artifacts WHERE talos_version = ? ORDER BY kind, name;
+
+-- name: ListTalosVersionsWithArtifacts :many
+SELECT DISTINCT talos_version FROM talos_release_artifacts ORDER BY talos_version;
+
+-- name: GetVersionDefaults :one
+SELECT * FROM version_defaults WHERE id = 1;
+
+-- name: UpsertVersionDefaults :exec
+INSERT INTO version_defaults (id, mode, talos_version, kubernetes_version, updated_by, updated_at)
+VALUES (1, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    mode = excluded.mode,
+    talos_version = excluded.talos_version,
+    kubernetes_version = excluded.kubernetes_version,
+    updated_by = excluded.updated_by,
+    updated_at = excluded.updated_at;
+
+-- name: InsertVersionDefaultsIfAbsent :execrows
+INSERT INTO version_defaults (id, mode, talos_version, kubernetes_version, updated_by, updated_at)
+VALUES (1, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO NOTHING;
+
+-- name: InsertVersionSyncRun :exec
+INSERT INTO version_sync_runs (
+    id, source, trigger_kind, started_at, finished_at, result, error, added_count, above_ceiling_count
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: ListVersionSyncRuns :many
+SELECT * FROM version_sync_runs
+WHERE (CAST(sqlc.arg(source) AS TEXT) = '' OR source = CAST(sqlc.arg(source) AS TEXT))
+ORDER BY started_at DESC, id DESC
+LIMIT sqlc.arg(limit_count);
+
+-- name: ListLatestVersionSyncRuns :many
+SELECT r.* FROM version_sync_runs r
+WHERE (CAST(sqlc.arg(result) AS TEXT) = '' OR r.result = CAST(sqlc.arg(result) AS TEXT))
+  AND r.started_at = (
+    SELECT MAX(x.started_at) FROM version_sync_runs x
+    WHERE x.source = r.source
+      AND (CAST(sqlc.arg(result) AS TEXT) = '' OR x.result = CAST(sqlc.arg(result) AS TEXT))
+  )
+ORDER BY r.source;
+
+-- name: PruneVersionSyncRuns :execrows
+DELETE FROM version_sync_runs
+WHERE version_sync_runs.source = sqlc.arg(source)
+  AND version_sync_runs.id NOT IN (
+    SELECT k.id FROM version_sync_runs k
+    WHERE k.source = sqlc.arg(source)
+    ORDER BY k.started_at DESC, k.id DESC
+    LIMIT sqlc.arg(keep_count)
+  );

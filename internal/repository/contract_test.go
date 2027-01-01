@@ -454,6 +454,8 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) store.Store
 			t.Fatalf("post-race invariant broken: %v", err)
 		}
 	})
+
+	runVersionInventoryContract(t, newStore)
 }
 
 func TestSQLiteStoreContract(t *testing.T) {
@@ -496,7 +498,7 @@ func TestPostgresStoreContract(t *testing.T) {
 		if err != nil {
 			t.Fatalf("postgres.Open: %v", err)
 		}
-		if _, err := s.Pool().Exec(ctx, `TRUNCATE TABLE audit_events, operations, cluster_access_policies, service_tokens, patch_bindings, patches, schematic_rules, label_rules, machine_topology_links, machine_identifiers, machines, machine_pools, clusters, topology_nodes CASCADE`); err != nil {
+		if _, err := s.Pool().Exec(ctx, `TRUNCATE TABLE version_sync_runs, version_defaults, talos_release_artifacts, talos_releases, kubernetes_releases, audit_events, operations, cluster_access_policies, service_tokens, patch_bindings, patches, schematic_rules, label_rules, machine_topology_links, machine_identifiers, machines, machine_pools, clusters, topology_nodes CASCADE`); err != nil {
 			_ = s.Close()
 			t.Fatalf("truncate postgres test tables: %v", err)
 		}

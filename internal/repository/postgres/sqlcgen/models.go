@@ -61,6 +61,14 @@ type ClusterAccessPolicy struct {
 	UpdatedAt             pgtype.Timestamptz
 }
 
+type KubernetesRelease struct {
+	Version      string
+	Minor        string
+	Source       string
+	ReleasedAt   pgtype.Timestamptz
+	DiscoveredAt pgtype.Timestamptz
+}
+
 type LabelRule struct {
 	ID          string
 	Name        string
@@ -211,6 +219,23 @@ type ServiceToken struct {
 	CreatedAt  pgtype.Timestamptz
 }
 
+type TalosRelease struct {
+	Version      string
+	Minor        string
+	Source       string
+	ReleasedAt   pgtype.Timestamptz
+	DiscoveredAt pgtype.Timestamptz
+}
+
+type TalosReleaseArtifact struct {
+	TalosVersion string
+	Kind         string
+	Name         string
+	Ref          string
+	Digest       string
+	Description  string
+}
+
 type TopologyNode struct {
 	ID           string
 	Kind         string
@@ -222,4 +247,25 @@ type TopologyNode struct {
 	ExternalID   string
 	CreatedAt    pgtype.Timestamptz
 	UpdatedAt    pgtype.Timestamptz
+}
+
+type VersionDefault struct {
+	ID                int16
+	Mode              string
+	TalosVersion      string
+	KubernetesVersion string
+	UpdatedBy         string
+	UpdatedAt         pgtype.Timestamptz
+}
+
+type VersionSyncRun struct {
+	ID                string
+	Source            string
+	TriggerKind       string
+	StartedAt         pgtype.Timestamptz
+	FinishedAt        pgtype.Timestamptz
+	Result            string
+	Error             string
+	AddedCount        int32
+	AboveCeilingCount int32
 }

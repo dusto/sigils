@@ -3,7 +3,7 @@
 1. [x] `internal/versions` SDK checks with table-driven tests (`S-0011 R1`) covering above-ceiling, Kubernetes out
    of range, minor-skip rejection, "upgrade Talos/Kubernetes first" errors, and patch-only upgrades. Add
    `sigils_version_check_rejections_total` and `sigils_version_sdk_ceiling_info` (`S-0014 R1`–`R3`).
-2. [ ] Migrations and `Store` methods for releases, Image Factory artifacts, defaults, and sync runs on both
+2. [x] Migrations and `Store` methods for releases, Image Factory artifacts, defaults, and sync runs on both
    backends, plus contract tests, seed, and backfill (`S-0001 R1`, `S-0001 R2`).
 3. [ ] `VersionService` proto, `rpc_auth`, handlers, and `sigils versions` CLI. Add
    `sigils_version_default_info`, `sigils_version_default_invalid`, and `sigils_version_default_changes_total`
