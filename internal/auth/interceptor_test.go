@@ -1052,7 +1052,7 @@ func TestOperationReadReconciliationMutationsAreAudited(t *testing.T) {
 			}
 			targetVer := ""
 			if tc.wantVersionUpdated {
-				targetVer = "v1.15.0"
+				targetVer = "v1.14.10"
 				progress["previous_version"] = "v1.14.9"
 				progress["machine_states"] = map[string]any{m.ID: "SUCCEEDED"}
 			}
@@ -1168,8 +1168,8 @@ func TestOperationReadReconciliationMutationsAreAudited(t *testing.T) {
 				if err != nil {
 					t.Fatalf("GetCluster: %v", err)
 				}
-				if afterC.TalosVersion != "v1.15.0" {
-					t.Fatalf("expected cluster TalosVersion v1.15.0, got %q", afterC.TalosVersion)
+				if afterC.TalosVersion != "v1.14.10" {
+					t.Fatalf("expected cluster TalosVersion v1.14.10, got %q", afterC.TalosVersion)
 				}
 			}
 
@@ -1204,8 +1204,8 @@ func TestOperationReadReconciliationMutationsAreAudited(t *testing.T) {
 				}
 			}
 			if tc.wantVersionUpdated {
-				if ev.Detail["cluster_version_updated"] != true || ev.Detail["target_version"] != "v1.15.0" {
-					t.Fatalf("expected cluster_version_updated=true and target_version=v1.15.0 in audit detail, got %+v", ev.Detail)
+				if ev.Detail["cluster_version_updated"] != true || ev.Detail["target_version"] != "v1.14.10" {
+					t.Fatalf("expected cluster_version_updated=true and target_version=v1.14.10 in audit detail, got %+v", ev.Detail)
 				}
 			}
 		})

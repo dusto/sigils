@@ -24,6 +24,7 @@ import (
 	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
+	"github.com/dusto/sigils/internal/versions"
 	"github.com/dusto/sigils/internal/versions/catalog"
 )
 
@@ -1508,6 +1509,23 @@ func finalizeClusterUpgradeVersion(ctx context.Context, tx store.Store, op *stor
 	prevVersion, _ := op.Progress["previous_version"].(string)
 	if prevVersion == "" || prevVersion == op.TargetVersion {
 		return false, nil
+	}
+	// The other component may have moved while this upgrade ran (a concurrent upgrade of the
+	// other component, or a state import). Never persist a pair the SDK rejects (S-0014 R1).
+	if op.Kind == "UPGRADE_TALOS" || op.Kind == "UPGRADE_KUBERNETES" {
+		c, err := tx.GetCluster(ctx, op.ClusterID)
+		if err != nil {
+			return false, err
+		}
+		talosVersion, k8sVersion := c.TalosVersion, op.TargetVersion
+		if op.Kind == "UPGRADE_TALOS" {
+			talosVersion, k8sVersion = op.TargetVersion, c.KubernetesVersion
+		}
+		if err := versions.CheckPair(versions.CheckNamePair, talosVersion, k8sVersion); err != nil {
+			op.Progress["version_applied"] = false
+			op.Progress["version_rejected"] = err.Error()
+			return false, nil //nolint:nilerr // recorded on the operation; the upgrade itself succeeded
+		}
 	}
 	switch op.Kind {
 	case "UPGRADE_TALOS":

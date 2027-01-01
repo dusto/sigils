@@ -146,33 +146,131 @@ func TestCreateImportUpdateClusterVersionChecks(t *testing.T) {
 		})
 	}
 
-	t.Run("update keeps a supported pair", func(t *testing.T) {
-		c, err := st.GetClusterByName(ctx, "ca")
+}
+
+func TestUpdateClusterKeepsSupportedPair(t *testing.T) {
+	ctx := context.Background()
+	st, _, srv, _ := newTestControlPlane(t, nil)
+	insertReleases(t, st, store.ReleaseSourceSync, store.ReleaseKindTalos, "v1.13.5", "v1.14.9")
+	insertReleases(t, st, store.ReleaseSourceSync, store.ReleaseKindKubernetes, "v1.36.2", "v1.37.1")
+	cli := sigilsv1connect.NewClusterServiceClient(http.DefaultClient, srv.URL)
+
+	tests := []struct {
+		name     string
+		req      *sigilsv1.UpdateClusterRequest
+		wantCode connect.Code
+		wantK8s  string
+	}{
+		{name: "kubernetes out of range", req: &sigilsv1.UpdateClusterRequest{KubernetesVersion: "v1.31.0"}, wantCode: connect.CodeInvalidArgument, wantK8s: "v1.37.1"},
+		{name: "talos too old for current kubernetes", req: &sigilsv1.UpdateClusterRequest{TalosVersion: "v1.13.5"}, wantCode: connect.CodeInvalidArgument, wantK8s: "v1.37.1"},
+		{name: "supported kubernetes normalized", req: &sigilsv1.UpdateClusterRequest{KubernetesVersion: "1.36.2"}, wantK8s: "v1.36.2"},
+		{name: "unrelated field skips version checks", req: &sigilsv1.UpdateClusterRequest{Endpoint: "https://y:6443"}, wantK8s: "v1.37.1"},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &store.Cluster{
+				Name: "keep-" + string(rune('a'+i)), Endpoint: "https://x:6443",
+				TalosVersion: "v1.14.9", KubernetesVersion: "v1.37.1",
+				SecretsBundleEnc: []byte("enc"), SecretsNonce: []byte("nonce"), SecretsKeyID: "k1",
+			}
+			if err := st.CreateCluster(ctx, c); err != nil {
+				t.Fatal(err)
+			}
+			tt.req.Id = c.ID
+			_, err := cli.UpdateCluster(ctx, connect.NewRequest(tt.req))
+			if connect.CodeOf(err) != tt.wantCode && (tt.wantCode != 0 || err != nil) {
+				t.Fatalf("code = %v (%v), want %v", connect.CodeOf(err), err, tt.wantCode)
+			}
+			after, err := st.GetCluster(ctx, c.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.KubernetesVersion != tt.wantK8s || after.TalosVersion != "v1.14.9" {
+				t.Fatalf("cluster versions = %s/%s, want v1.14.9/%s", after.TalosVersion, after.KubernetesVersion, tt.wantK8s)
+			}
+		})
+	}
+}
+
+// TestUpgradeFinalizationKeepsSupportedPair covers the other component moving while an
+// upgrade runs: the API refuses version edits, and finalization refuses to persist a pair
+// the SDK rejects (S-0014 R1).
+func TestUpgradeFinalizationKeepsSupportedPair(t *testing.T) {
+	ctx := context.Background()
+
+	newCluster := func(t *testing.T, st store.Store, name string) *store.Cluster {
+		t.Helper()
+		c := &store.Cluster{
+			Name: name, Endpoint: "https://x:6443",
+			TalosVersion: "v1.14.9", KubernetesVersion: "v1.36.2",
+			SecretsBundleEnc: []byte("enc"), SecretsNonce: []byte("nonce"), SecretsKeyID: "k1",
+		}
+		if err := st.CreateCluster(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CreateMachine(ctx, &store.Machine{Name: "m-" + name, ClusterID: &c.ID, Role: "controlplane"}); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	t.Run("version edit refused while an upgrade runs", func(t *testing.T) {
+		exec := &spyExecutor{status: "RUNNING"}
+		st, _, srv, _ := newTestControlPlane(t, exec)
+		c := newCluster(t, st, "inflight")
+		ops := sigilsv1connect.NewOperationsServiceClient(http.DefaultClient, srv.URL)
+		clusters := sigilsv1connect.NewClusterServiceClient(http.DefaultClient, srv.URL)
+		if _, err := ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: c.ID, TargetK8SVersion: "v1.37.1"})); err != nil {
+			t.Fatalf("UpgradeKubernetes: %v", err)
+		}
+		_, err := clusters.UpdateCluster(ctx, connect.NewRequest(&sigilsv1.UpdateClusterRequest{Id: c.ID, TalosVersion: "v1.13.5"}))
+		if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("code = %v (%v), want FailedPrecondition", connect.CodeOf(err), err)
+		}
+		if _, err := clusters.UpdateCluster(ctx, connect.NewRequest(&sigilsv1.UpdateClusterRequest{Id: c.ID, Endpoint: "https://y:6443"})); err != nil {
+			t.Fatalf("non-version edit during upgrade: %v", err)
+		}
+	})
+
+	t.Run("finalization refuses an unsupported pair", func(t *testing.T) {
+		exec := &spyExecutor{status: "RUNNING"}
+		st, _, srv, svcs := newTestControlPlane(t, exec)
+		svcs.Operations.SetRemoteExecutor(true)
+		c := newCluster(t, st, "finalize")
+		op := &store.Operation{
+			Kind: "UPGRADE_KUBERNETES", ClusterID: c.ID, TargetVersion: "v1.37.1", Status: "RUNNING",
+			ExternalExecutionID: "ext-finalize",
+			Progress:            map[string]any{"dry_run": false, "previous_version": "v1.36.2"},
+		}
+		if err := st.CreateOperation(ctx, op); err != nil {
+			t.Fatal(err)
+		}
+		// A concurrent Talos downgrade lands first: v1.13 supports Kubernetes only through v1.36.
+		if ok, err := st.CompareAndSwapClusterTalosVersion(ctx, c.ID, "v1.14.9", "v1.13.5"); err != nil || !ok {
+			t.Fatalf("CompareAndSwapClusterTalosVersion = %v, %v", ok, err)
+		}
+		ops := sigilsv1connect.NewOperationsServiceClient(http.DefaultClient, srv.URL)
+		if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+			OperationId: op.ID, Status: "SUCCEEDED", Step: "upgrade_k8s", ObservedK8SVersion: "v1.37.1",
+		})); err != nil {
+			t.Fatalf("ReportOperationProgress: %v", err)
+		}
+		after, err := st.GetCluster(ctx, c.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		updTests := []struct {
-			name     string
-			req      *sigilsv1.UpdateClusterRequest
-			wantCode connect.Code
-			wantK8s  string
-		}{
-			{name: "kubernetes out of range", req: &sigilsv1.UpdateClusterRequest{Id: c.ID, KubernetesVersion: "v1.31.0"}, wantCode: connect.CodeInvalidArgument, wantK8s: "v1.37.1"},
-			{name: "talos too old for current kubernetes", req: &sigilsv1.UpdateClusterRequest{Id: c.ID, TalosVersion: "v1.13.5"}, wantCode: connect.CodeInvalidArgument, wantK8s: "v1.37.1"},
-			{name: "supported kubernetes normalized", req: &sigilsv1.UpdateClusterRequest{Id: c.ID, KubernetesVersion: "1.36.2"}, wantK8s: "v1.36.2"},
-			{name: "unrelated field skips version checks", req: &sigilsv1.UpdateClusterRequest{Id: c.ID, Endpoint: "https://y:6443"}, wantK8s: "v1.36.2"},
+		if after.TalosVersion != "v1.13.5" || after.KubernetesVersion != "v1.36.2" {
+			t.Fatalf("cluster versions = %s/%s, want v1.13.5/v1.36.2", after.TalosVersion, after.KubernetesVersion)
 		}
-		for _, ut := range updTests {
-			t.Run(ut.name, func(t *testing.T) {
-				_, err := cli.UpdateCluster(ctx, connect.NewRequest(ut.req))
-				if connect.CodeOf(err) != ut.wantCode && (ut.wantCode != 0 || err != nil) {
-					t.Fatalf("code = %v (%v), want %v", connect.CodeOf(err), err, ut.wantCode)
-				}
-				after, _ := st.GetCluster(ctx, c.ID)
-				if after.KubernetesVersion != ut.wantK8s || after.TalosVersion != "v1.14.9" {
-					t.Fatalf("cluster versions = %s/%s, want v1.14.9/%s", after.TalosVersion, after.KubernetesVersion, ut.wantK8s)
-				}
-			})
+		got, err := st.GetOperation(ctx, op.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if applied, _ := got.Progress["version_applied"].(bool); applied {
+			t.Fatal("version_applied = true for a rejected pair")
+		}
+		if reason, _ := got.Progress["version_rejected"].(string); reason == "" {
+			t.Fatal("version_rejected not recorded")
 		}
 	})
 }

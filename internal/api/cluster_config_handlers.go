@@ -255,6 +255,18 @@ func (h *ClusterHandler) updateVersions(ctx context.Context, tx store.Store, c *
 		return err
 	}
 	if len(machines) > 0 {
+		if pair.Talos != c.TalosVersion || pair.Kubernetes != c.KubernetesVersion {
+			ops, err := tx.ListOperations(ctx, c.ID)
+			if err != nil {
+				return err
+			}
+			for _, op := range ops {
+				if (op.Kind == "UPGRADE_TALOS" || op.Kind == "UPGRADE_KUBERNETES") && !isTerminalStatus(op.Status) {
+					return connect.NewError(connect.CodeFailedPrecondition,
+						fmt.Errorf("cluster %q has upgrade operation %s in progress; wait for it to finish before editing versions", c.Name, op.ID))
+				}
+			}
+		}
 		checker := h.versions.Checker()
 		if c.TalosVersion != "" && pair.Talos != c.TalosVersion {
 			if err := checker.CheckTalosUpgrade(c.TalosVersion, pair.Talos, c.KubernetesVersion); err != nil {
