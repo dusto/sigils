@@ -171,6 +171,12 @@ type reloadController struct {
 	// afterConfigRead is an optional test hook invoked immediately after reading ConfigFile
 	// and before computing watched-file fingerprints.
 	afterConfigRead func()
+	// afterConfigReload is an optional test hook invoked immediately after reloadConfig
+	// returns inside recheckOnce.
+	afterConfigReload func()
+	// beforeWatchSync is an optional test hook invoked immediately before syncWatchedDirs
+	// inside recheck.
+	beforeWatchSync func()
 }
 
 func newReloadController(cfg reloadControllerConfig) *reloadController {
@@ -356,18 +362,42 @@ func (rc *reloadController) Run(ctx context.Context) error {
 }
 
 func (rc *reloadController) recheck(ctx context.Context, watcher *fsnotify.Watcher, force bool) {
+	// Loop when syncWatchedDirs registers new parent directories so a referenced file
+	// created between a failed read and watcher.Add is picked up immediately even with
+	// --reload-interval=0.
+	const maxWatchRechecks = 8
+	for attempt := range maxWatchRechecks {
+		if ctx.Err() != nil {
+			return
+		}
+		rc.recheckOnce(ctx, force && attempt == 0)
+		if rc.beforeWatchSync != nil {
+			rc.beforeWatchSync()
+		}
+		if watcher == nil || !rc.syncWatchedDirs(watcher) {
+			return
+		}
+	}
+}
+
+func (rc *reloadController) recheckOnce(ctx context.Context, force bool) {
 	if rc.cfg.ConfigFile != "" {
-		if _, err := rc.ReloadConfig(ctx, force); err != nil {
+		// Coordinate TLS publication with configuration reload via a single consistent
+		// snapshot so a rejected config update never installs a new certificate and a
+		// concurrent Kubernetes ..data swap cannot mix generations. Independent TLS-only
+		// rotations are still applied from that snapshot when the config is unchanged.
+		if _, err := rc.reloadConfig(ctx, force, true); err != nil {
 			rc.logger.Error("server configuration hot-reload failed; retaining last-known-good configuration", "path", rc.cfg.ConfigFile, "error", err)
 		}
+		if rc.afterConfigReload != nil {
+			rc.afterConfigReload()
+		}
+		return
 	}
 	if rc.cfg.TLSReloader != nil {
 		if _, err := rc.ReloadTLS(); err != nil {
 			rc.logger.Error("TLS/mTLS hot-reload failed; retaining last-known-good TLS configuration", "error", err)
 		}
-	}
-	if watcher != nil {
-		rc.syncWatchedDirs(watcher)
 	}
 }
 
@@ -401,6 +431,10 @@ func (rc *reloadController) ReloadTLS() (bool, error) {
 // ReloadConfig validates and atomically swaps changed server configuration components,
 // retaining last-known-good state on any validation, parse, or discovery error (S-0013 R3).
 func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool, error) {
+	return rc.reloadConfig(ctx, force, false)
+}
+
+func (rc *reloadController) reloadConfig(ctx context.Context, force, applyTLSOnUnchanged bool) (bool, error) {
 	if rc.cfg.ConfigFile == "" {
 		return false, nil
 	}
@@ -424,8 +458,12 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 		var partialErr *partialConfigSnapshotError
 		if errors.As(err, &partialErr) {
 			if !force && partialErr.cfgFP != "" && partialErr.cfgFP == rc.configFingerprint {
-				// Config and its JWT/enricher dependencies did not change; an error reading
-				// an unchanged server TLS file is handled by ReloadTLS() alone.
+				// Config and its JWT/enricher dependencies did not change; record the
+				// error against TLS reload metrics when coordinating TLS on unchanged config.
+				if applyTLSOnUnchanged && rc.cfg.TLSReloader != nil && !rc.cfg.Overrides.h2cOrBootstrap {
+					rc.recordTLSError()
+					rc.logger.Error("TLS/mTLS hot-reload failed; retaining last-known-good TLS configuration", "error", err)
+				}
 				return false, nil
 			}
 			rc.pendingWatchFiles = rc.candidateWatchFiles(configPath, partialErr.cfg)
@@ -440,6 +478,9 @@ func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool,
 
 	if !force && nextFP == rc.configFingerprint {
 		rc.pendingWatchFiles = nil
+		if applyTLSOnUnchanged && rc.cfg.TLSReloader != nil && !rc.cfg.Overrides.h2cOrBootstrap {
+			rc.applyTLSFromSnapshotLocked(nextCfg.TLS, watchedFiles)
+		}
 		return false, nil
 	}
 
@@ -673,6 +714,45 @@ func (rc *reloadController) recordConfigError() {
 	}
 }
 
+func (rc *reloadController) recordTLSError() {
+	if rc.metrics != nil {
+		rc.metrics.tlsReloads.WithLabelValues("error").Inc()
+	}
+}
+
+func (rc *reloadController) applyTLSFromSnapshotLocked(yamlTLS ServerTLSConfigFile, watchedFiles map[string][]byte) {
+	resolvedTLS, tErr := resolveTLSOptions(yamlTLS, rc.cfg.Overrides)
+	if tErr != nil {
+		rc.recordTLSError()
+		rc.logger.Error("TLS/mTLS hot-reload failed; retaining last-known-good TLS configuration", "error", tErr)
+		return
+	}
+	if resolvedTLS == nil {
+		return
+	}
+	prepared, vErr := sigilscrypto.PrepareServerTLSFromBytes(
+		*resolvedTLS,
+		watchedFiles[strings.TrimSpace(resolvedTLS.CertFile)],
+		watchedFiles[strings.TrimSpace(resolvedTLS.KeyFile)],
+		watchedFiles[strings.TrimSpace(resolvedTLS.ClientCAFile)],
+	)
+	if vErr != nil {
+		rc.recordTLSError()
+		rc.logger.Error("TLS/mTLS hot-reload failed; retaining last-known-good TLS configuration", "error", vErr)
+		return
+	}
+	if rc.cfg.TLSReloader.ApplyPrepared(prepared) {
+		rc.recordTLSMetrics()
+		if rc.metrics != nil {
+			rc.metrics.tlsReloads.WithLabelValues("success").Inc()
+		}
+		rc.logger.Info("hot-reloaded server TLS/mTLS configuration",
+			"leaf_not_after", rc.cfg.TLSReloader.LeafNotAfter().Format(time.RFC3339),
+			"client_ca_not_after", formatOptionalTime(rc.cfg.TLSReloader.ClientCANotAfter()),
+		)
+	}
+}
+
 func (rc *reloadController) recordTLSMetrics() {
 	if rc.metrics == nil || rc.cfg.TLSReloader == nil {
 		return
@@ -764,7 +844,7 @@ func (rc *reloadController) desiredWatchDirs() map[string]struct{} {
 	return dirs
 }
 
-func (rc *reloadController) syncWatchedDirs(watcher *fsnotify.Watcher) {
+func (rc *reloadController) syncWatchedDirs(watcher *fsnotify.Watcher) bool {
 	desired := rc.desiredWatchDirs()
 
 	// Reconcile against watcher.WatchList() rather than only local state so directories
@@ -778,6 +858,7 @@ func (rc *reloadController) syncWatchedDirs(watcher *fsnotify.Watcher) {
 		active[d] = struct{}{}
 	}
 
+	added := false
 	for d := range desired {
 		if _, ok := active[d]; ok {
 			continue
@@ -787,6 +868,7 @@ func (rc *reloadController) syncWatchedDirs(watcher *fsnotify.Watcher) {
 			continue
 		}
 		active[d] = struct{}{}
+		added = true
 	}
 	for d := range active {
 		if _, ok := desired[d]; ok {
@@ -796,6 +878,7 @@ func (rc *reloadController) syncWatchedDirs(watcher *fsnotify.Watcher) {
 		delete(active, d)
 	}
 	rc.watchedDirs = active
+	return added
 }
 
 func configWatchedFiles(configFile string, cfg ServerConfigFile) []string {

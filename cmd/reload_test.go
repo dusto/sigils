@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1972,5 +1973,432 @@ func TestReloadConfigRejectsInvalidLifecycleDurationsTable(t *testing.T) {
 				t.Fatalf("expected success counter=1, got %v", got)
 			}
 		})
+	}
+}
+
+func TestRecheckCoordinatesTLSWithConfigReload(t *testing.T) {
+	t.Run("rejected config update does not install new TLS certificate", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		mountDir := t.TempDir()
+		cfgPath := filepath.Join(mountDir, "server.yaml")
+		certPath := filepath.Join(mountDir, "tls.crt")
+		keyPath := filepath.Join(mountDir, "tls.key")
+
+		cert1, key1 := generateTestTLSCertKey(t, 12)
+		cert2, key2 := generateTestTLSCertKey(t, 48)
+
+		yamlV1 := []byte("reconcile:\n  disabled: false\ntls:\n  cert_file: " + certPath + "\n  key_file: " + keyPath + "\n")
+		writeK8sMountVersion(t, mountDir, "..v1", map[string][]byte{
+			"server.yaml": yamlV1,
+			"tls.crt":     cert1,
+			"tls.key":     key1,
+		})
+
+		extraTLSFn := func(cfg ServerConfigFile) []string {
+			return candidateTLSFiles(cfg.TLS, reloadCLIOverrides{})
+		}
+		rawV1, initCfg, _, initialFiles, err := readConsistentConfigSnapshot(cfgPath, extraTLSFn, nil)
+		if err != nil {
+			t.Fatalf("readConsistentConfigSnapshot v1: %v", err)
+		}
+		initTLSOpts, err := resolveTLSOptions(initCfg.TLS, reloadCLIOverrides{})
+		if err != nil || initTLSOpts == nil {
+			t.Fatalf("resolveTLSOptions v1: opts=%v err=%v", initTLSOpts, err)
+		}
+		prepV1, err := sigilscrypto.PrepareServerTLSFromBytes(*initTLSOpts, initialFiles[certPath], initialFiles[keyPath], nil)
+		if err != nil {
+			t.Fatalf("PrepareServerTLSFromBytes v1: %v", err)
+		}
+		tlsReloader, err := sigilscrypto.NewServerTLSReloaderFromPrepared(prepV1, nil)
+		if err != nil {
+			t.Fatalf("NewServerTLSReloaderFromPrepared v1: %v", err)
+		}
+		wantV1NotAfter := tlsReloader.LeafNotAfter()
+
+		reg := prometheus.NewRegistry()
+		rc := newReloadController(reloadControllerConfig{
+			ConfigFile:          cfgPath,
+			InitialCfg:          initCfg,
+			InitialConfigRaw:    rawV1,
+			InitialWatchedFiles: initialFiles,
+			TLSReloader:         tlsReloader,
+			ActiveExecutorMode:  "local",
+			ReloadInterval:      0,
+			Debounce:            25 * time.Millisecond,
+			Registry:            reg,
+		})
+		defer func() { _ = rc.Close() }()
+
+		runDone := make(chan error, 1)
+		go func() { runDone <- rc.Run(ctx) }()
+		time.Sleep(100 * time.Millisecond)
+
+		// Swap ..data to v2 with an invalid config update AND a valid new certificate.
+		yamlV2Bad := []byte("server:\n  shutdown_timeout: bad\ntls:\n  cert_file: " + certPath + "\n  key_file: " + keyPath + "\n")
+		writeK8sMountVersion(t, mountDir, "..v2", map[string][]byte{
+			"server.yaml": yamlV2Bad,
+			"tls.crt":     cert2,
+			"tls.key":     key2,
+		})
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if counterMetricValue(t, reg, "sigils_config_reloads_total", "error") >= 1 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "error"); got < 1 {
+			t.Fatalf("expected config reload error >= 1, got %v", got)
+		}
+		if got := tlsReloader.LeafNotAfter(); !got.Equal(wantV1NotAfter) {
+			t.Fatalf("rejected config update installed new TLS certificate: got=%v want=%v", got, wantV1NotAfter)
+		}
+		if got := counterMetricValue(t, reg, "sigils_tls_reloads_total", "success"); got != 0 {
+			t.Fatalf("expected tls reload success counter=0 after rejected config, got %v", got)
+		}
+
+		cancel()
+		select {
+		case err := <-runDone:
+			if err != nil {
+				t.Fatalf("Run exited with error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Run did not exit on cancel")
+		}
+	})
+
+	t.Run("concurrent volume swap after config reload does not mix generations", func(t *testing.T) {
+		ctx := context.Background()
+
+		mountDir := t.TempDir()
+		cfgPath := filepath.Join(mountDir, "server.yaml")
+		certPath := filepath.Join(mountDir, "tls.crt")
+		keyPath := filepath.Join(mountDir, "tls.key")
+
+		cert1, key1 := generateTestTLSCertKey(t, 12)
+		cert2, key2 := generateTestTLSCertKey(t, 36)
+		cert3, key3 := generateTestTLSCertKey(t, 72)
+
+		makeYAML := func(disabled bool, interval string) []byte {
+			val := "false"
+			if disabled {
+				val = "true"
+			}
+			return []byte("reconcile:\n  disabled: " + val + "\n  interval: " + interval + "\ntls:\n  cert_file: " + certPath + "\n  key_file: " + keyPath + "\n")
+		}
+
+		writeK8sMountVersion(t, mountDir, "..v1", map[string][]byte{
+			"server.yaml": makeYAML(false, "30s"),
+			"tls.crt":     cert1,
+			"tls.key":     key1,
+		})
+
+		extraTLSFn := func(cfg ServerConfigFile) []string {
+			return candidateTLSFiles(cfg.TLS, reloadCLIOverrides{})
+		}
+		rawV1, initCfg, _, initialFiles, err := readConsistentConfigSnapshot(cfgPath, extraTLSFn, nil)
+		if err != nil {
+			t.Fatalf("readConsistentConfigSnapshot v1: %v", err)
+		}
+		initTLSOpts, err := resolveTLSOptions(initCfg.TLS, reloadCLIOverrides{})
+		if err != nil || initTLSOpts == nil {
+			t.Fatalf("resolveTLSOptions v1: opts=%v err=%v", initTLSOpts, err)
+		}
+		prepV1, err := sigilscrypto.PrepareServerTLSFromBytes(*initTLSOpts, initialFiles[certPath], initialFiles[keyPath], nil)
+		if err != nil {
+			t.Fatalf("PrepareServerTLSFromBytes v1: %v", err)
+		}
+		tlsReloader, err := sigilscrypto.NewServerTLSReloaderFromPrepared(prepV1, nil)
+		if err != nil {
+			t.Fatalf("NewServerTLSReloaderFromPrepared v1: %v", err)
+		}
+
+		prepV2, err := sigilscrypto.PrepareServerTLSFromBytes(*initTLSOpts, cert2, key2, nil)
+		if err != nil {
+			t.Fatalf("PrepareServerTLSFromBytes v2: %v", err)
+		}
+		v2Ref, err := sigilscrypto.NewServerTLSReloaderFromPrepared(prepV2, nil)
+		if err != nil {
+			t.Fatalf("NewServerTLSReloaderFromPrepared v2: %v", err)
+		}
+		wantV2NotAfter := v2Ref.LeafNotAfter()
+
+		prepV3, err := sigilscrypto.PrepareServerTLSFromBytes(*initTLSOpts, cert3, key3, nil)
+		if err != nil {
+			t.Fatalf("PrepareServerTLSFromBytes v3: %v", err)
+		}
+		v3Ref, err := sigilscrypto.NewServerTLSReloaderFromPrepared(prepV3, nil)
+		if err != nil {
+			t.Fatalf("NewServerTLSReloaderFromPrepared v3: %v", err)
+		}
+		wantV3NotAfter := v3Ref.LeafNotAfter()
+
+		reconcileCh := make(chan local.ReconcileSettings, 4)
+		rc := newReloadController(reloadControllerConfig{
+			ConfigFile:          cfgPath,
+			InitialCfg:          initCfg,
+			InitialConfigRaw:    rawV1,
+			InitialWatchedFiles: initialFiles,
+			TLSReloader:         tlsReloader,
+			ActiveExecutorMode:  "local",
+			ReconcileUpdates:    reconcileCh,
+		})
+		defer func() { _ = rc.Close() }()
+
+		// Stage v2, and swap ..data to v3 immediately after reloadConfig completes inside recheck.
+		writeK8sMountVersion(t, mountDir, "..v2", map[string][]byte{
+			"server.yaml": makeYAML(true, "30s"),
+			"tls.crt":     cert2,
+			"tls.key":     key2,
+		})
+		var swapped atomic.Bool
+		rc.afterConfigReload = func() {
+			if swapped.CompareAndSwap(false, true) {
+				writeK8sMountVersion(t, mountDir, "..v3", map[string][]byte{
+					"server.yaml": makeYAML(false, "15s"),
+					"tls.crt":     cert3,
+					"tls.key":     key3,
+				})
+			}
+		}
+
+		// First recheck MUST publish v2 config paired with v2 cert (never v2 config + v3 cert).
+		rc.recheck(ctx, nil, false)
+		select {
+		case upd := <-reconcileCh:
+			if !upd.Disabled || upd.Interval != 30*time.Second {
+				t.Fatalf("expected v2 reconcile update (disabled=true, 30s), got %+v", upd)
+			}
+		default:
+			t.Fatalf("expected v2 reconcile update")
+		}
+		if got := tlsReloader.LeafNotAfter(); !got.Equal(wantV2NotAfter) {
+			t.Fatalf("recheck mixed v2 config with v3 TLS certificate: got=%v want=%v", got, wantV2NotAfter)
+		}
+
+		// Next recheck advances BOTH config and TLS atomically to v3.
+		rc.recheck(ctx, nil, false)
+		select {
+		case upd := <-reconcileCh:
+			if upd.Disabled || upd.Interval != 15*time.Second {
+				t.Fatalf("expected v3 reconcile update (disabled=false, 15s), got %+v", upd)
+			}
+		default:
+			t.Fatalf("expected v3 reconcile update")
+		}
+		if got := tlsReloader.LeafNotAfter(); !got.Equal(wantV3NotAfter) {
+			t.Fatalf("expected v3 TLS certificate after next recheck: got=%v want=%v", got, wantV3NotAfter)
+		}
+	})
+
+	t.Run("independent TLS rotation with unchanged config still reloads via Run", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		mountDir := t.TempDir()
+		cfgPath := filepath.Join(mountDir, "server.yaml")
+		certPath := filepath.Join(mountDir, "tls.crt")
+		keyPath := filepath.Join(mountDir, "tls.key")
+
+		cert1, key1 := generateTestTLSCertKey(t, 12)
+		cert2, key2 := generateTestTLSCertKey(t, 60)
+
+		yamlV1 := []byte("reconcile:\n  disabled: false\ntls:\n  cert_file: " + certPath + "\n  key_file: " + keyPath + "\n")
+		writeK8sMountVersion(t, mountDir, "..v1", map[string][]byte{
+			"server.yaml": yamlV1,
+			"tls.crt":     cert1,
+			"tls.key":     key1,
+		})
+
+		extraTLSFn := func(cfg ServerConfigFile) []string {
+			return candidateTLSFiles(cfg.TLS, reloadCLIOverrides{})
+		}
+		rawV1, initCfg, _, initialFiles, err := readConsistentConfigSnapshot(cfgPath, extraTLSFn, nil)
+		if err != nil {
+			t.Fatalf("readConsistentConfigSnapshot v1: %v", err)
+		}
+		initTLSOpts, err := resolveTLSOptions(initCfg.TLS, reloadCLIOverrides{})
+		if err != nil || initTLSOpts == nil {
+			t.Fatalf("resolveTLSOptions v1: opts=%v err=%v", initTLSOpts, err)
+		}
+		prepV1, err := sigilscrypto.PrepareServerTLSFromBytes(*initTLSOpts, initialFiles[certPath], initialFiles[keyPath], nil)
+		if err != nil {
+			t.Fatalf("PrepareServerTLSFromBytes v1: %v", err)
+		}
+		tlsReloader, err := sigilscrypto.NewServerTLSReloaderFromPrepared(prepV1, nil)
+		if err != nil {
+			t.Fatalf("NewServerTLSReloaderFromPrepared v1: %v", err)
+		}
+		prevNotAfter := tlsReloader.LeafNotAfter()
+
+		reg := prometheus.NewRegistry()
+		rc := newReloadController(reloadControllerConfig{
+			ConfigFile:          cfgPath,
+			InitialCfg:          initCfg,
+			InitialConfigRaw:    rawV1,
+			InitialWatchedFiles: initialFiles,
+			TLSReloader:         tlsReloader,
+			ActiveExecutorMode:  "local",
+			ReloadInterval:      0,
+			Debounce:            25 * time.Millisecond,
+			Registry:            reg,
+		})
+		defer func() { _ = rc.Close() }()
+
+		runDone := make(chan error, 1)
+		go func() { runDone <- rc.Run(ctx) }()
+		time.Sleep(100 * time.Millisecond)
+
+		// Rotate only tls.crt/tls.key while keeping server.yaml identical.
+		writeK8sMountVersion(t, mountDir, "..v2", map[string][]byte{
+			"server.yaml": yamlV1,
+			"tls.crt":     cert2,
+			"tls.key":     key2,
+		})
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if counterMetricValue(t, reg, "sigils_tls_reloads_total", "success") >= 1 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if got := counterMetricValue(t, reg, "sigils_tls_reloads_total", "success"); got < 1 {
+			t.Fatalf("expected independent TLS reload success >= 1, got %v", got)
+		}
+		if !tlsReloader.LeafNotAfter().After(prevNotAfter) {
+			t.Fatalf("expected TLS leaf expiry to advance: prev=%v cur=%v", prevNotAfter, tlsReloader.LeafNotAfter())
+		}
+		if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got != 0 {
+			t.Fatalf("expected config reload success=0 for TLS-only rotation, got %v", got)
+		}
+
+		cancel()
+		select {
+		case err := <-runDone:
+			if err != nil {
+				t.Fatalf("Run exited with error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Run did not exit on cancel")
+		}
+	})
+}
+
+func TestRunRechecksImmediatelyAfterRegisteringNewWatchDir(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfgDir := t.TempDir()
+	newKeyDir := t.TempDir() // Not watched initially!
+	cfgPath := filepath.Join(cfgDir, "server.yaml")
+	pubKey1Path := filepath.Join(cfgDir, "jwt1.pub")
+	pubKey2Path := filepath.Join(newKeyDir, "jwt2.pub")
+
+	pubKey1, _ := generateTestECDSAKeyAndJWT(t, "https://issuer.local", "alice")
+	pubKey2, jwt2 := generateTestECDSAKeyAndJWT(t, "https://issuer.local", "bob")
+
+	if err := os.WriteFile(pubKey1Path, pubKey1, 0o600); err != nil {
+		t.Fatalf("WriteFile jwt1.pub: %v", err)
+	}
+	makeYAML := func(keyPath string) []byte {
+		return []byte(`
+auth:
+  jwt_issuers:
+    - name: internal
+      mode: static_keys
+      issuer: https://issuer.local
+      public_key_file: ` + keyPath + `
+      allowed_algs: ["ES384"]
+`)
+	}
+	if err := os.WriteFile(cfgPath, makeYAML(pubKey1Path), 0o600); err != nil {
+		t.Fatalf("WriteFile v1: %v", err)
+	}
+
+	rawV1, initCfg, _, initialFiles, err := readConsistentConfigSnapshot(cfgPath, nil, nil)
+	if err != nil {
+		t.Fatalf("readConsistentConfigSnapshot v1: %v", err)
+	}
+	startupAuth, err := materializeAuthConfig(initCfg.Auth, initialFiles)
+	if err != nil {
+		t.Fatalf("materializeAuthConfig: %v", err)
+	}
+	chain, err := auth.NewChain(ctx, st, startupAuth)
+	if err != nil {
+		t.Fatalf("auth.NewChain: %v", err)
+	}
+
+	reg := prometheus.NewRegistry()
+	rc := newReloadController(reloadControllerConfig{
+		ConfigFile:          cfgPath,
+		InitialCfg:          initCfg,
+		InitialConfigRaw:    rawV1,
+		InitialWatchedFiles: initialFiles,
+		Store:               st,
+		Chain:               chain,
+		ReloadInterval:      0, // Polling disabled: relies solely on watch + immediate post-watch recheck.
+		Debounce:            25 * time.Millisecond,
+		Registry:            reg,
+	})
+	defer func() { _ = rc.Close() }()
+
+	// Arm a hook that creates newKeyDir/jwt2.pub in the exact race window between the
+	// failed read of v2 and syncWatchedDirs registering newKeyDir with fsnotify.
+	var v2Written atomic.Bool
+	var key2Created atomic.Bool
+	rc.beforeWatchSync = func() {
+		if v2Written.Load() && key2Created.CompareAndSwap(false, true) {
+			_ = os.WriteFile(pubKey2Path, pubKey2, 0o600)
+		}
+	}
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- rc.Run(ctx) }()
+	time.Sleep(100 * time.Millisecond)
+
+	// Update server.yaml to reference the missing file in the unwatched directory.
+	v2Written.Store(true)
+	if err := os.WriteFile(cfgPath, makeYAML(pubKey2Path), 0o600); err != nil {
+		t.Fatalf("WriteFile v2: %v", err)
+	}
+
+	// Without a post-watch recheck, jwt2.pub was created before watcher.Add(newKeyDir)
+	// and Run() with ReloadInterval=0 would stay stale forever.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if counterMetricValue(t, reg, "sigils_config_reloads_total", "success") >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got < 1 {
+		t.Fatalf("expected post-watch recheck to apply config after jwt2.pub appeared before watcher.Add, got success=%v", got)
+	}
+
+	hdr := http.Header{}
+	hdr.Set("Authorization", "Bearer "+jwt2)
+	if _, err := chain.Authenticate(ctx, hdr); err != nil {
+		t.Fatalf("expected jwt2 to authenticate after post-watch recheck: %v", err)
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Run exited with error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Run did not exit on cancel")
 	}
 }
