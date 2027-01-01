@@ -1,6 +1,6 @@
 # Tasks: version-matrix
 
-1. [ ] `internal/versions` SDK checks with table-driven tests (`S-0011 R1`) covering above-ceiling, Kubernetes out
+1. [x] `internal/versions` SDK checks with table-driven tests (`S-0011 R1`) covering above-ceiling, Kubernetes out
    of range, minor-skip rejection, "upgrade Talos/Kubernetes first" errors, and patch-only upgrades. Add
    `sigils_version_check_rejections_total` and `sigils_version_sdk_ceiling_info` (`S-0014 R1`–`R3`).
 2. [ ] Migrations and `Store` methods for releases, Image Factory artifacts, defaults, and sync runs on both
