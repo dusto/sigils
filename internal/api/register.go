@@ -84,6 +84,8 @@ func NewServices(deps Dependencies) *Services {
 	opsHandler.SetVersionCatalog(deps.VersionCatalog)
 	clusterHandler := NewClusterHandler(deps.Store, deps.KeyManager)
 	clusterHandler.SetVersionCatalog(deps.VersionCatalog)
+	stateHandler := NewStateHandler(deps.StateManager, deps.KeyManager)
+	stateHandler.SetVersionCatalog(deps.VersionCatalog)
 	return &Services{
 		Topology:   NewTopologyHandler(deps.Store),
 		Machine:    NewMachineHandler(deps.Store, deps.EnricherRouter),
@@ -93,7 +95,7 @@ func NewServices(deps Dependencies) *Services {
 		Patch:      NewPatchHandler(deps.Store),
 		Schematic:  NewSchematicHandler(deps.Store),
 		Config:     cfgHandler,
-		State:      NewStateHandler(deps.StateManager, deps.KeyManager),
+		State:      stateHandler,
 		Operations: opsHandler,
 		Version:    NewVersionHandler(deps.VersionCatalog),
 		Auth:       deps.AuthHandler,

@@ -23,6 +23,7 @@ import (
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
 	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/store"
+	"github.com/dusto/sigils/internal/versions"
 )
 
 // RenderStage controls two-phase patch gating (S-0006 R3).
@@ -210,6 +211,12 @@ func (e *Engine) RenderMachineConfig(ctx context.Context, machineID string) (*Re
 }
 
 func (e *Engine) render(ctx context.Context, cluster *store.Cluster, m *store.Machine, pool *store.MachinePool, stage RenderStage) (*RenderResult, error) {
+	// State restored from a newer build may exceed this SDK's ceiling (S-0014 R3).
+	if cluster.TalosVersion != "" {
+		if err := versions.CheckTalosCeiling(versions.CheckNamePair, cluster.TalosVersion); err != nil {
+			return nil, err
+		}
+	}
 	bundle, err := OpenSecretsBundle(ctx, e.km, cluster)
 	if err != nil {
 		return nil, err

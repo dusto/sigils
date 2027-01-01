@@ -29,8 +29,17 @@ import (
 
 // StateHandler implements sigilsv1connect.StateServiceHandler.
 type StateHandler struct {
-	mgr *state.Manager
-	km  sigilscrypto.KeyManager
+	mgr      *state.Manager
+	km       sigilscrypto.KeyManager
+	versions *catalog.Catalog
+}
+
+// SetVersionCatalog lets ImportState republish the resolved default after a snapshot
+// brings in manual releases or a pinned default (S-0014 R4).
+func (h *StateHandler) SetVersionCatalog(c *catalog.Catalog) {
+	if c != nil {
+		h.versions = c
+	}
 }
 
 // NewStateHandler constructs or executes NewStateHandler.
@@ -82,6 +91,11 @@ func (h *StateHandler) ImportState(ctx context.Context, req *connect.Request[sig
 	res, err := h.mgr.Import(ctx, req.Msg.GetSnapshot(), req.Msg.GetChecksum(), req.Msg.GetSignature(), req.Msg.GetSigningPublicKey(), req.Msg.GetDryRun())
 	if err != nil {
 		return nil, toConnectErr(err)
+	}
+	if res.Applied && h.versions != nil {
+		if _, err := h.versions.Refresh(ctx, catalog.CauseAPI); err != nil {
+			return nil, toConnectErr(err)
+		}
 	}
 	return connect.NewResponse(&sigilsv1.ImportStateResponse{
 		Applied:               res.Applied,

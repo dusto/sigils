@@ -252,3 +252,82 @@ func TestUpgradeVersionChecksRunBeforePlanning(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateClusterVersionEditsWithAssignedMachines(t *testing.T) {
+	ctx := context.Background()
+	st, _, srv, _ := newTestControlPlane(t, nil)
+	cli := sigilsv1connect.NewClusterServiceClient(http.DefaultClient, srv.URL)
+
+	tests := []struct {
+		name      string
+		assigned  bool
+		req       *sigilsv1.UpdateClusterRequest
+		wantCode  connect.Code
+		wantTalos string
+		wantK8s   string
+	}{
+		{name: "talos minor skip", assigned: true, req: &sigilsv1.UpdateClusterRequest{TalosVersion: "v1.14.9"}, wantCode: connect.CodeInvalidArgument},
+		{name: "kubernetes minor skip", assigned: true, req: &sigilsv1.UpdateClusterRequest{KubernetesVersion: "v1.35.2"}, wantCode: connect.CodeInvalidArgument},
+		{
+			name: "both edited checks kubernetes against the original talos", assigned: true,
+			req:      &sigilsv1.UpdateClusterRequest{TalosVersion: "v1.13.5", KubernetesVersion: "v1.35.2"},
+			wantCode: connect.CodeInvalidArgument,
+		},
+		{name: "talos one minor", assigned: true, req: &sigilsv1.UpdateClusterRequest{TalosVersion: "v1.13.5"}, wantTalos: "v1.13.5", wantK8s: "v1.33.0"},
+		{name: "empty cluster may retarget", req: &sigilsv1.UpdateClusterRequest{TalosVersion: "v1.14.9", KubernetesVersion: "v1.35.2"}, wantTalos: "v1.14.9", wantK8s: "v1.35.2"},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &store.Cluster{
+				Name: "edit-" + string(rune('a'+i)), Endpoint: "https://x:6443",
+				TalosVersion: "v1.12.4", KubernetesVersion: "v1.33.0",
+				SecretsBundleEnc: []byte("enc"), SecretsNonce: []byte("nonce"), SecretsKeyID: "k1",
+			}
+			if err := st.CreateCluster(ctx, c); err != nil {
+				t.Fatal(err)
+			}
+			if tt.assigned {
+				m := &store.Machine{Name: "m-" + c.Name, ClusterID: &c.ID, Role: "controlplane"}
+				if err := st.CreateMachine(ctx, m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tt.req.Id = c.ID
+			_, err := cli.UpdateCluster(ctx, connect.NewRequest(tt.req))
+			wantTalos, wantK8s := tt.wantTalos, tt.wantK8s
+			if tt.wantCode != 0 {
+				if connect.CodeOf(err) != tt.wantCode {
+					t.Fatalf("code = %v (%v), want %v", connect.CodeOf(err), err, tt.wantCode)
+				}
+				wantTalos, wantK8s = c.TalosVersion, c.KubernetesVersion
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			after, err := st.GetCluster(ctx, c.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.TalosVersion != wantTalos || after.KubernetesVersion != wantK8s {
+				t.Fatalf("cluster versions = %s/%s, want %s/%s", after.TalosVersion, after.KubernetesVersion, wantTalos, wantK8s)
+			}
+		})
+	}
+}
+
+func TestRenderRejectsClusterAboveSDKCeiling(t *testing.T) {
+	ctx := context.Background()
+	st, _, srv, _ := newTestControlPlane(t, nil)
+	// As after ImportState from a server built with a newer SDK: the row bypasses API checks.
+	c := &store.Cluster{
+		Name: "restored", Endpoint: "https://x:6443", TalosVersion: "v1.15.0", KubernetesVersion: "v1.38.0",
+		SecretsBundleEnc: []byte("enc"), SecretsNonce: []byte("nonce"), SecretsKeyID: "k1",
+	}
+	if err := st.CreateCluster(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	configs := sigilsv1connect.NewConfigServiceClient(http.DefaultClient, srv.URL)
+	_, err := configs.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{ClusterId: c.ID, Role: "controlplane"}))
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("render above ceiling: code = %v (%v), want FailedPrecondition", connect.CodeOf(err), err)
+	}
+}

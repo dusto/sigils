@@ -184,11 +184,10 @@ func (h *ClusterHandler) UpdateCluster(ctx context.Context, req *connect.Request
 		if req.Msg.GetEndpoint() != "" {
 			c.Endpoint = req.Msg.GetEndpoint()
 		}
-		if req.Msg.GetTalosVersion() != "" {
-			c.TalosVersion = req.Msg.GetTalosVersion()
-		}
-		if req.Msg.GetKubernetesVersion() != "" {
-			c.KubernetesVersion = req.Msg.GetKubernetesVersion()
+		if req.Msg.GetTalosVersion() != "" || req.Msg.GetKubernetesVersion() != "" {
+			if err := h.updateVersions(ctx, tx, c, req.Msg); err != nil {
+				return err
+			}
 		}
 		if req.Msg.GetInstallerRegistry() != "" {
 			c.InstallerRegistry = req.Msg.GetInstallerRegistry()
@@ -223,15 +222,6 @@ func (h *ClusterHandler) UpdateCluster(ctx context.Context, req *connect.Request
 		if req.Msg.GetReconcilePolicy() != "" {
 			c.ReconcilePolicy = req.Msg.GetReconcilePolicy()
 		}
-		if req.Msg.GetTalosVersion() != "" || req.Msg.GetKubernetesVersion() != "" {
-			// Version edits must leave a supported pair; moving versions normally goes through
-			// UpgradeTalos / UpgradeKubernetes, which also enforce the upgrade path (S-0014 R1).
-			pair, err := h.versions.ResolveClusterVersions(store.WithTxStore(ctx, tx), c.TalosVersion, c.KubernetesVersion)
-			if err != nil {
-				return err
-			}
-			c.TalosVersion, c.KubernetesVersion = pair.Talos, pair.Kubernetes
-		}
 		if err := tx.UpdateCluster(ctx, c); err != nil {
 			return err
 		}
@@ -244,6 +234,41 @@ func (h *ClusterHandler) UpdateCluster(ctx context.Context, req *connect.Request
 		return nil, toConnectErr(err)
 	}
 	return connect.NewResponse(&sigilsv1.UpdateClusterResponse{Cluster: protoCluster(updated)}), nil
+}
+
+func (h *ClusterHandler) updateVersions(ctx context.Context, tx store.Store, c *store.Cluster, req *sigilsv1.UpdateClusterRequest) error {
+	talosVersion, k8sVersion := c.TalosVersion, c.KubernetesVersion
+	if req.GetTalosVersion() != "" {
+		talosVersion = req.GetTalosVersion()
+	}
+	if req.GetKubernetesVersion() != "" {
+		k8sVersion = req.GetKubernetesVersion()
+	}
+	pair, err := h.versions.ResolveClusterVersions(store.WithTxStore(ctx, tx), talosVersion, k8sVersion)
+	if err != nil {
+		return err
+	}
+	// An empty cluster can be retargeted. Once machines are assigned, a version
+	// edit can reach them through reconciliation and must obey S-0014 R2.
+	machines, err := tx.ListMachines(ctx, store.MachineFilter{ClusterID: c.ID})
+	if err != nil {
+		return err
+	}
+	if len(machines) > 0 {
+		checker := h.versions.Checker()
+		if c.TalosVersion != "" && pair.Talos != c.TalosVersion {
+			if err := checker.CheckTalosUpgrade(c.TalosVersion, pair.Talos, c.KubernetesVersion); err != nil {
+				return err
+			}
+		}
+		if c.KubernetesVersion != "" && pair.Kubernetes != c.KubernetesVersion {
+			if err := checker.CheckKubernetesUpgrade(c.TalosVersion, c.KubernetesVersion, pair.Kubernetes); err != nil {
+				return err
+			}
+		}
+	}
+	c.TalosVersion, c.KubernetesVersion = pair.Talos, pair.Kubernetes
+	return nil
 }
 
 // DeleteCluster handles the DeleteCluster ConnectRPC method.
