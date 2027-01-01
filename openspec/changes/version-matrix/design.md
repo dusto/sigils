@@ -1,0 +1,98 @@
+# Design: version-matrix
+
+## Layers
+
+```text
+internal/versions          SDK-only checks (no DB): CheckPair, CheckTalosUpgrade, CheckKubernetesUpgrade,
+                           SupportedRange, Ceiling, rejection + ceiling metrics          (S-0014 R1–R3)
+internal/versions/catalog  Store-backed: seed/backfill, default resolution, inventory existence check,
+                           default metrics, upstream sync runner + sync metrics          (S-0001 R1, S-0014 R4)
+internal/api               VersionService handlers; Cluster/Operations call sites
+cmd                        `sigils versions …`, server wiring, `versions:` config block
+```
+
+## SDK-derived checks (`S-0014 R1`–`R3`)
+
+- **Ceiling.** The largest Talos minor for which `KubernetesVersion.SupportedWith` accepts any Kubernetes
+  version, probed once at init from the SDK. A test asserts it equals the minor of `gendata.VersionTag`, so an
+  SDK bump changes the ceiling with no code change.
+- **Supported ranges.** `SupportedRange(talosMinor)` probes `SupportedWith` across Kubernetes minors, so no
+  hand-maintained table exists. The range is used only for messages and listing; `CheckPair` always calls the SDK
+  directly with the full patch version.
+- **One-minor rule (`S-0014 R2`).** Talos: `|target.minor − current.minor| ≤ 1` and same major, then
+  `TalosVersion.UpgradeableFrom(current)`. Kubernetes: `target.minor ∈ {current.minor, current.minor+1}`;
+  patch downgrades within a minor are allowed.
+- **Cross-checks.** A Talos upgrade also runs `CheckPair(target, clusterK8s)`; if Kubernetes is too old the error
+  says to upgrade Kubernetes first. A Kubernetes upgrade runs `CheckPair(clusterTalos, target)`; if the target is
+  too new the error says to upgrade Talos first.
+- **Errors.** `*versions.CheckError{Check, Reason, Code}` maps directly to a Connect code:
+
+  | Reason | Code |
+  |---|---|
+  | `invalid_version`, `k8s_out_of_range`, `minor_skip`, `downgrade`, `sdk_upgrade_path` | `CodeInvalidArgument` |
+  | `above_ceiling`, `upgrade_other_first`, `unknown_release` | `CodeFailedPrecondition` |
+
+  The plan's reason list gained `invalid_version`, `downgrade`, and `sdk_upgrade_path` so parse errors,
+  cross-minor Kubernetes downgrades, and SDK-denied host versions are not mislabeled.
+
+## Inventory, existence, and defaults
+
+- Versions are stored canonically as `vMAJOR.MINOR.PATCH` (input without `v` is accepted and normalized).
+- `talos_releases` / `kubernetes_releases` hold every known release with `source ∈ {seed, sync, manual}`.
+  Above-ceiling Talos releases are stored too; "needs Sigils upgrade" is computed at read time, never stored.
+- **Existence check (`unknown_release`).** A requested version must exist in the inventory only when the
+  inventory is authoritative for that minor, i.e. it holds at least one `source='sync'` release in the same minor.
+  Seed-only or air-gapped installs keep accepting any SDK-supported patch. This rejects typos such as `v1.14.99`
+  once sync has run, without making the inventory a support gate (`S-0014 R1`).
+- **Default resolution.** `mode='latest'`: newest Talos release ≤ ceiling, then the newest Kubernetes release that
+  passes `CheckPair` with it. `mode='pinned'`: the stored pair, re-checked on every use; an invalid pin returns
+  `CodeFailedPrecondition` and sets `sigils_version_default_invalid 1` (`S-0014 R4`).
+- **Partial requests.** Only Talos given → newest known Kubernetes passing `CheckPair`. Only Kubernetes given →
+  newest known Talos ≤ ceiling that supports it. The stored cluster versions are the per-cluster override.
+- **Seed (every startup, idempotent).** Upsert the SDK Talos tag and `constants.DefaultKubernetesVersion`
+  (`source='seed'`), backfill every existing cluster's versions, and insert `version_defaults` as `latest` if
+  absent.
+
+## Image Factory data
+
+`talos_release_artifacts(talos_version, kind ∈ {extension, overlay}, name, ref, digest, description)` is filled by
+sync from `/version/{v}/extensions/official` and `/version/{v}/overlays/official` for supported releases that have
+no artifacts yet (releases are immutable, so each is fetched once; at most 20 per run). `GetTalosRelease` returns
+them so operators can check which extensions and overlays a target release offers before editing the
+`SchematicRule` that selects the schematic; `SchematicRule` resolution itself is unchanged.
+
+## Sync (phase 2)
+
+- Sources (stdlib `net/http`, no provider SDK, `S-0008 R1`):
+  - Talos: Image Factory `GET /versions`; GitHub `GET /repos/siderolabs/talos/releases` as fallback.
+  - Kubernetes: `ghcr.io` anonymous token + `GET /v2/siderolabs/kubelet/tags/list` (Link pagination);
+    `dl.k8s.io/release/stable-1.NN.txt` per relevant minor as fallback.
+  - `mirror_url`: when set it replaces all sources with one JSON document (`talos`, `kubernetes`,
+    `talos_artifacts`) for air-gapped installs.
+- Stable releases only (no pre-release suffix). Talos minors from `ceiling−2` upward; Kubernetes minors from
+  the lowest minimum among those Talos minors upward.
+- Each attempted source records one `version_sync_runs` row (`success` / `partial` / `failed`); at most 100 rows
+  per source are kept.
+- Trigger: periodic `versions.sync_interval` (default `6h`; `0` disables; disabled by default in `--bootstrap`),
+  plus manual `SyncVersions(dry_run)`. Config changes need a restart.
+- Leadership: `Store.TryVersionSyncLock` uses `pg_try_advisory_lock` on a dedicated connection for PostgreSQL
+  (same pattern as `S-0013 R4`) and an in-process mutex on SQLite. A replica that cannot take the lock records
+  `result="skipped_locked"` in metrics only.
+- Default changes caused by sync are audited with principal `system:version-sync` (`S-0009 R3`).
+- Sync never affects `/readyz` (`S-0013 R1`).
+
+## Metrics
+
+All `sigils_` metrics from the plan's observability table, registered on the existing registry served on
+`:9001`. `sigils_version_sync_last_success_timestamp_seconds` / `last_attempt_timestamp_seconds` are rebuilt from
+`version_sync_runs` at startup. Alerts ship as `docs/operations/prometheus/version-sync-rules.yaml`.
+
+## Rejected alternatives
+
+- **Persisted support matrix or overrides.** Drifts from the SDK and lets data widen support (`S-0014 R1`).
+- **Hand-maintained Talos-minor → K8s-range table.** Probing the SDK produces the same data without a second
+  place to update on an SDK bump.
+- **Strict existence check everywhere.** Would break air-gapped installs and seed-only databases that have only
+  two known releases.
+- **Leader election via a lease row.** The advisory lock is already used for migrations and releases itself when
+  the holder dies.
