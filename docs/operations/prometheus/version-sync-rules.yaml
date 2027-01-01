@@ -1,0 +1,69 @@
+# Example alerts for Sigils version sync and the Talos/Kubernetes version matrix (S-0014).
+# See docs/operations/version-matrix.md. Thresholds assume the default versions.sync_interval
+# of 6h: adjust the 64800s (3 x 6h) and 43200s (2 x 6h) constants if you change it.
+#
+# Only one replica runs each scheduled sync; the others re-read the persisted results, so the
+# timestamp gauges are aggregated with max() across replicas.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: sigils-version-sync
+  labels:
+    app.kubernetes.io/name: sigils
+spec:
+  groups:
+    - name: sigils-version-sync
+      rules:
+        - alert: VersionSyncStale
+          expr: |
+            time() - max by (source) (sigils_version_sync_last_success_timestamp_seconds) > 64800
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Sigils version sync from {{ $labels.source }} has not succeeded for over 3 sync intervals"
+            description: "New Talos/Kubernetes releases are not being discovered. Check `sigils versions sync status` and sigils_version_sync_errors_total."
+
+        - alert: VersionSyncFailing
+          expr: |
+            sum by (source) (increase(sigils_version_sync_runs_total{result="failed"}[1h])) > 0
+            and
+            sum by (source) (increase(sigils_version_sync_runs_total{result=~"success|partial"}[1h])) == 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "Sigils version sync from {{ $labels.source }} is failing"
+            description: "Every sync run from {{ $labels.source }} failed in the last hour. See sigils_version_sync_errors_total{source=\"{{ $labels.source }}\"} for the reason (http_status, timeout, tls, network, parse, store)."
+
+        - alert: VersionSyncNotRunning
+          expr: |
+            (
+              absent_over_time(sigils_version_sync_last_attempt_timestamp_seconds[1d])
+              or
+              time() - max(sigils_version_sync_last_attempt_timestamp_seconds) > 43200
+            )
+            and on () (max(sigils_version_sync_enabled) == 1)
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "Sigils version sync is enabled but has not run"
+            description: "No sync attempt was recorded for over 2 sync intervals while scheduled sync is enabled. Check the server logs for the sync loop."
+
+        - alert: VersionDefaultInvalid
+          expr: max(sigils_version_default_invalid) == 1
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "The Sigils default Talos/Kubernetes pair is not usable"
+            description: "Clusters created without explicit versions will be rejected. Usually a pinned default the compiled Talos SDK no longer supports: re-pin with `sigils versions default set --pin ...` or switch to `--latest`."
+
+        - alert: SigilsUpgradeAvailable
+          expr: max(sigils_version_releases_above_ceiling{kind="talos"}) > 0
+          for: 7d
+          labels:
+            severity: info
+          annotations:
+            summary: "Talos releases newer than this Sigils build supports are available"
+            description: "Upgrading to them requires a Sigils release built with a newer Talos SDK (see sigils_version_sdk_ceiling_info)."

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -263,4 +264,14 @@ func (s *Store) PruneVersionSyncRuns(ctx context.Context, source string, keep in
 	}
 	n, err := s.q.PruneVersionSyncRuns(ctx, sqlcgen.PruneVersionSyncRunsParams{Source: source, KeepCount: int64(keep)})
 	return n, mapErr(err)
+}
+
+// TryVersionSyncLock implements store.Store with an in-process mutex.
+func (s *Store) TryVersionSyncLock(_ context.Context) (func(), bool, error) {
+	if s.versionSyncMu == nil || !s.versionSyncMu.TryLock() {
+		return func() {}, false, nil
+	}
+	var once sync.Once
+	mu := s.versionSyncMu
+	return func() { once.Do(mu.Unlock) }, true, nil
 }

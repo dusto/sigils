@@ -3,6 +3,8 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -247,4 +249,38 @@ func (s *Store) PruneVersionSyncRuns(ctx context.Context, source string, keep in
 	keep = max(0, min(keep, 1<<31-1))
 	n, err := s.q.PruneVersionSyncRuns(ctx, sqlcgen.PruneVersionSyncRunsParams{Source: source, KeepCount: int32(keep)}) //nolint:gosec // clamped
 	return n, mapErr(err)
+}
+
+// postgresVersionSyncAdvisoryLockID is a fixed session advisory lock key ("SIGILSVS") so only
+// one replica runs each version sync (same pattern as S-0013 R4 migrations).
+const postgresVersionSyncAdvisoryLockID int64 = 0x534947494c535653
+
+// TryVersionSyncLock implements store.Store with pg_try_advisory_lock held on a dedicated
+// connection until the returned release function runs.
+func (s *Store) TryVersionSyncLock(ctx context.Context) (func(), bool, error) {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return func() {}, false, fmt.Errorf("acquire postgres connection for version sync lock: %w", err)
+	}
+	var ok bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, postgresVersionSyncAdvisoryLockID).Scan(&ok); err != nil {
+		conn.Release()
+		return func() {}, false, fmt.Errorf("try version sync advisory lock: %w", err)
+	}
+	if !ok {
+		conn.Release()
+		return func() {}, false, nil
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, postgresVersionSyncAdvisoryLockID); err != nil {
+				// Dropping the session is the only safe way to guarantee the lock is released.
+				_ = conn.Conn().Close(unlockCtx)
+			}
+			conn.Release()
+		})
+	}, true, nil
 }

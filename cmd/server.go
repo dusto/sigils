@@ -69,12 +69,28 @@ type ServerLifecycleConfigFile struct {
 	ReloadInterval  string `yaml:"reload_interval,omitempty"`
 }
 
+// VersionsConfigFile configures release inventory sync (S-0014). Changes take effect on restart.
+type VersionsConfigFile struct {
+	// SyncInterval between scheduled syncs (Go duration). Default "6h"; "0" disables scheduled
+	// sync. Defaults to disabled in --bootstrap mode unless set explicitly.
+	SyncInterval string `yaml:"sync_interval,omitempty"`
+	// MirrorURL replaces every upstream with one JSON document (air-gapped installs).
+	MirrorURL          string `yaml:"mirror_url,omitempty"`
+	ImageFactoryURL    string `yaml:"image_factory_url,omitempty"`
+	GitHubAPIURL       string `yaml:"github_api_url,omitempty"`
+	KubeletRegistryURL string `yaml:"kubelet_registry_url,omitempty"`
+	DLK8sURL           string `yaml:"dl_k8s_io_url,omitempty"`
+	// CAFile replaces the system roots for upstream/mirror TLS verification.
+	CAFile string `yaml:"ca_file,omitempty"`
+}
+
 // ServerConfigFile is the declarative YAML server configuration file.
 type ServerConfigFile struct {
 	Auth      auth.Config               `yaml:"auth"`
 	TLS       ServerTLSConfigFile       `yaml:"tls,omitempty"`
 	Server    ServerLifecycleConfigFile `yaml:"server,omitempty"`
 	Enrichers []EnricherConfig          `yaml:"enrichers,omitempty"`
+	Versions  VersionsConfigFile        `yaml:"versions,omitempty"`
 	Reconcile struct {
 		Interval string `yaml:"interval,omitempty"`
 		Disabled bool   `yaml:"disabled,omitempty"`
@@ -501,7 +517,8 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				"sdk_version", versions.SDKVersion(),
 				"talos_ceiling", versions.Ceiling().String())
 			versionChecker := versions.NewChecker(versions.NewMetrics(registry))
-			versionCatalog := catalog.New(st, versionChecker, catalog.NewMetrics(registry))
+			catalogMetrics := catalog.NewMetrics(registry)
+			versionCatalog := catalog.New(st, versionChecker, catalogMetrics)
 			if _, err := versionCatalog.NoteSeed(ctx, seedRes); err != nil {
 				return fmt.Errorf("resolve default versions: %w", err)
 			}
@@ -541,6 +558,15 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				logger.Warn("failed to reconcile pending master key activation on startup", "error", err)
 			}
 
+			syncCfg, err := resolveVersionSyncConfig(fileCfg.Versions, bootstrapMode, effectivePQCOnly)
+			if err != nil {
+				return err
+			}
+			versionSyncer := catalog.NewSyncer(versionCatalog, syncCfg, catalogMetrics, logger, auditLogger.Record)
+			if err := versionSyncer.RestoreMetrics(ctx); err != nil {
+				logger.Warn("failed to restore version sync metrics", "error", err)
+			}
+
 			credHandler := api.NewCredentialHandler(st, km, nil, authz, fileCfg.Auth.DefaultKubeconfigAuth)
 			svcs := api.NewServices(api.Dependencies{
 				Store:          st,
@@ -554,6 +580,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				AuthHandler:    api.NewAuthHandler(st),
 				CredHandler:    credHandler,
 				VersionCatalog: versionCatalog,
+				VersionSyncer:  versionSyncer,
 			})
 
 			// Wire executor: built-in local (default) or remote gRPC/Unix-socket plugin (S-0008 R1, R2).
@@ -575,6 +602,13 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				bgTasks          []func(ctx context.Context) error
 				reconcileUpdates chan local.ReconcileSettings
 			)
+			if versionSyncer.Enabled() {
+				// Upstream sync failures only show up in metrics and GetSyncStatus; they never
+				// affect readiness (S-0013 R1).
+				bgTasks = append(bgTasks, versionSyncer.Run)
+			}
+			logger.Info("version sync configured", "enabled", versionSyncer.Enabled(),
+				"interval", syncCfg.Interval.String(), "mirror", syncCfg.MirrorURL != "")
 			if mode == "grpc" {
 				remoteExec, err := plugin.NewRemoteExecutor(plugin.ClientConfig{
 					Endpoint:    ep,
@@ -865,4 +899,41 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// resolveVersionSyncConfig turns the versions: block into a catalog.SyncConfig. Scheduled sync
+// defaults to catalog.DefaultSyncInterval, or to disabled in --bootstrap mode.
+func resolveVersionSyncConfig(fc VersionsConfigFile, bootstrap, pqcOnly bool) (catalog.SyncConfig, error) {
+	cfg := catalog.SyncConfig{
+		Interval:           catalog.DefaultSyncInterval,
+		MirrorURL:          strings.TrimSpace(fc.MirrorURL),
+		ImageFactoryURL:    strings.TrimSpace(fc.ImageFactoryURL),
+		GitHubAPIURL:       strings.TrimSpace(fc.GitHubAPIURL),
+		KubeletRegistryURL: strings.TrimSpace(fc.KubeletRegistryURL),
+		DLK8sURL:           strings.TrimSpace(fc.DLK8sURL),
+	}
+	switch raw := strings.TrimSpace(fc.SyncInterval); {
+	case raw == "" && bootstrap:
+		cfg.Interval = 0
+	case raw == "0":
+		cfg.Interval = 0
+	case raw != "":
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return cfg, fmt.Errorf("versions.sync_interval: %w", err)
+		}
+		if d > 0 && d < time.Minute {
+			return cfg, fmt.Errorf("versions.sync_interval %s is below the 1m minimum", d)
+		}
+		cfg.Interval = d
+	}
+	if err := cfg.Validate(); err != nil {
+		return cfg, err
+	}
+	client, err := catalog.NewSyncHTTPClient(pqcOnly, strings.TrimSpace(fc.CAFile))
+	if err != nil {
+		return cfg, err
+	}
+	cfg.HTTPClient = client
+	return cfg, nil
 }

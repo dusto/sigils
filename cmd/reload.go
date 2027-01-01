@@ -521,6 +521,15 @@ func (rc *reloadController) reloadConfig(ctx context.Context, force, applyTLSOnU
 	if nextCfg.Server != rc.currentCfg.Server {
 		rc.logger.Warn("server lifecycle duration changes require server restart; keeping active lifecycle timings")
 	}
+	// Version sync settings are restart-only but validated now so a bad edit is caught before
+	// the next restart (S-0014).
+	if _, vErr := resolveVersionSyncConfig(nextCfg.Versions, false, false); vErr != nil {
+		rc.recordConfigError()
+		return false, vErr
+	}
+	if nextCfg.Versions != rc.currentCfg.Versions {
+		rc.logger.Warn("versions sync settings change requires server restart; keeping active sync configuration")
+	}
 
 	// 1. Validate reconcile settings using the same rules enforced at startup.
 	var nextReconcile local.ReconcileSettings

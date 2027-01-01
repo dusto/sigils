@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dusto/sigils/internal/api"
 	"github.com/dusto/sigils/internal/repository/sqlite"
@@ -75,6 +76,42 @@ func TestVersionsCLI(t *testing.T) {
 			}
 			if tt.wantOut != "" && !strings.Contains(out.String(), tt.wantOut) {
 				t.Fatalf("output does not contain %q:\n%s", tt.wantOut, out.String())
+			}
+		})
+	}
+}
+
+func TestResolveVersionSyncConfig(t *testing.T) {
+	tests := []struct {
+		name         string
+		fc           VersionsConfigFile
+		bootstrap    bool
+		wantInterval time.Duration
+		wantErr      string
+	}{
+		{name: "server default", wantInterval: catalog.DefaultSyncInterval},
+		{name: "bootstrap default is off", bootstrap: true, wantInterval: 0},
+		{name: "bootstrap explicit interval", bootstrap: true, fc: VersionsConfigFile{SyncInterval: "12h"}, wantInterval: 12 * time.Hour},
+		{name: "explicit zero disables", fc: VersionsConfigFile{SyncInterval: "0"}, wantInterval: 0},
+		{name: "below minimum", fc: VersionsConfigFile{SyncInterval: "10s"}, wantErr: "below the 1m minimum"},
+		{name: "unparsable", fc: VersionsConfigFile{SyncInterval: "daily"}, wantErr: "versions.sync_interval"},
+		{name: "plain http mirror", fc: VersionsConfigFile{MirrorURL: "http://mirror.example/v.json"}, wantErr: "must use https"},
+		{name: "missing CA file", fc: VersionsConfigFile{CAFile: "/nonexistent/ca.pem"}, wantErr: "root CA"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := resolveVersionSyncConfig(tt.fc, tt.bootstrap, false)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Interval != tt.wantInterval || cfg.HTTPClient == nil {
+				t.Fatalf("interval = %v (client %v), want %v", cfg.Interval, cfg.HTTPClient != nil, tt.wantInterval)
 			}
 		})
 	}

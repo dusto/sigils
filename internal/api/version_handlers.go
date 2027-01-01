@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
@@ -19,11 +20,109 @@ import (
 // VersionHandler implements sigilsv1connect.VersionServiceHandler (S-0014).
 type VersionHandler struct {
 	catalog *catalog.Catalog
+	syncer  *catalog.Syncer
 }
 
-// NewVersionHandler constructs a VersionHandler over a catalog.
-func NewVersionHandler(c *catalog.Catalog) *VersionHandler {
-	return &VersionHandler{catalog: c}
+// NewVersionHandler constructs a VersionHandler over a catalog and an optional syncer.
+func NewVersionHandler(c *catalog.Catalog, syncer *catalog.Syncer) *VersionHandler {
+	return &VersionHandler{catalog: c, syncer: syncer}
+}
+
+var errSyncNotConfigured = connect.NewError(connect.CodeFailedPrecondition, errors.New("version sync is not configured on this server"))
+
+// SyncVersions handles the SyncVersions ConnectRPC method (admin; audited by policy). Upstream
+// failures are reported per source in the response rather than as an RPC error.
+func (h *VersionHandler) SyncVersions(ctx context.Context, req *connect.Request[sigilsv1.SyncVersionsRequest]) (*connect.Response[sigilsv1.SyncVersionsResponse], error) {
+	if h.syncer == nil {
+		return nil, errSyncNotConfigured
+	}
+	res, err := h.syncer.Sync(ctx, catalog.TriggerManual, req.Msg.GetDryRun())
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	resp := &sigilsv1.SyncVersionsResponse{
+		Skipped:        res.Skipped,
+		SkippedReason:  res.SkippedReason,
+		DryRun:         res.DryRun,
+		Defaults:       protoVersionDefaults(res.Defaults),
+		DefaultChanged: res.DefaultChanged,
+	}
+	for i := range res.Runs {
+		r := protoSyncRun(&res.Runs[i].VersionSyncRun)
+		r.Discovered = res.Runs[i].Discovered
+		resp.Runs = append(resp.Runs, r)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+// GetSyncStatus handles the GetSyncStatus ConnectRPC method.
+func (h *VersionHandler) GetSyncStatus(ctx context.Context, _ *connect.Request[sigilsv1.GetSyncStatusRequest]) (*connect.Response[sigilsv1.GetSyncStatusResponse], error) {
+	if h.syncer == nil {
+		return nil, errSyncNotConfigured
+	}
+	st, err := h.syncer.Status(ctx)
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	resp := &sigilsv1.GetSyncStatusResponse{Enabled: st.Enabled, MirrorUrl: st.MirrorURL}
+	if st.Interval > 0 {
+		resp.Interval = durationpb.New(st.Interval)
+	}
+	if !st.NextRun.IsZero() {
+		resp.NextRunAt = timestamppb.New(st.NextRun)
+	}
+	for _, src := range st.Sources {
+		ss := &sigilsv1.SourceSyncStatus{Source: src.Source, LastRun: protoSyncRun(src.LastRun)}
+		if src.LastSuccess != nil {
+			ss.LastSuccessAt = timestamppb.New(src.LastSuccess.StartedAt)
+		}
+		resp.Sources = append(resp.Sources, ss)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+// GetTalosRelease handles the GetTalosRelease ConnectRPC method: one Talos release with SDK
+// support and the Image Factory extensions/overlays recorded for it.
+func (h *VersionHandler) GetTalosRelease(ctx context.Context, req *connect.Request[sigilsv1.GetTalosReleaseRequest]) (*connect.Response[sigilsv1.GetTalosReleaseResponse], error) {
+	v, err := versions.Canonical(req.Msg.GetVersion())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	st := store.FromContext(ctx, h.catalog.Store())
+	r, err := st.GetRelease(ctx, store.ReleaseKindTalos, v)
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	arts, err := st.ListTalosReleaseArtifacts(ctx, v)
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
+	resp := &sigilsv1.GetTalosReleaseResponse{Release: protoTalosRelease(catalog.TalosInfo(r))}
+	for _, a := range arts {
+		pa := &sigilsv1.ReleaseArtifact{Name: a.Name, Ref: a.Ref, Digest: a.Digest, Description: a.Description}
+		if a.Kind == store.ArtifactKindOverlay {
+			resp.Overlays = append(resp.Overlays, pa)
+		} else {
+			resp.Extensions = append(resp.Extensions, pa)
+		}
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func protoSyncRun(r *store.VersionSyncRun) *sigilsv1.VersionSyncRun {
+	if r == nil {
+		return nil
+	}
+	return &sigilsv1.VersionSyncRun{
+		Source:            r.Source,
+		Trigger:           r.Trigger,
+		StartedAt:         timestamppb.New(r.StartedAt),
+		FinishedAt:        optionalTimestamp(r.FinishedAt),
+		Result:            r.Result,
+		Error:             r.Error,
+		AddedCount:        int32(min(r.AddedCount, 1<<31-1)),        //nolint:gosec // clamped
+		AboveCeilingCount: int32(min(r.AboveCeilingCount, 1<<31-1)), //nolint:gosec // clamped
+	}
 }
 
 // ListVersions handles the ListVersions ConnectRPC method.
