@@ -148,11 +148,19 @@ func applyMigrations(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("begin migration %d tx: %w", ver, err)
 		}
 		skipDDL := false
-		if ver == 2 {
+		switch ver {
+		case 2:
 			hasCol, colErr := sqliteTableHasColumn(ctx, tx, "machines", "applying_owner")
 			if colErr != nil {
 				_ = tx.Rollback()
 				return fmt.Errorf("check machines.applying_owner before migration %d: %w", ver, colErr)
+			}
+			skipDDL = hasCol
+		case 3:
+			hasCol, colErr := sqliteTableHasColumn(ctx, tx, "machines", "operation_generation")
+			if colErr != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("check machines.operation_generation before migration %d: %w", ver, colErr)
 			}
 			skipDDL = hasCol
 		}
@@ -627,6 +635,7 @@ func (s *Store) CreateMachine(ctx context.Context, m *store.Machine) error {
 			ProvisioningState:    m.ProvisioningState,
 			SyncStatus:           m.SyncStatus,
 			ApplyingOwner:        m.ApplyingOwner,
+			OperationGeneration:  m.OperationGeneration,
 			DesiredConfigHash:    m.DesiredConfigHash,
 			AppliedConfigHash:    m.AppliedConfigHash,
 			ObservedTalosVersion: m.ObservedTalosVersion,
@@ -748,6 +757,7 @@ func (s *Store) UpdateMachine(ctx context.Context, m *store.Machine) error {
 		ProvisioningState:    m.ProvisioningState,
 		SyncStatus:           m.SyncStatus,
 		ApplyingOwner:        m.ApplyingOwner,
+		OperationGeneration:  m.OperationGeneration,
 		DesiredConfigHash:    m.DesiredConfigHash,
 		AppliedConfigHash:    m.AppliedConfigHash,
 		ObservedTalosVersion: m.ObservedTalosVersion,
@@ -1665,6 +1675,7 @@ func toMachine(r sqlcgen.Machine) *store.Machine {
 		ProvisioningState:    r.ProvisioningState,
 		SyncStatus:           r.SyncStatus,
 		ApplyingOwner:        r.ApplyingOwner,
+		OperationGeneration:  r.OperationGeneration,
 		DesiredConfigHash:    r.DesiredConfigHash,
 		AppliedConfigHash:    r.AppliedConfigHash,
 		ObservedTalosVersion: r.ObservedTalosVersion,

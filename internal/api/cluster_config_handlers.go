@@ -742,6 +742,7 @@ func (h *ConfigHandler) RenderBootstrapConfig(ctx context.Context, req *connect.
 			if cur.SyncStatus == "" || cur.SyncStatus == "pending_bootstrap" {
 				cur.SyncStatus = "bootstrap_applied"
 				cur.DesiredConfigHash = res.DesiredConfigHash
+				cur.OperationGeneration++
 				return tx.UpdateMachine(ctx, cur)
 			}
 			return nil

@@ -218,6 +218,7 @@ func (h *Handler) handleMachineConfig(w http.ResponseWriter, r *http.Request) {
 	if matched.SyncStatus == "" || matched.SyncStatus == "pending_bootstrap" {
 		matched.SyncStatus = "bootstrap_applied"
 		matched.DesiredConfigHash = res.DesiredConfigHash
+		matched.OperationGeneration++
 		_ = h.store.UpdateMachine(r.Context(), matched)
 	}
 

@@ -427,8 +427,33 @@ func (e *Executor) runDecommission(ctx context.Context, req *pluginv1.StartOpera
 		if err != nil {
 			return err
 		}
-		if req.GetClusterId() == "" || m.ManagementAddress == "" {
-			continue
+		clusterID := strings.TrimSpace(req.GetClusterId())
+		if clusterID == "" && m.ClusterID != nil {
+			clusterID = strings.TrimSpace(*m.ClusterID)
+		}
+		if clusterID == "" {
+			err := fmt.Errorf("cannot decommission machine %q: machine is not assigned to a cluster", m.Name)
+			_ = e.report(ctx, &ProgressUpdate{
+				OperationID:  req.GetOperationId(),
+				MachineID:    m.ID,
+				Status:       "FAILED",
+				Step:         "decommission",
+				Message:      err.Error(),
+				ErrorMessage: err.Error(),
+			})
+			return err
+		}
+		if strings.TrimSpace(m.ManagementAddress) == "" {
+			err := fmt.Errorf("cannot decommission machine %q: management_address is empty", m.Name)
+			_ = e.report(ctx, &ProgressUpdate{
+				OperationID:  req.GetOperationId(),
+				MachineID:    m.ID,
+				Status:       "FAILED",
+				Step:         "decommission",
+				Message:      err.Error(),
+				ErrorMessage: err.Error(),
+			})
+			return err
 		}
 		if err := e.report(ctx, &ProgressUpdate{
 			OperationID: req.GetOperationId(),
@@ -439,7 +464,7 @@ func (e *Executor) runDecommission(ctx context.Context, req *pluginv1.StartOpera
 		}); err != nil {
 			return err
 		}
-		tcYAML, err := e.mintEphemeralTalosConfig(ctx, req.GetClusterId(), m.ManagementAddress)
+		tcYAML, err := e.mintEphemeralTalosConfig(ctx, clusterID, m.ManagementAddress)
 		if err != nil {
 			return err
 		}

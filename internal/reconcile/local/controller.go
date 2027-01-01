@@ -259,6 +259,7 @@ func (c *ReconcileController) RecoverStaleApplying(ctx context.Context) error {
 			}
 			fresh.SyncStatus = recoverStatus
 			fresh.ApplyingOwner = ""
+			fresh.OperationGeneration++
 			if err := tx.UpdateMachine(ctx, fresh); err != nil {
 				return err
 			}
@@ -628,6 +629,7 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		fresh.DesiredConfigHash = res.DesiredConfigHash
 		fresh.SyncStatus = "applying"
 		fresh.ApplyingOwner = claimOwner
+		fresh.OperationGeneration++
 		if err := tx.UpdateMachine(ctx, fresh); err != nil {
 			return err
 		}

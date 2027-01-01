@@ -99,6 +99,7 @@ type Machine struct {
 	CreatedAt            string
 	UpdatedAt            string
 	ApplyingOwner        string
+	OperationGeneration  int64
 }
 
 type MachineIdentifier struct {

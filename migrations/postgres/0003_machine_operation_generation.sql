@@ -1,0 +1,1 @@
+ALTER TABLE machines ADD COLUMN IF NOT EXISTS operation_generation BIGINT NOT NULL DEFAULT 0;

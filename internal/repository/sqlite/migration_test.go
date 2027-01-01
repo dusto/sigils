@@ -25,20 +25,27 @@ func TestSQLiteMigration0001To0002(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read 0002_machine_applying_owner.sql: %v", err)
 	}
+	ddl0003, err := fs.ReadFile(migrations.SQLiteFS, "sqlite/0003_machine_operation_generation.sql")
+	if err != nil {
+		t.Fatalf("read 0003_machine_operation_generation.sql: %v", err)
+	}
 
 	tests := []struct {
 		name        string
 		preSeed0002 bool
+		preSeed0003 bool
 		seedMachine bool
 	}{
 		{
-			name:        "upgrades legacy 0001 schema and preserves existing machines",
+			name:        "upgrades legacy 0001 schema through 0003 and preserves existing machines",
 			preSeed0002: false,
+			preSeed0003: false,
 			seedMachine: true,
 		},
 		{
-			name:        "idempotent when applying_owner column already exists on version 1 DB",
+			name:        "idempotent when applying_owner and operation_generation columns already exist on version 1 DB",
 			preSeed0002: true,
+			preSeed0003: true,
 			seedMachine: true,
 		},
 	}
@@ -60,6 +67,11 @@ func TestSQLiteMigration0001To0002(t *testing.T) {
 			if tc.preSeed0002 {
 				if _, err := rawDB.ExecContext(ctx, string(ddl0002)); err != nil {
 					t.Fatalf("exec 0002 pre-seed: %v", err)
+				}
+			}
+			if tc.preSeed0003 {
+				if _, err := rawDB.ExecContext(ctx, string(ddl0003)); err != nil {
+					t.Fatalf("exec 0003 pre-seed: %v", err)
 				}
 			}
 			now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -95,20 +107,22 @@ func TestSQLiteMigration0001To0002(t *testing.T) {
 				if err != nil {
 					t.Fatalf("GetMachine pre-0002 row: %v", err)
 				}
-				if m.Name != "legacy-node" || m.ApplyingOwner != "" {
+				if m.Name != "legacy-node" || m.ApplyingOwner != "" || m.OperationGeneration != 0 {
 					t.Fatalf("unexpected migrated machine: %+v", m)
 				}
 				m.SyncStatus = "applying"
 				m.ApplyingOwner = store.ApplyOwnerOperation("op-123")
+				m.OperationGeneration = 4
 				if err := st.UpdateMachine(ctx, m); err != nil {
-					t.Fatalf("UpdateMachine after 0002 migration: %v", err)
+					t.Fatalf("UpdateMachine after 0003 migration: %v", err)
 				}
 				updated, err := st.GetMachine(ctx, "m-legacy")
 				if err != nil {
 					t.Fatalf("GetMachine after update: %v", err)
 				}
-				if updated.ApplyingOwner != "op:op-123" || updated.SyncStatus != "applying" {
-					t.Fatalf("expected updated applying_owner persisted, got status=%q owner=%q", updated.SyncStatus, updated.ApplyingOwner)
+				if updated.ApplyingOwner != "op:op-123" || updated.SyncStatus != "applying" || updated.OperationGeneration != 4 {
+					t.Fatalf("expected updated applying_owner and operation_generation persisted, got status=%q owner=%q gen=%d",
+						updated.SyncStatus, updated.ApplyingOwner, updated.OperationGeneration)
 				}
 			}
 		})

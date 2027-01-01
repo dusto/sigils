@@ -677,3 +677,109 @@ func TestGetOperationStatusAndCancelAreRaceFree(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalExecutorDecommissionFailsWhenPrerequisitesMissing(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name      string
+		clusterID bool
+		mgmtAddr  string
+	}{
+		{
+			name:      "missing cluster_id fails explicitly instead of skipping",
+			clusterID: false,
+			mgmtAddr:  "10.0.0.55",
+		},
+		{
+			name:      "missing management_address fails explicitly instead of skipping",
+			clusterID: true,
+			mgmtAddr:  "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "decomm.db"))
+			if err != nil {
+				t.Fatalf("sqlite.Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			km, err := sigilscrypto.NewEphemeralKeyManager()
+			if err != nil {
+				t.Fatalf("NewEphemeralKeyManager: %v", err)
+			}
+			eng := talos.NewEngine(st, km)
+
+			var cID string
+			var cIDPtr *string
+			if tc.clusterID {
+				bundle, err := talos.GenerateSecretsBundle("v1.14.9")
+				if err != nil {
+					t.Fatalf("GenerateSecretsBundle: %v", err)
+				}
+				enc, nonce, keyID, err := talos.SealSecretsBundle(ctx, km, bundle)
+				if err != nil {
+					t.Fatalf("SealSecretsBundle: %v", err)
+				}
+				c := &store.Cluster{
+					Name:              "decomm-c",
+					Endpoint:          "https://decomm-c.internal:6443",
+					TalosVersion:      "v1.14.9",
+					KubernetesVersion: "v1.33.0",
+					SecretsBundleEnc:  enc,
+					SecretsNonce:      nonce,
+					SecretsKeyID:      keyID,
+				}
+				if err := st.CreateCluster(ctx, c); err != nil {
+					t.Fatalf("CreateCluster: %v", err)
+				}
+				cID = c.ID
+				cIDPtr = &cID
+			}
+
+			m := &store.Machine{
+				Name:              "decomm-w1",
+				ClusterID:         cIDPtr,
+				Role:              "worker",
+				ManagementAddress: tc.mgmtAddr,
+			}
+			if err := st.CreateMachine(ctx, m); err != nil {
+				t.Fatalf("CreateMachine: %v", err)
+			}
+
+			var updates []*ProgressUpdate
+			exec := NewExecutor(st, km, nil, eng, &fakeNodeClient{}, func(_ context.Context, ev *ProgressUpdate) error {
+				updates = append(updates, ev)
+				return nil
+			})
+			exec.SetSyncMode(true)
+
+			opID := "op-decomm-missing"
+			if _, err := exec.StartOperation(ctx, &pluginv1.StartOperationRequest{
+				OperationId: opID,
+				Kind:        "DECOMMISSION_MACHINE",
+				ClusterId:   cID,
+				MachineIds:  []string{m.ID},
+			}); err != nil {
+				t.Fatalf("StartOperation: %v", err)
+			}
+			stResp, err := exec.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: opID})
+			if err != nil {
+				t.Fatalf("GetOperationStatus: %v", err)
+			}
+			if stResp.GetStatus() != "FAILED" {
+				t.Fatalf("executor status = %q, want FAILED (detail=%q)", stResp.GetStatus(), stResp.GetErrorDetail())
+			}
+			sawMachineFailed := false
+			for _, u := range updates {
+				if u.MachineID == m.ID && u.Status == "FAILED" {
+					sawMachineFailed = true
+				}
+			}
+			if !sawMachineFailed {
+				t.Fatalf("expected per-machine FAILED progress report, got %+v", updates)
+			}
+		})
+	}
+}

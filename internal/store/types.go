@@ -165,6 +165,7 @@ type Machine struct {
 	ProvisioningState    string                `json:"provisioning_state"`
 	SyncStatus           string                `json:"sync_status"`
 	ApplyingOwner        string                `json:"applying_owner,omitempty"`
+	OperationGeneration  int64                 `json:"operation_generation,omitempty"`
 	DesiredConfigHash    string                `json:"desired_config_hash"`
 	AppliedConfigHash    string                `json:"applied_config_hash"`
 	ObservedTalosVersion string                `json:"observed_talos_version"`
