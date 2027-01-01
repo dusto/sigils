@@ -5,7 +5,7 @@
    `sigils_version_check_rejections_total` and `sigils_version_sdk_ceiling_info` (`S-0014 R1`–`R3`).
 2. [x] Migrations and `Store` methods for releases, Image Factory artifacts, defaults, and sync runs on both
    backends, plus contract tests, seed, and backfill (`S-0001 R1`, `S-0001 R2`).
-3. [ ] `VersionService` proto, `rpc_auth`, handlers, and `sigils versions` CLI. Add
+3. [x] `VersionService` proto, `rpc_auth`, handlers, and `sigils versions` CLI. Add
    `sigils_version_default_info`, `sigils_version_default_invalid`, and `sigils_version_default_changes_total`
    (`S-0003 R3`, `S-0012 R1`, `S-0014 R4`).
 4. [ ] Wire checks into `CreateCluster`, `ImportCluster`, `UpdateCluster`, `UpgradeTalos`, and

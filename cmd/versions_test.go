@@ -1,0 +1,81 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/dusto/sigils/internal/api"
+	"github.com/dusto/sigils/internal/repository/sqlite"
+	"github.com/dusto/sigils/internal/versions/catalog"
+)
+
+func TestVersionsCLI(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := catalog.Seed(ctx, st, nil); err != nil {
+		t.Fatal(err)
+	}
+	mux := api.NewMux(api.NewServices(api.Dependencies{Store: st}))
+	p := new(http.Protocols)
+	p.SetHTTP1(true)
+	p.SetUnencryptedHTTP2(true)
+	srv := httptest.NewUnstartedServer(mux)
+	srv.Config.Protocols = p
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+		wantOut string
+	}{
+		{name: "list", args: []string{"versions", "list"}, wantOut: `"talos_ceiling": "v1.14"`},
+		{name: "check ok", args: []string{"versions", "check", "--talos", "v1.14.9", "--kubernetes", "v1.37.1"}, wantOut: `"ok": true`},
+		{
+			name:    "check failure exits non-zero",
+			args:    []string{"versions", "check", "--talos", "v1.14.9", "--current-talos", "v1.12.0", "--current-kubernetes", "v1.34.0"},
+			wantErr: errVersionCheckFailed.Error(), wantOut: `"reason": "minor_skip"`,
+		},
+		{name: "default set needs a mode", args: []string{"versions", "default", "set"}, wantErr: "one of --pin or --latest"},
+		{name: "pin needs both versions", args: []string{"versions", "default", "set", "--pin", "--talos", "v1.14.9"}, wantErr: "--pin requires"},
+		{name: "latest takes no versions", args: []string{"versions", "default", "set", "--latest", "--talos", "v1.14.9"}, wantErr: "--latest does not take"},
+		{name: "pin and latest are exclusive", args: []string{"versions", "default", "set", "--pin", "--latest"}, wantErr: "none of the others can be"},
+		{name: "pin via CLI", args: []string{"versions", "default", "set", "--pin", "--talos", "v1.14.9", "--kubernetes", "v1.37.1"}, wantOut: `"mode": "VERSION_DEFAULT_MODE_PINNED"`},
+		{name: "add release bad kind", args: []string{"versions", "add-release", "--kind", "helm", "--version", "v1.0.0"}, wantErr: "--kind must be"},
+		{name: "add release", args: []string{"versions", "add-release", "--kind", "k8s", "--version", "v1.36.2"}, wantOut: `"added": true`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := NewRoot(nil, nil)
+			var out bytes.Buffer
+			root.SetOut(&out)
+			root.SetErr(&bytes.Buffer{})
+			root.SetArgs(append([]string{"--config", filepath.Join(t.TempDir(), "none.yaml"), "--endpoint", srv.URL, "--h2c", "--token", "x"}, tt.args...))
+			err := root.ExecuteContext(ctx)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tt.wantErr)
+				}
+				if tt.wantErr == errVersionCheckFailed.Error() && !errors.Is(err, errVersionCheckFailed) {
+					t.Fatalf("err = %v, want errVersionCheckFailed", err)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v (output %s)", err, out.String())
+			}
+			if tt.wantOut != "" && !strings.Contains(out.String(), tt.wantOut) {
+				t.Fatalf("output does not contain %q:\n%s", tt.wantOut, out.String())
+			}
+		})
+	}
+}

@@ -500,6 +500,11 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				"defaults_initialized", seedRes.DefaultsInitialized,
 				"sdk_version", versions.SDKVersion(),
 				"talos_ceiling", versions.Ceiling().String())
+			versionChecker := versions.NewChecker(versions.NewMetrics(registry))
+			versionCatalog := catalog.New(st, versionChecker, catalog.NewMetrics(registry))
+			if _, err := versionCatalog.NoteSeed(ctx, seedRes); err != nil {
+				return fmt.Errorf("resolve default versions: %w", err)
+			}
 
 			km, err := sigilscrypto.LoadOrCreateKeyFile(keyFile)
 			if err != nil {
@@ -548,6 +553,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				OpAccess:       api.OpAccessFromAuthorizer(authz),
 				AuthHandler:    api.NewAuthHandler(st),
 				CredHandler:    credHandler,
+				VersionCatalog: versionCatalog,
 			})
 
 			// Wire executor: built-in local (default) or remote gRPC/Unix-socket plugin (S-0008 R1, R2).

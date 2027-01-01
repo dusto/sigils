@@ -41,6 +41,7 @@ func TestAllRegisteredSigilsV1RPCsHaveValidAuthOptions(t *testing.T) {
 		sigilsv1connect.OperationsServiceName,
 		sigilsv1connect.AuthServiceName,
 		sigilsv1connect.CredentialServiceName,
+		sigilsv1connect.VersionServiceName,
 	}
 
 	totalMethods := 0
@@ -71,8 +72,8 @@ func TestAllRegisteredSigilsV1RPCsHaveValidAuthOptions(t *testing.T) {
 	if totalMethods != len(table.methods) {
 		t.Fatalf("registered method count = %d, loaded table count = %d (unregistered service in sigils.v1?)", totalMethods, len(table.methods))
 	}
-	if totalMethods != 81 {
-		t.Fatalf("expected 81 sigils.v1 RPCs, got %d (update test if RPCs were added)", totalMethods)
+	if totalMethods != 86 {
+		t.Fatalf("expected 86 sigils.v1 RPCs, got %d (update test if RPCs were added)", totalMethods)
 	}
 }
 
