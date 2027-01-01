@@ -5,6 +5,8 @@ Living documents describing how Sigils is structured and how its components inte
 | Path | What it holds |
 |------|---------------|
 | [`system-overview.md`](system-overview.md) | Component boundaries, architecture diagram, data model, rendering pipeline, provisioning flows, active ADR rules, v1 audit summary |
+| [`version-matrix.md`](version-matrix.md) | SDK-derived Talos/Kubernetes compatibility checks, release inventory, default resolution, and upstream sync (`S-0014`) |
+| [`../operations/version-matrix.md`](../operations/version-matrix.md) | Operator guide: defaults, upgrade order, sync configuration, metrics, and alerts |
 | [`../contracts/`](../contracts/README.md) | Versioned API & plugin contracts (`control-plane-v1`, `boot-http-v1`, `plugin-v1`) |
 
 ## Rules

@@ -1,4 +1,8 @@
-# Design: version-matrix
+# Version matrix (living design)
+
+> Living document: edit in place as the system evolves; Git history is the record.
+> The permanent rules are `S-0014 R1`–`R4`; operator guidance is in
+> [`../operations/version-matrix.md`](../operations/version-matrix.md).
 
 ## Layers
 
@@ -64,7 +68,7 @@ no artifacts yet (releases are immutable, so each is fetched once; at most 20 pe
 them so operators can check which extensions and overlays a target release offers before editing the
 `SchematicRule` that selects the schematic; `SchematicRule` resolution itself is unchanged.
 
-## Sync (phase 2)
+## Sync
 
 - Sources (stdlib `net/http`, no provider SDK, `S-0008 R1`):
   - Talos: Image Factory `GET /versions`; GitHub `GET /repos/siderolabs/talos/releases` as fallback.
@@ -95,7 +99,7 @@ All `sigils_` metrics from the plan's observability table, registered on the exi
 `:9001`, plus `sigils_version_sync_enabled` (needed by the `VersionSyncNotRunning` alert). The
 `sigils_version_sync_errors_total` reason set gains `network` for transport failures that are neither
 timeouts nor TLS errors (e.g. connection refused). `sigils_version_sync_last_success_timestamp_seconds` / `last_attempt_timestamp_seconds` are rebuilt from
-`version_sync_runs` at startup. Alerts ship as `docs/operations/prometheus/version-sync-rules.yaml`.
+`version_sync_runs` at startup. Alerts ship as [`../operations/prometheus/version-sync-rules.yaml`](../operations/prometheus/version-sync-rules.yaml).
 
 ## Rejected alternatives
 

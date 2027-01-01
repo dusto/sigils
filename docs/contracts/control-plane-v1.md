@@ -3,7 +3,7 @@
 - Package: `proto/sigils/v1/*.proto` (`buf` managed)
 - Listener: ConnectRPC over HTTP/2 (`:9090` default; `127.0.0.1:9090` in `--bootstrap` mode)
 - Protocols: gRPC, gRPC-Web, Connect HTTP/JSON + gRPC reflection + health check
-- Governing rules: `S-0002 R1`, `S-0003 R1`, `S-0003 R3`, `S-0005 R2`, `S-0005 R3`, `S-0009 R1`, `S-0009 R2`, `S-0012 R1`, `S-0012 R2`, `S-0012 R3`, `S-0012 R4`, `S-0013 R1`, `S-0013 R2`, `S-0013 R3`
+- Governing rules: `S-0002 R1`, `S-0003 R1`, `S-0003 R3`, `S-0005 R2`, `S-0005 R3`, `S-0009 R1`, `S-0009 R2`, `S-0012 R1`, `S-0012 R2`, `S-0012 R3`, `S-0012 R4`, `S-0013 R1`, `S-0013 R2`, `S-0013 R3`, `S-0014 R1`, `S-0014 R2`, `S-0014 R3`, `S-0014 R4`
 
 > Living contract. Additive changes only within `sigils.v1` (`S-0003 R3`).
 
@@ -44,6 +44,7 @@
 
 ### `ClusterService`
 - `CreateCluster`, `ImportCluster`, `GetCluster`, `ListClusters`, `UpdateCluster`, `DeleteCluster` (clusters may define `kubeconfig_auth` options — OIDC / `exec` plugin command, args, env, scopes, server URL override, and default namespace — overriding server-level defaults)
+- `CreateCluster` / `ImportCluster`: omitted `talos_version` / `kubernetes_version` resolve from the global default (or the newest known release compatible with the one given); the resulting pair, and any pair produced by `UpdateCluster`, must pass the SDK compatibility check before anything is persisted. Versions are stored as `vMAJOR.MINOR.PATCH` (`S-0014 R1`, `S-0014 R3`, `S-0014 R4`)
 - `ListClusterMachines`, `PreviewSelectorMatches`
 - Selector changes re-evaluate affected machines transactionally and fail with `CodeFailedPrecondition` on overlap or unforced locked/IaC eviction (`S-0005 R2`, `S-0005 R3`)
 
@@ -82,9 +83,18 @@
 - `ReconcileCluster`
 - `DecommissionMachine` (idempotent drain + etcd leave + Talos reset)
 - `MoveMachine` (guarded by `cluster_locked` / `managed_by` unless `force=true` — `S-0005 R3`)
-- `UpgradeTalos`, `UpgradeKubernetes` (Phase 5 failure-domain-aware rolling upgrades)
+- `UpgradeTalos`, `UpgradeKubernetes` (Phase 5 failure-domain-aware rolling upgrades); targets are checked before any wave is planned: one minor at a time, no Kubernetes minor downgrade, SDK upgrade path, and the other component's compatibility ("upgrade Talos/Kubernetes first") (`S-0014 R1`, `S-0014 R2`)
 - `ReportOperationProgress` (callback RPC for remote/Temporal executors to update step state, `applied_config_hash`, `observed_talos_version`, `observed_k8s_version`, `observed_schematic_id`)
 - `GetOperation`, `ListOperations`, `WatchOperation` (server-streaming progress events)
+
+### `VersionService` *(Talos/Kubernetes version matrix — `S-0014 R1`–`R4`)*
+- `ListVersions` *(any authenticated)*: known Talos and Kubernetes releases with SDK-computed support (`supported`, `needs_sigils_upgrade`, Kubernetes range per Talos minor / Talos minors per Kubernetes release), the SDK version and Talos ceiling, and the resolved default
+- `CheckVersions` *(any authenticated)*: read-only dry-run of the pair (`talos_version` + `kubernetes_version`), Talos upgrade (`current_talos_version`), and Kubernetes upgrade (`current_kubernetes_version`) checks; returns one result per applicable check with `reason` and `message`
+- `GetDefaultVersions` *(any authenticated)*, `SetDefaultVersions(mode, talos_version, kubernetes_version)` *(admin, audited)*: `LATEST` follows the newest supported pair; `PINNED` stores a checked pair that is re-checked on every use
+- `AddRelease(kind, version, released_at)` *(admin, audited)*: records a release manually; cannot make an SDK-unsupported release usable
+- `SyncVersions(dry_run)` *(admin, audited)*: runs upstream sync now; per-source results are returned (`skipped` when another replica holds the sync lock)
+- `GetSyncStatus` *(admin, operator, viewer)*: last run and last success per source, whether scheduled sync is enabled, and the next run
+- `GetTalosRelease(version)` *(any authenticated)*: one Talos release with its Image Factory extensions and overlays
 
 ## Standard Error Mapping
 
@@ -94,6 +104,8 @@
 | RBAC policy or cluster TTL/role/group denial | `CodePermissionDenied` |
 | Multi-cluster / dual-role selector overlap, `cluster_locked`, or IaC `managed_by` conflict without `force` | `CodeFailedPrecondition` |
 | Invalid patch syntax, template missing key, or Talos `Validate` failure | `CodeInvalidArgument` |
+| Unsupported Talos/Kubernetes pair, minor-skipping or cross-minor-downgrade upgrade, SDK-denied Talos upgrade path, or malformed version | `CodeInvalidArgument` |
+| Talos above the SDK ceiling, "upgrade the other component first", unknown patch in a synced minor, or unusable default pair | `CodeFailedPrecondition` |
 | Unknown resource ID or identifier | `CodeNotFound` |
 | Duplicate unique name or `(kind, value)` identifier | `CodeAlreadyExists` |
 
@@ -104,3 +116,4 @@
 | 2026-12-26 | Initial v2 `sigils.v1` contract drafted from architecture plan |
 | 2026-12-29 | Added additive `proto/sigils/v1/options.proto` (`sigils.v1.rpc_auth`) method options across all 81 `sigils.v1` RPCs (`S-0012 R1`–`R4`) |
 | 2026-12-30 | Added Kubernetes `/healthz` and `/readyz` HTTP probes, dynamic `grpc.health.v1.Health`, and zero-downtime TLS/mTLS and config hot-reload (`S-0013 R1`–`R3`) |
+| 2027-01-01 | Added `VersionService` (8 RPCs) and SDK-derived version checks on `CreateCluster`, `ImportCluster`, `UpdateCluster`, `UpgradeTalos`, and `UpgradeKubernetes` (`S-0014 R1`–`R4`) |
