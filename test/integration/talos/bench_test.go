@@ -3,8 +3,14 @@
 package talos
 
 import (
+	"context"
+	"encoding/json"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseSizeMiB(t *testing.T) {
@@ -79,6 +85,68 @@ func TestRecordMemSamplePeaks(t *testing.T) {
 				if e.bench.peakNode[k] != v {
 					t.Fatalf("peakNode[%s] = %v, want %v", k, e.bench.peakNode[k], v)
 				}
+			}
+		})
+	}
+}
+
+func TestFinishBenchSkipsSkippedTests(t *testing.T) {
+	tests := []struct {
+		name         string
+		skip         bool
+		wantRecorded bool
+		wantPassed   bool
+	}{
+		{
+			name:         "skipped test emits no benchmark result",
+			skip:         true,
+			wantRecorded: false,
+		},
+		{
+			name:         "passing test emits benchmark result with passed true",
+			skip:         false,
+			wantRecorded: true,
+			wantPassed:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			benchFile := filepath.Join(t.TempDir(), "bench.jsonl")
+			t.Setenv("SIGILS_IT_BENCH_FILE", benchFile)
+
+			t.Run("target", func(sub *testing.T) {
+				env := &Env{
+					T:       sub,
+					RT:      &ContainerRuntime{Bin: "stub"},
+					Mode:    NetworkModePortmap,
+					Started: time.Now(),
+				}
+				env.startBench()
+				sub.Cleanup(func() {
+					env.finishBench(context.Background())
+				})
+				if tc.skip {
+					sub.Skip("portmap upgrade unsupported")
+				}
+			})
+
+			data, err := os.ReadFile(benchFile)
+			if !tc.wantRecorded {
+				if err == nil && strings.TrimSpace(string(data)) != "" {
+					t.Fatalf("skipped test unexpectedly recorded benchmark line: %s", string(data))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected benchmark file to be written: %v", err)
+			}
+			var got BenchResult
+			if err := json.Unmarshal([]byte(strings.TrimSpace(string(data))), &got); err != nil {
+				t.Fatalf("unmarshal BenchResult: %v (%s)", err, string(data))
+			}
+			if got.Passed != tc.wantPassed {
+				t.Fatalf("BenchResult.Passed = %v, want %v", got.Passed, tc.wantPassed)
 			}
 		})
 	}

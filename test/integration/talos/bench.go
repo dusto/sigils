@@ -147,6 +147,9 @@ func (e *Env) finishBench(ctx context.Context) {
 	}
 	e.bench.stop()
 	<-e.bench.done
+	if e.T.Skipped() {
+		return
+	}
 	e.sampleMemory(ctx) // final sample so short runs still report something
 
 	cps, workers := 0, 0
