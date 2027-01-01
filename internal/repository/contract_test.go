@@ -287,7 +287,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) store.Store
 			t.Fatalf("overlapping callback cleared execution IDs: exec=%q run=%q", finalOp.ExternalExecutionID, finalOp.ExternalRunID)
 		}
 
-		// Verify concurrent CompareAndSwapClusterTalosVersion allows EXACTLY ONE winner
+		// Verify concurrent CompareAndSwapClusterVersions allows EXACTLY ONE winner
 		// when two upgrades race from the same previous_version, and preserves unrelated fields.
 		startRace := make(chan struct{})
 		type casOutcome struct {
@@ -302,7 +302,8 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) store.Store
 			go func(ver string) {
 				defer casWG.Done()
 				<-startRace
-				swapped, err := s.CompareAndSwapClusterTalosVersion(ctx, c.ID, "v1.14.9", ver)
+				swapped, err := s.CompareAndSwapClusterVersions(ctx, c.ID,
+					store.ClusterVersions{Talos: "v1.14.9", Kubernetes: "v1.33.0"}, store.ClusterVersions{Talos: ver, Kubernetes: "v1.33.0"})
 				casCh <- casOutcome{version: ver, swapped: swapped, err: err}
 			}(target)
 		}
@@ -314,7 +315,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) store.Store
 		winnerVer := ""
 		for out := range casCh {
 			if out.err != nil {
-				t.Fatalf("CompareAndSwapClusterTalosVersion(%s): %v", out.version, out.err)
+				t.Fatalf("CompareAndSwapClusterVersions(%s): %v", out.version, out.err)
 			}
 			if out.swapped {
 				winners++
@@ -332,14 +333,20 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) store.Store
 			t.Fatalf("unexpected cluster state after CAS: got=%+v wantVersion=%s", afterCAS, winnerVer)
 		}
 
-		// Verify CompareAndSwapClusterKubernetesVersion rejects stale expected version and accepts matching one.
-		k8sStale, err := s.CompareAndSwapClusterKubernetesVersion(ctx, c.ID, "v1.32.0", "v1.33.1")
-		if err != nil || k8sStale {
-			t.Fatalf("expected stale k8s CAS to return swapped=false, got swapped=%v err=%v", k8sStale, err)
+		// Verify CompareAndSwapClusterVersions rejects a stale value in EITHER column and accepts a matching pair.
+		for name, stale := range map[string]store.ClusterVersions{
+			"stale kubernetes": {Talos: winnerVer, Kubernetes: "v1.32.0"},
+			"stale talos":      {Talos: "v1.14.9", Kubernetes: "v1.33.0"},
+		} {
+			swapped, err := s.CompareAndSwapClusterVersions(ctx, c.ID, stale, store.ClusterVersions{Talos: winnerVer, Kubernetes: "v1.33.1"})
+			if err != nil || swapped {
+				t.Fatalf("%s: expected swapped=false, got swapped=%v err=%v", name, swapped, err)
+			}
 		}
-		k8sOK, err := s.CompareAndSwapClusterKubernetesVersion(ctx, c.ID, "v1.33.0", "v1.33.1")
+		k8sOK, err := s.CompareAndSwapClusterVersions(ctx, c.ID,
+			store.ClusterVersions{Talos: winnerVer, Kubernetes: "v1.33.0"}, store.ClusterVersions{Talos: winnerVer, Kubernetes: "v1.33.1"})
 		if err != nil || !k8sOK {
-			t.Fatalf("expected matching k8s CAS to succeed, got swapped=%v err=%v", k8sOK, err)
+			t.Fatalf("expected matching CAS to succeed, got swapped=%v err=%v", k8sOK, err)
 		}
 		afterK8s, _ := s.GetCluster(ctx, c.ID)
 		if afterK8s.KubernetesVersion != "v1.33.1" || afterK8s.TalosVersion != winnerVer {

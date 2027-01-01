@@ -37,9 +37,11 @@ completion across both callback (`ReportOperationProgress`) and executor-polling
 The system SHALL validate `UpgradeTalos` and `UpgradeKubernetes` targets before planning or dispatching any
 operation: the target SHALL be at most one minor away from the cluster's current version (no Kubernetes
 downgrade across minors), SHALL satisfy the SDK's upgrade path, and SHALL remain compatible with the cluster's
-other component version, with errors telling the caller which component to upgrade first. When an upgrade
-operation succeeds, finalization SHALL re-check the resulting pair against the cluster's current version of the
-other component and SHALL NOT persist a pair the SDK rejects; the operation records `version_rejected` instead.
+other component version, with errors telling the caller which component to upgrade first. Whichever path records
+a finished upgrade (API finalization or the local executor) SHALL re-check the resulting pair against the cluster's
+current version of the other component and write the new version only if neither version changed since that
+check; it SHALL NOT persist a pair the SDK rejects. API finalization records `version_rejected` on the operation;
+the local executor fails the operation with the SDK rejection.
 (Constrained by: `S-0014 R1`, `S-0014 R2`, `S-0014 R3`)
 
 #### Scenario: Minor skip rejected
@@ -64,4 +66,4 @@ other component and SHALL NOT persist a pair the SDK rejects; the operation reco
 
 #### Scenario: The other component moved during the upgrade
 - **WHEN** an `UpgradeKubernetes` operation to `v1.37.1` succeeds after the cluster's Talos version changed to `v1.13.5` (supports Kubernetes up to `v1.36`)
-- **THEN** `cluster.kubernetes_version` keeps its previous value and the operation progress records `version_rejected`
+- **THEN** `cluster.kubernetes_version` keeps its previous value, whether completion is recorded by API finalization (progress records `version_rejected`) or by the local executor (the operation fails)

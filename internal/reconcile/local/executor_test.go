@@ -497,6 +497,39 @@ func TestUpgradeHealthGateAndK8sBackendVerification(t *testing.T) {
 		})
 	}
 
+	t.Run("overlapping upgrades never persist an unsupported pair", func(t *testing.T) {
+		st, km, eng, c := seedUpgradeFixture(t)
+		if ok, err := st.CompareAndSwapClusterVersions(ctx, c.ID,
+			store.ClusterVersions{Talos: "v1.14.0", Kubernetes: "v1.33.0"}, store.ClusterVersions{Talos: "v1.14.0", Kubernetes: "v1.36.2"}); err != nil || !ok {
+			t.Fatalf("set initial versions: %v, %v", ok, err)
+		}
+		// While upgrade-k8s to v1.37.1 runs, a Talos downgrade to v1.13.5 (supports Kubernetes
+		// only through v1.36) completes on the real local executor.
+		k8sClient := &hookedK8sUpgradeClient{fakeNodeClient: &fakeNodeClient{}, onUpgradeKubernetes: func() {
+			talosExec := NewExecutor(st, km, nil, eng, &fakeNodeClient{}, nil)
+			talosExec.SetSyncMode(true)
+			_, _ = talosExec.StartOperation(ctx, &pluginv1.StartOperationRequest{
+				OperationId: "op-overlap-talos", Kind: "UPGRADE_TALOS", ClusterId: c.ID, TargetVersion: "v1.13.5",
+			})
+		}}
+		k8sExec := NewExecutor(st, km, nil, eng, k8sClient, nil)
+		k8sExec.SetSyncMode(true)
+		_, _ = k8sExec.StartOperation(ctx, &pluginv1.StartOperationRequest{
+			OperationId: "op-overlap-k8s", Kind: "UPGRADE_KUBERNETES", ClusterId: c.ID, TargetVersion: "v1.37.1",
+		})
+		got, err := st.GetCluster(ctx, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.TalosVersion != "v1.13.5" || got.KubernetesVersion != "v1.36.2" {
+			t.Fatalf("cluster versions = %s/%s, want v1.13.5/v1.36.2", got.TalosVersion, got.KubernetesVersion)
+		}
+		k8sStatus, _ := k8sExec.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: "op-overlap-k8s"})
+		if k8sStatus.GetStatus() != "FAILED" || !strings.Contains(k8sStatus.GetErrorDetail(), "unsupported") {
+			t.Fatalf("k8s op = %s (%q), want FAILED naming the unsupported pair", k8sStatus.GetStatus(), k8sStatus.GetErrorDetail())
+		}
+	})
+
 	t.Run("failed op does not revert concurrent newer upgrade or clobber unrelated cluster fields", func(t *testing.T) {
 		st, km, eng, c := seedUpgradeFixture(t)
 		op1FailFake := &hookedUpgradeClient{
@@ -574,6 +607,16 @@ func TestUpgradeHealthGateAndK8sBackendVerification(t *testing.T) {
 			t.Fatalf("cancelled UpgradeTalos left target version recorded: expected v1.14.0, got %q", afterCancel.TalosVersion)
 		}
 	})
+}
+
+type hookedK8sUpgradeClient struct {
+	*fakeNodeClient
+	onUpgradeKubernetes func()
+}
+
+func (h *hookedK8sUpgradeClient) UpgradeKubernetes(ctx context.Context, addr string, tc []byte, target string, dryRun bool) error {
+	h.onUpgradeKubernetes()
+	return h.fakeNodeClient.UpgradeKubernetes(ctx, addr, tc, target, dryRun)
 }
 
 type hookedUpgradeClient struct {

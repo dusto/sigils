@@ -416,3 +416,9 @@ type VersionSyncRun struct {
 	AddedCount        int        `json:"added_count"`
 	AboveCeilingCount int        `json:"above_ceiling_count"`
 }
+
+// ClusterVersions is a cluster's Talos/Kubernetes version pair.
+type ClusterVersions struct {
+	Talos      string
+	Kubernetes string
+}

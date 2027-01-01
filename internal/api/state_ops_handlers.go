@@ -1510,40 +1510,27 @@ func finalizeClusterUpgradeVersion(ctx context.Context, tx store.Store, op *stor
 	if prevVersion == "" || prevVersion == op.TargetVersion {
 		return false, nil
 	}
-	// The other component may have moved while this upgrade ran (a concurrent upgrade of the
-	// other component, or a state import). Never persist a pair the SDK rejects (S-0014 R1).
-	if op.Kind == "UPGRADE_TALOS" || op.Kind == "UPGRADE_KUBERNETES" {
-		c, err := tx.GetCluster(ctx, op.ClusterID)
-		if err != nil {
-			return false, err
-		}
-		talosVersion, k8sVersion := c.TalosVersion, op.TargetVersion
-		if op.Kind == "UPGRADE_TALOS" {
-			talosVersion, k8sVersion = op.TargetVersion, c.KubernetesVersion
-		}
-		if err := versions.CheckPair(versions.CheckNamePair, talosVersion, k8sVersion); err != nil {
-			op.Progress["version_applied"] = false
-			op.Progress["version_rejected"] = err.Error()
-			return false, nil //nolint:nilerr // recorded on the operation; the upgrade itself succeeded
-		}
-	}
+	component := catalog.ComponentTalos
 	switch op.Kind {
 	case "UPGRADE_TALOS":
-		swapped, uErr := tx.CompareAndSwapClusterTalosVersion(ctx, op.ClusterID, prevVersion, op.TargetVersion)
-		if uErr != nil {
-			return false, uErr
-		}
-		op.Progress["version_applied"] = swapped
-		return swapped, nil
 	case "UPGRADE_KUBERNETES":
-		swapped, uErr := tx.CompareAndSwapClusterKubernetesVersion(ctx, op.ClusterID, prevVersion, op.TargetVersion)
-		if uErr != nil {
-			return false, uErr
-		}
-		op.Progress["version_applied"] = swapped
-		return swapped, nil
+		component = catalog.ComponentKubernetes
+	default:
+		return false, nil
 	}
-	return false, nil
+	// The other component may have moved while this upgrade ran (a concurrent upgrade of the
+	// other component, or a state import). Never persist a pair the SDK rejects (S-0014 R1).
+	applied, err := catalog.AdvanceClusterVersion(ctx, tx, op.ClusterID, component, prevVersion, op.TargetVersion)
+	if ce, ok := errors.AsType[*versions.CheckError](err); ok {
+		op.Progress["version_applied"] = false
+		op.Progress["version_rejected"] = ce.Error()
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	op.Progress["version_applied"] = applied
+	return applied, nil
 }
 
 // reconcileExecutorStatus polls the configured executor for non-terminal operations so

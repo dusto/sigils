@@ -246,8 +246,9 @@ func TestUpgradeFinalizationKeepsSupportedPair(t *testing.T) {
 			t.Fatal(err)
 		}
 		// A concurrent Talos downgrade lands first: v1.13 supports Kubernetes only through v1.36.
-		if ok, err := st.CompareAndSwapClusterTalosVersion(ctx, c.ID, "v1.14.9", "v1.13.5"); err != nil || !ok {
-			t.Fatalf("CompareAndSwapClusterTalosVersion = %v, %v", ok, err)
+		if ok, err := st.CompareAndSwapClusterVersions(ctx, c.ID,
+			store.ClusterVersions{Talos: "v1.14.9", Kubernetes: "v1.36.2"}, store.ClusterVersions{Talos: "v1.13.5", Kubernetes: "v1.36.2"}); err != nil || !ok {
+			t.Fatalf("CompareAndSwapClusterVersions = %v, %v", ok, err)
 		}
 		ops := sigilsv1connect.NewOperationsServiceClient(http.DefaultClient, srv.URL)
 		if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{

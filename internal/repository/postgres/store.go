@@ -530,33 +530,17 @@ func (s *Store) UpdateCluster(ctx context.Context, c *store.Cluster) error {
 	return mapRowsErr(rows, err)
 }
 
-// CompareAndSwapClusterTalosVersion implements store.Store.
-func (s *Store) CompareAndSwapClusterTalosVersion(ctx context.Context, clusterID, expectedCurrent, newVersion string) (bool, error) {
-	return s.casClusterVersion(ctx, "talos_version", clusterID, expectedCurrent, newVersion)
-}
-
-// CompareAndSwapClusterKubernetesVersion implements store.Store.
-func (s *Store) CompareAndSwapClusterKubernetesVersion(ctx context.Context, clusterID, expectedCurrent, newVersion string) (bool, error) {
-	return s.casClusterVersion(ctx, "kubernetes_version", clusterID, expectedCurrent, newVersion)
-}
-
-func (s *Store) casClusterVersion(ctx context.Context, col, clusterID, expectedCurrent, newVersion string) (bool, error) {
-	var query string
-	switch col {
-	case "talos_version":
-		query = `UPDATE clusters SET talos_version = $1, revision = revision + 1, updated_at = $2 WHERE id = $3 AND talos_version = $4`
-	case "kubernetes_version":
-		query = `UPDATE clusters SET kubernetes_version = $1, revision = revision + 1, updated_at = $2 WHERE id = $3 AND kubernetes_version = $4`
-	default:
-		return false, fmt.Errorf("%w: invalid cluster version column %q", store.ErrInvalidArgument, col)
-	}
-	now := toPGTimestamp(time.Now().UTC())
+// CompareAndSwapClusterVersions implements store.Store.
+func (s *Store) CompareAndSwapClusterVersions(ctx context.Context, clusterID string, expected, next store.ClusterVersions) (bool, error) {
+	const query = `UPDATE clusters SET talos_version = $1, kubernetes_version = $2, revision = revision + 1, updated_at = $3
+WHERE id = $4 AND talos_version = $5 AND kubernetes_version = $6`
+	args := []any{next.Talos, next.Kubernetes, toPGTimestamp(time.Now().UTC()), clusterID, expected.Talos, expected.Kubernetes}
 	var tag pgconn.CommandTag
 	var err error
 	if s.tx != nil {
-		tag, err = s.tx.Exec(ctx, query, newVersion, now, clusterID, expectedCurrent)
+		tag, err = s.tx.Exec(ctx, query, args...)
 	} else {
-		tag, err = s.pool.Exec(ctx, query, newVersion, now, clusterID, expectedCurrent)
+		tag, err = s.pool.Exec(ctx, query, args...)
 	}
 	if err != nil {
 		return false, mapErr(err)

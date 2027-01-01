@@ -17,6 +17,7 @@ import (
 	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
+	"github.com/dusto/sigils/internal/versions/catalog"
 )
 
 // ProgressReporter receives step progress updates from the local executor (mirroring ReportOperationProgress).
@@ -1211,7 +1212,9 @@ func (e *Executor) runUpgradeTalos(ctx context.Context, req *pluginv1.StartOpera
 
 	// Atomically record targetVersion ONLY after every node has upgraded and passed verification.
 	if !req.GetDryRun() && targetVersion != "" && prevTalosVersion != targetVersion {
-		if _, err := e.store.CompareAndSwapClusterTalosVersion(ctx, cluster.ID, prevTalosVersion, targetVersion); err != nil {
+		// Shared with API finalization: re-checks the pair against the current Kubernetes version
+		// and writes only if neither version moved (S-0014 R1).
+		if _, err := catalog.AdvanceClusterVersion(ctx, e.store, cluster.ID, catalog.ComponentTalos, prevTalosVersion, targetVersion); err != nil {
 			return err
 		}
 	}
@@ -1341,7 +1344,7 @@ func (e *Executor) runUpgradeKubernetes(ctx context.Context, req *pluginv1.Start
 		return err
 	}
 	if !req.GetDryRun() && req.GetTargetVersion() != "" && prevK8sVersion != req.GetTargetVersion() {
-		if _, err := e.store.CompareAndSwapClusterKubernetesVersion(ctx, cluster.ID, prevK8sVersion, req.GetTargetVersion()); err != nil {
+		if _, err := catalog.AdvanceClusterVersion(ctx, e.store, cluster.ID, catalog.ComponentKubernetes, prevK8sVersion, req.GetTargetVersion()); err != nil {
 			return err
 		}
 	}
