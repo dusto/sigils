@@ -52,9 +52,8 @@ Talos v1.12 / K8s v1.34  →  Talos v1.13  →  K8s v1.35 → K8s v1.36  →  Ta
 Version edits through `UpdateCluster` are refused with `FailedPrecondition` while an upgrade operation on
 the cluster is running. If the other component still changes during an upgrade (for example two upgrades
 run concurrently), the finished upgrade does not advance the cluster version when the resulting pair is
-unsupported. With a remote executor the operation succeeds and its progress shows `version_rejected`;
-with the local executor the operation fails with the SDK rejection. Either way, re-plan the next step
-from the cluster's recorded versions.
+unsupported. The operation fails with the SDK rejection and its progress shows `version_rejected`, with
+either executor. Re-plan the next step from the cluster's recorded versions.
 
 Dry-run any step before starting it:
 

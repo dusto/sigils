@@ -86,7 +86,7 @@
 - `ReconcileCluster`
 - `DecommissionMachine` (idempotent drain + etcd leave + Talos reset)
 - `MoveMachine` (guarded by `cluster_locked` / `managed_by` unless `force=true` — `S-0005 R3`)
-- `UpgradeTalos`, `UpgradeKubernetes` (Phase 5 failure-domain-aware rolling upgrades); targets are checked before any wave is planned: one minor at a time, no Kubernetes minor downgrade, SDK upgrade path, and the other component's compatibility ("upgrade Talos/Kubernetes first"). On success the cluster version advances only if the resulting pair still passes the SDK check against the cluster's current other component; otherwise the version is left unchanged and either progress records `version_rejected` (API finalization) or the local executor fails the operation (`S-0014 R1`, `S-0014 R2`)
+- `UpgradeTalos`, `UpgradeKubernetes` (Phase 5 failure-domain-aware rolling upgrades); targets are checked before any wave is planned: one minor at a time, no Kubernetes minor downgrade, SDK upgrade path, and the other component's compatibility ("upgrade Talos/Kubernetes first"). On success the cluster version advances only if the resulting pair still passes the SDK check against the cluster's current other component; otherwise the version is left unchanged and the operation fails with the SDK rejection, with `version_rejected` in its progress, for every executor (`S-0014 R1`, `S-0014 R2`)
 - `ReportOperationProgress` (callback RPC for remote/Temporal executors to update step state, `applied_config_hash`, `observed_talos_version`, `observed_k8s_version`, `observed_schematic_id`)
 - `GetOperation`, `ListOperations`, `WatchOperation` (server-streaming progress events)
 
