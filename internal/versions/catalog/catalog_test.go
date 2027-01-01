@@ -358,3 +358,39 @@ func TestListAnnotatesSDKSupport(t *testing.T) {
 		t.Errorf("default not valid: %v", l.Defaults.Err)
 	}
 }
+
+func TestCatalogErrorsWrapCause(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.SetVersionDefaults(ctx, &store.VersionDefaults{Mode: store.VersionDefaultModePinned, TalosVersion: "v1.14.9", KubernetesVersion: "v1.31.0"}); err != nil {
+		t.Fatal(err)
+	}
+	c := New(s, nil, nil)
+	tests := []struct {
+		name  string
+		talos string
+		k8s   string
+		check func(t *testing.T, cause error)
+	}{
+		{name: "stale pin wraps the SDK pair rejection", check: func(t *testing.T, cause error) {
+			var inner *versions.CheckError
+			if !errors.As(cause, &inner) || inner.Reason != versions.ReasonK8sOutOfRange {
+				t.Fatalf("cause = %v, want the k8s_out_of_range pair rejection", cause)
+			}
+		}},
+		{name: "invalid version wraps the parse error", talos: "v1.14", k8s: "v1.37.1", check: func(t *testing.T, cause error) {
+			if cause == nil || errors.As(cause, new(*versions.CheckError)) {
+				t.Fatalf("cause = %v, want the underlying parse error", cause)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := c.ResolveClusterVersions(ctx, tt.talos, tt.k8s)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			tt.check(t, errors.Unwrap(err))
+		})
+	}
+}

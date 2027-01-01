@@ -122,7 +122,7 @@ func (c *Catalog) candidates(ctx context.Context, s store.Store, kind string) ([
 
 func invalidVersion(check versions.Check, kind, version string, err error) error {
 	return &versions.CheckError{Check: check, Reason: versions.ReasonInvalidVersion,
-		Message: fmt.Sprintf("invalid %s version %q: %v", kind, version, err)}
+		Message: fmt.Sprintf("invalid %s version %q", kind, version), Err: err}
 }
 
 // latestPair picks the newest stable Talos release at or below the SDK ceiling that has a
@@ -324,7 +324,7 @@ func (c *Catalog) resolveClusterVersions(ctx context.Context, s store.Store, tal
 			var ce *versions.CheckError
 			if errors.As(res.Err, &ce) {
 				return Pair{}, &versions.CheckError{Check: ce.Check, Reason: ce.Reason,
-					Message: fmt.Sprintf("default version pair (%s mode) is not usable: %s", res.Stored.Mode, ce.Message)}
+					Message: fmt.Sprintf("default version pair (%s mode) is not usable", res.Stored.Mode), Err: res.Err}
 			}
 			return Pair{}, res.Err
 		}
