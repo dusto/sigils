@@ -141,7 +141,7 @@ func latestPair(talos, k8s []parsedRelease) (Pair, bool) {
 
 func newestK8sFor(talos string, k8s []parsedRelease) (string, bool) {
 	for _, k := range k8s {
-		if stable(k.v) && versions.CheckPair(talos, k.rel.Version) == nil {
+		if stable(k.v) && versions.CheckPair(versions.CheckNamePair, talos, k.rel.Version) == nil {
 			return k.rel.Version, true
 		}
 	}
@@ -150,7 +150,7 @@ func newestK8sFor(talos string, k8s []parsedRelease) (string, bool) {
 
 func newestTalosFor(k8s string, talos []parsedRelease) (string, bool) {
 	for _, t := range talos {
-		if stable(t.v) && !versions.AboveCeiling(t.v) && versions.CheckPair(t.rel.Version, k8s) == nil {
+		if stable(t.v) && !versions.AboveCeiling(t.v) && versions.CheckPair(versions.CheckNamePair, t.rel.Version, k8s) == nil {
 			return t.rel.Version, true
 		}
 	}
@@ -172,7 +172,7 @@ func (c *Catalog) ResolveDefault(ctx context.Context) (*ResolvedDefaults, error)
 	if d.Mode == store.VersionDefaultModePinned {
 		res.Pair = Pair{Talos: d.TalosVersion, Kubernetes: d.KubernetesVersion}
 		// A pin is re-checked on every use so an SDK bump that drops it fails loudly (S-0014 R4).
-		res.Err = versions.CheckPair(d.TalosVersion, d.KubernetesVersion)
+		res.Err = versions.CheckPair(versions.CheckNamePair, d.TalosVersion, d.KubernetesVersion)
 		return res, nil
 	}
 	talos, err := c.candidates(ctx, s, store.ReleaseKindTalos)
@@ -321,7 +321,7 @@ func (c *Catalog) ResolveClusterVersions(ctx context.Context, talos, k8s string)
 		tv, _ := versions.Parse(pair.Talos)
 		if _, ok := versions.SupportedRange(versions.MinorOf(tv)); !ok {
 			// Produces the precise above_ceiling / unsupported-minor rejection.
-			return Pair{}, versions.CheckPair(pair.Talos, "v1.0.0")
+			return Pair{}, versions.CheckPair(versions.CheckNamePair, pair.Talos, "v1.0.0")
 		}
 		k8sRels, err := c.candidates(ctx, s, store.ReleaseKindKubernetes)
 		if err != nil {
@@ -349,7 +349,7 @@ func (c *Catalog) ResolveClusterVersions(ctx context.Context, talos, k8s string)
 		pair.Talos = t
 	}
 
-	if err := versions.CheckPair(pair.Talos, pair.Kubernetes); err != nil {
+	if err := versions.CheckPair(versions.CheckNamePair, pair.Talos, pair.Kubernetes); err != nil {
 		return Pair{}, err
 	}
 	if err := c.CheckKnown(ctx, check, store.ReleaseKindTalos, pair.Talos); err != nil {

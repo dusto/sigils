@@ -62,7 +62,7 @@ func (h *VersionHandler) CheckVersions(ctx context.Context, req *connect.Request
 	var checks []planned
 	if talos != "" && k8s != "" {
 		checks = append(checks, planned{versions.CheckNamePair, talos, k8s, func() error {
-			if err := checker.CheckPair(talos, k8s); err != nil {
+			if err := checker.CheckPair(versions.CheckNamePair, talos, k8s); err != nil {
 				return err
 			}
 			if err := h.catalog.CheckKnown(ctx, versions.CheckNamePair, store.ReleaseKindTalos, talos); err != nil {
