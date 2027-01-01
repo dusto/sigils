@@ -782,6 +782,7 @@ func (h *OperationsHandler) MoveMachine(ctx context.Context, req *connect.Reques
 				if err := inventory.ReconcileMachineMembership(ctx, tx, cur, req.Msg.GetForce()); err != nil {
 					return err
 				}
+				setMachineOperationGeneration(op, cur.ID, cur.OperationGeneration)
 			} else if targetClusterID != "" {
 				cur.ClusterID = &targetClusterID
 				if targetRole != "" {
@@ -1058,43 +1059,61 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 				if mErr == nil {
 					opOwner := store.ApplyOwnerOperation(op.ID)
 					otherOwnerActive := m.SyncStatus == "applying" && m.ApplyingOwner != "" && m.ApplyingOwner != opOwner
-					expectedGen, hasGen := machineOperationGeneration(op, machineID)
-					staleGen := hasGen && m.OperationGeneration != expectedGen
+					expectedGen := machineOperationGeneration(op, machineID)
+					staleGen := m.OperationGeneration != expectedGen
+					clusterMismatch, expectedCluster := machineClusterMismatch(op, m)
 					appliedHash := req.Msg.GetAppliedConfigHash()
 
-					// Require exclusive machine ownership and a matching per-machine operation
-					// generation before any destructive or mutating step (including MOVE_MACHINE
-					// maintenance_ready, DECOMMISSION_MACHINE, UPGRADE_TALOS, and APPLY_CONFIG).
+					// Require exclusive machine ownership, matching cluster membership, and a
+					// matching per-machine operation generation before any destructive or mutating
+					// step (including MOVE_MACHINE maintenance_ready, DECOMMISSION_MACHINE,
+					// UPGRADE_TALOS, and APPLY_CONFIG).
 					if otherOwnerActive && (reportedStatus == "RUNNING" || reportedStatus == "SUCCEEDED" || appliedHash != "") {
 						return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %s is actively owned by %s", machineID, m.ApplyingOwner))
+					}
+					if clusterMismatch && (reportedStatus == "RUNNING" || reportedStatus == "SUCCEEDED" || appliedHash != "") {
+						return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("stale progress report for machine %s: current cluster %q does not match operation %s cluster %q", machineID, derefStr(m.ClusterID), op.ID, expectedCluster))
 					}
 					if staleGen && (reportedStatus == "RUNNING" || reportedStatus == "SUCCEEDED" || appliedHash != "") {
 						return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("stale progress report for machine %s: operation %s generation %d does not match current machine generation %d", machineID, op.ID, expectedGen, m.OperationGeneration))
 					}
 
 					// For remote executors executing MOVE_MACHINE, commit destination cluster membership
-					// inside Sigils core ONLY after ownership/generation checks pass and the worker proves
-					// the node entered Maintenance Mode.
+					// inside Sigils core ONLY after ownership/cluster/generation checks pass and the
+					// worker proves the node entered Maintenance Mode.
 					if op.Kind == "MOVE_MACHINE" && req.Msg.GetStep() == "maintenance_ready" && reportedStatus == "RUNNING" {
 						if err := commitMoveMembership(ctx, tx, op, machineID, h.opAccess); err != nil {
 							return err
 						}
-						// Re-read machine after commitMoveMembership updated cluster/labels.
+						// Re-read machine after commitMoveMembership updated cluster/labels and generation.
 						m, mErr = tx.GetMachine(ctx, machineID)
 						if mErr != nil {
 							return mErr
 						}
+						setMachineOperationGeneration(op, machineID, m.OperationGeneration)
 					}
 
 					// Never mutate machine state from a stale FAILED/CANCELLED callback (owned by
-					// another op or superseded by a newer machine operation generation); operation-level
-					// termination is still recorded below.
-					staleFailure := otherOwnerActive || staleGen
+					// another op, reassigned to another cluster, or superseded by a newer machine
+					// operation generation); operation-level termination is still recorded below.
+					staleFailure := otherOwnerActive || staleGen || clusterMismatch
 					if !staleFailure || (reportedStatus != "FAILED" && reportedStatus != "CANCELLED") {
-						// Advance the per-machine generation the first time a deferred-claim operation
-						// claims or finalizes this machine, invalidating older operations (including
-						// across A -> B -> A reverts and terminal failures such as a failed move).
-						if m.ApplyingOwner != opOwner && (reportedStatus == "RUNNING" || reportedStatus == "SUCCEEDED" || reportedStatus == "FAILED" || appliedHash != "") {
+						// Advance the per-machine generation on claim AND on terminal completion/release
+						// so operations dispatched before or during an active ownership window (including
+						// across A -> B -> A reverts and terminal failures such as failed moves) are
+						// invalidated immediately.
+						shouldAdvanceGen := false
+						switch reportedStatus {
+						case "RUNNING":
+							shouldAdvanceGen = m.ApplyingOwner != opOwner
+						case "SUCCEEDED", "FAILED":
+							shouldAdvanceGen = true
+						case "CANCELLED":
+							shouldAdvanceGen = m.ApplyingOwner == opOwner || m.SyncStatus == "applying"
+						default:
+							shouldAdvanceGen = appliedHash != "" && m.ApplyingOwner != opOwner
+						}
+						if shouldAdvanceGen {
 							m.OperationGeneration++
 							setMachineOperationGeneration(op, machineID, m.OperationGeneration)
 						}
@@ -1678,28 +1697,55 @@ func (h *OperationsHandler) WatchOperation(ctx context.Context, req *connect.Req
 	}
 }
 
-func machineOperationGeneration(op *store.Operation, machineID string) (int64, bool) {
+// machineOperationGeneration returns the machine generation recorded on op, defaulting to 0
+// for legacy pre-migration operations that predate machines.operation_generation (migration 0003).
+func machineOperationGeneration(op *store.Operation, machineID string) int64 {
 	if op == nil || op.Progress == nil || machineID == "" {
-		return 0, false
+		return 0
 	}
 	gens, ok := op.Progress["machine_generations"].(map[string]any)
 	if !ok || gens == nil {
-		return 0, false
+		return 0
 	}
 	raw, exists := gens[machineID]
 	if !exists {
-		return 0, false
+		return 0
 	}
 	switch v := raw.(type) {
 	case int64:
-		return v, true
+		return v
 	case int:
-		return int64(v), true
+		return int64(v)
 	case float64:
-		return int64(v), true
+		return int64(v)
 	default:
-		return 0, false
+		return 0
 	}
+}
+
+func machineClusterMismatch(op *store.Operation, m *store.Machine) (bool, string) {
+	if op == nil || m == nil {
+		return false, ""
+	}
+	curCluster := derefStr(m.ClusterID)
+	if op.Kind == "MOVE_MACHINE" {
+		moveMeta, _ := op.Progress["move"].(map[string]any)
+		if committed, _ := moveMeta["membership_committed"].(bool); committed {
+			if op.ClusterID != "" && curCluster != op.ClusterID {
+				return true, op.ClusterID
+			}
+			return false, ""
+		}
+		srcCluster, _ := moveMeta["source_cluster_id"].(string)
+		if srcCluster != "" && curCluster != srcCluster && curCluster != op.ClusterID {
+			return true, srcCluster
+		}
+		return false, ""
+	}
+	if op.ClusterID != "" && curCluster != op.ClusterID {
+		return true, op.ClusterID
+	}
+	return false, ""
 }
 
 func setMachineOperationGeneration(op *store.Operation, machineID string, gen int64) {
@@ -1798,6 +1844,7 @@ func releaseOwnedMachinesOnTerminalOp(ctx context.Context, tx store.Store, op *s
 			m.SyncStatus = cancelReleaseSyncStatus(op, m)
 		}
 		m.ApplyingOwner = ""
+		m.OperationGeneration++
 		if uErr := tx.UpdateMachine(ctx, m); uErr != nil {
 			return nil, uErr
 		}
@@ -1860,6 +1907,7 @@ func commitMoveMembership(ctx context.Context, tx store.Store, op *store.Operati
 		if targetRole, _ := moveMeta["target_role"].(string); targetRole != "" {
 			cur.Role = targetRole
 		}
+		cur.OperationGeneration++
 		if err := tx.UpdateMachine(ctx, cur); err != nil {
 			return err
 		}

@@ -160,6 +160,7 @@ func failOrphanedOperation(ctx context.Context, s store.Store, opID string, minA
 				}
 				m.SyncStatus = "apply_failed"
 				m.ApplyingOwner = ""
+				m.OperationGeneration++
 				if uErr := tx.UpdateMachine(ctx, m); uErr != nil {
 					return uErr
 				}
@@ -324,22 +325,13 @@ func (e *Executor) runApplyConfig(ctx context.Context, req *pluginv1.StartOperat
 		if err != nil {
 			return err
 		}
-		if m.ManagementAddress == "" {
+		if strings.TrimSpace(m.ManagementAddress) == "" {
 			return fmt.Errorf("machine %q has no management_address", m.Name)
 		}
-		res, err := e.engine.RenderMachineConfig(ctx, m.ID)
-		if err != nil {
-			return err
-		}
 
-		var tcYAML []byte
-		if !req.GetInsecureMaintenanceMode() && m.ClusterID != nil {
-			tcYAML, err = e.mintEphemeralTalosConfig(ctx, *m.ClusterID, m.ManagementAddress)
-			if err != nil {
-				return err
-			}
-		}
-
+		// Acquire exclusive ownership via RUNNING BEFORE rendering so a concurrent label edit
+		// and controller drift sweep cannot occur between rendering and the RUNNING claim and
+		// cause an obsolete render to overwrite a newer desired_config_hash as in_sync.
 		if err := e.report(ctx, &ProgressUpdate{
 			OperationID: req.GetOperationId(),
 			MachineID:   m.ID,
@@ -350,6 +342,39 @@ func (e *Executor) runApplyConfig(ctx context.Context, req *pluginv1.StartOperat
 			return err
 		}
 
+		reportFail := func(cause error) error {
+			_ = e.report(ctx, &ProgressUpdate{
+				OperationID:  req.GetOperationId(),
+				MachineID:    m.ID,
+				Status:       "FAILED",
+				Step:         "apply_config",
+				ErrorMessage: cause.Error(),
+			})
+			return cause
+		}
+
+		// Re-read machine after acquiring ownership so rendering and cert minting use the
+		// freshest persisted labels, cluster membership, and management address.
+		m, err = e.store.GetMachine(ctx, mID)
+		if err != nil {
+			return reportFail(err)
+		}
+		if strings.TrimSpace(m.ManagementAddress) == "" {
+			return reportFail(fmt.Errorf("machine %q has no management_address", m.Name))
+		}
+		res, err := e.engine.RenderMachineConfig(ctx, m.ID)
+		if err != nil {
+			return reportFail(err)
+		}
+
+		var tcYAML []byte
+		if !req.GetInsecureMaintenanceMode() && m.ClusterID != nil {
+			tcYAML, err = e.mintEphemeralTalosConfig(ctx, *m.ClusterID, m.ManagementAddress)
+			if err != nil {
+				return reportFail(err)
+			}
+		}
+
 		outcome, err := e.nodeClient.ApplyConfiguration(ctx, m.ManagementAddress, res.YAML, ApplyOptions{
 			InsecureMaintenanceMode: req.GetInsecureMaintenanceMode(),
 			DryRun:                  req.GetDryRun(),
@@ -358,17 +383,15 @@ func (e *Executor) runApplyConfig(ctx context.Context, req *pluginv1.StartOperat
 			TalosConfigYAML:         tcYAML,
 		})
 		if err != nil {
-			_ = e.report(ctx, &ProgressUpdate{
-				OperationID:  req.GetOperationId(),
-				MachineID:    m.ID,
-				Status:       "FAILED",
-				Step:         "apply_config",
-				ErrorMessage: err.Error(),
-			})
-			return err
+			return reportFail(err)
 		}
 
 		if !req.GetDryRun() {
+			// Re-verify rendered inputs did not change while ApplyConfiguration was in flight
+			// so an obsolete config cannot falsely overwrite a newer desired state as in_sync.
+			if latestRes, latestErr := e.engine.RenderMachineConfig(ctx, m.ID); latestErr == nil && latestRes.DesiredConfigHash != res.DesiredConfigHash {
+				return reportFail(fmt.Errorf("machine %q configuration changed during apply (applied %s, current desired %s)", m.Name, res.DesiredConfigHash, latestRes.DesiredConfigHash))
+			}
 			var clusterVer, k8sVer string
 			if m.ClusterID != nil {
 				if c, err := e.store.GetCluster(ctx, *m.ClusterID); err == nil {

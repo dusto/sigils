@@ -177,6 +177,9 @@ func reconcileMachineAgainstClusters(ctx context.Context, tx store.Store, m *sto
 		m.ClusterID = &id
 		m.Role = matchedRole
 	}
+	if curClusterID != "" {
+		m.OperationGeneration++
+	}
 	return tx.UpdateMachine(ctx, m)
 }
 

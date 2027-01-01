@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
@@ -176,5 +177,107 @@ func TestBootHTTPIdentifiersPoolTokenCIDRAndPending503(t *testing.T) {
 				tc.checkAfter(t)
 			}
 		})
+	}
+}
+
+type hookOnGetMachineStore struct {
+	store.Store
+	targetID string
+	once     sync.Once
+	onGet    func(ctx context.Context)
+}
+
+func (s *hookOnGetMachineStore) GetMachine(ctx context.Context, id string) (*store.Machine, error) {
+	if id == s.targetID && s.onGet != nil {
+		s.once.Do(func() { s.onGet(ctx) })
+	}
+	return s.Store.GetMachine(ctx, id)
+}
+
+func TestBootHTTPDoesNotRollbackGenerationOrEraseActiveOwnership(t *testing.T) {
+	ctx := context.Background()
+	rawSt, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "boothttp-race.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = rawSt.Close() }()
+
+	km, err := sigilscrypto.NewEphemeralKeyManager()
+	if err != nil {
+		t.Fatalf("NewEphemeralKeyManager: %v", err)
+	}
+	bundle, err := talos.GenerateSecretsBundle("v1.14.9")
+	if err != nil {
+		t.Fatalf("GenerateSecretsBundle: %v", err)
+	}
+	enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, bundle)
+	cluster := &store.Cluster{
+		Name:              "prod",
+		Endpoint:          "https://prod.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		SecretsBundleEnc:  enc,
+		SecretsNonce:      nonce,
+		SecretsKeyID:      keyID,
+	}
+	if err := rawSt.CreateCluster(ctx, cluster); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+
+	m := &store.Machine{
+		Name:              "boot-race-01",
+		ClusterID:         &cluster.ID,
+		Role:              "worker",
+		ProvisioningState: "enriched",
+		SyncStatus:        "pending_bootstrap",
+		Identifiers:       []store.MachineIdentifier{{Kind: "mac", Value: "aa:bb:cc:dd:ee:99"}},
+	}
+	if err := rawSt.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	// Simulate a concurrent operation claiming ownership and advancing operation_generation to 2
+	// AFTER boothttp's FindMachineByIdentifier snapshot and DURING RenderMachineConfig.
+	hookedSt := &hookOnGetMachineStore{
+		Store:    rawSt,
+		targetID: m.ID,
+		onGet: func(hookCtx context.Context) {
+			cur, gErr := rawSt.GetMachine(hookCtx, m.ID)
+			if gErr != nil {
+				t.Errorf("hook GetMachine: %v", gErr)
+				return
+			}
+			cur.SyncStatus = "applying"
+			cur.ApplyingOwner = store.ApplyOwnerOperation("op-concurrent-apply")
+			cur.OperationGeneration = 2
+			if uErr := rawSt.UpdateMachine(hookCtx, cur); uErr != nil {
+				t.Errorf("hook UpdateMachine: %v", uErr)
+			}
+		},
+	}
+
+	h, err := NewHandler(hookedSt, talos.NewEngine(hookedSt, km), Options{
+		Enabled:       true,
+		CIDRAllowlist: []string{"10.0.0.0/8"},
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/machineconfig?mac=aa:bb:cc:dd:ee:99", nil)
+	req.RemoteAddr = "10.0.0.5:12345"
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	after, err := rawSt.GetMachine(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("GetMachine after: %v", err)
+	}
+	if after.SyncStatus != "applying" || after.ApplyingOwner != "op:op-concurrent-apply" || after.OperationGeneration != 2 {
+		t.Fatalf("boothttp clobbered concurrent ownership/generation: status=%q owner=%q gen=%d, want applying / op:op-concurrent-apply / 2",
+			after.SyncStatus, after.ApplyingOwner, after.OperationGeneration)
 	}
 }

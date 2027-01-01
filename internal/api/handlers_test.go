@@ -2,15 +2,19 @@ package api_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	_ "modernc.org/sqlite"
 
 	pluginv1 "github.com/dusto/sigils/gen/proto/sigils/plugin/v1"
 	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
@@ -23,6 +27,7 @@ import (
 	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
+	"github.com/dusto/sigils/migrations"
 )
 
 type spyExecutor struct {
@@ -3416,4 +3421,526 @@ func TestOperationDispatchAndProgressDoNotScanOperationHistory(t *testing.T) {
 	if got := listCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 ListOperations scans during dispatch and progress callbacks, got %d", got)
 	}
+}
+
+func TestCrossClusterReconciliationAndLegacyOperationsRejected(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("reconciliation dispatched during MoveMachine cannot overwrite destination state after move fails", func(t *testing.T) {
+		exec := &spyExecutor{status: "RUNNING"}
+		st, _, srv, svcs := newTestControlPlane(t, exec)
+		svcs.Operations.SetRemoteExecutor(true)
+		clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+		machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+		ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+		srcResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "midmove-src",
+			Endpoint:          "https://midmove-src.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"env": "midmove-src"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster src: %v", err)
+		}
+		dstResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "midmove-dst",
+			Endpoint:          "https://midmove-dst.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster dst: %v", err)
+		}
+		srcID := srcResp.Msg.GetCluster().GetId()
+		dstID := dstResp.Msg.GetCluster().GetId()
+
+		mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+			Name:              "midmove-w1",
+			ManagementAddress: "10.12.0.1",
+			ManualLabels:      map[string]string{"env": "midmove-src"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+		mID := mResp.Msg.GetMachine().GetId()
+
+		// 1. MoveMachine claims ownership FIRST (advancing generation while m is still in srcID).
+		moveResp, err := ops.MoveMachine(ctx, connect.NewRequest(&sigilsv1.MoveMachineRequest{
+			MachineId:       mID,
+			TargetClusterId: dstID,
+			TargetRole:      "worker",
+		}))
+		if err != nil {
+			t.Fatalf("MoveMachine: %v", err)
+		}
+
+		// 2. Source-cluster ReconcileCluster is dispatched DURING the move (capturing the move's generation).
+		srcRecResp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+			ClusterId: srcID,
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ReconcileCluster src during move: %v", err)
+		}
+
+		// 3. Move commits destination membership at maintenance_ready, then FAILS.
+		if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+			OperationId: moveResp.Msg.GetOperation().GetId(),
+			MachineId:   mID,
+			Status:      "RUNNING",
+			Step:        "maintenance_ready",
+		})); err != nil {
+			t.Fatalf("MoveMachine maintenance_ready: %v", err)
+		}
+		if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+			OperationId:  moveResp.Msg.GetOperation().GetId(),
+			MachineId:    mID,
+			Status:       "FAILED",
+			Step:         "apply_destination",
+			ErrorMessage: "destination apply failed",
+		})); err != nil {
+			t.Fatalf("MoveMachine FAILED: %v", err)
+		}
+
+		// 4. Delayed source-cluster RUNNING and SUCCEEDED MUST be rejected.
+		if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+			OperationId: srcRecResp.Msg.GetOperation().GetId(),
+			MachineId:   mID,
+			Status:      "RUNNING",
+			Step:        "apply_config",
+		})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("delayed src RUNNING after mid-move dispatch code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+		}
+		if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+			OperationId:       srcRecResp.Msg.GetOperation().GetId(),
+			MachineId:         mID,
+			Status:            "SUCCEEDED",
+			Step:              "apply_config",
+			AppliedConfigHash: "sha384:source-hash",
+		})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("delayed src SUCCEEDED after mid-move dispatch code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+		}
+
+		after, err := st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if after.ClusterID == nil || *after.ClusterID != dstID || after.SyncStatus != "apply_failed" || after.AppliedConfigHash == "sha384:source-hash" || after.DesiredConfigHash == "sha384:source-hash" {
+			t.Fatalf("destination machine corrupted: cluster=%v sync=%q applied=%q desired=%q",
+				after.ClusterID, after.SyncStatus, after.AppliedConfigHash, after.DesiredConfigHash)
+		}
+	})
+
+	t.Run("selector-driven reassignment rejects delayed source-cluster reconciliation callback", func(t *testing.T) {
+		exec := &spyExecutor{status: "RUNNING"}
+		st, _, srv, svcs := newTestControlPlane(t, exec)
+		svcs.Operations.SetRemoteExecutor(true)
+		clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+		machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+		ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+		srcResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "sel-src",
+			Endpoint:          "https://sel-src.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"env": "sel-src"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster src: %v", err)
+		}
+		dstResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "sel-dst",
+			Endpoint:          "https://sel-dst.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"env": "sel-dst"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster dst: %v", err)
+		}
+		srcID := srcResp.Msg.GetCluster().GetId()
+		dstID := dstResp.Msg.GetCluster().GetId()
+
+		mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+			Name:              "sel-w1",
+			ManagementAddress: "10.12.1.1",
+			ManualLabels:      map[string]string{"env": "sel-src"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+		mID := mResp.Msg.GetMachine().GetId()
+
+		srcRecResp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+			ClusterId: srcID,
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ReconcileCluster src: %v", err)
+		}
+
+		// Selector-driven reassignment moves m from sel-src to sel-dst.
+		if _, err := machines.SetMachineLabels(ctx, connect.NewRequest(&sigilsv1.SetMachineLabelsRequest{
+			MachineId:    mID,
+			ManualLabels: map[string]string{"env": "sel-dst"},
+		})); err != nil {
+			t.Fatalf("SetMachineLabels reassign: %v", err)
+		}
+
+		// Delayed callback from sel-src reconciliation MUST be rejected.
+		if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+			OperationId:       srcRecResp.Msg.GetOperation().GetId(),
+			MachineId:         mID,
+			Status:            "SUCCEEDED",
+			Step:              "apply_config",
+			AppliedConfigHash: "sha384:sel-src-hash",
+		})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("delayed src SUCCEEDED after selector reassignment code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+		}
+
+		after, err := st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if after.ClusterID == nil || *after.ClusterID != dstID || after.SyncStatus == "in_sync" || after.AppliedConfigHash == "sha384:sel-src-hash" {
+			t.Fatalf("reassigned machine corrupted: cluster=%v sync=%q applied=%q", after.ClusterID, after.SyncStatus, after.AppliedConfigHash)
+		}
+	})
+
+	t.Run("pre-migration 0002 operation without machine_generations cannot overwrite post-migration apply", func(t *testing.T) {
+		ddl0001, err := fs.ReadFile(migrations.SQLiteFS, "sqlite/0001_init.sql")
+		if err != nil {
+			t.Fatalf("read 0001_init.sql: %v", err)
+		}
+		ddl0002, err := fs.ReadFile(migrations.SQLiteFS, "sqlite/0002_machine_applying_owner.sql")
+		if err != nil {
+			t.Fatalf("read 0002_machine_applying_owner.sql: %v", err)
+		}
+		dbPath := filepath.Join(t.TempDir(), "legacy-0002.db")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+			t.Fatalf("create schema_migrations: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, string(ddl0001)); err != nil {
+			t.Fatalf("exec 0001: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, string(ddl0002)); err != nil {
+			t.Fatalf("exec 0002: %v", err)
+		}
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?), (2, ?)`, now, now); err != nil {
+			t.Fatalf("record migrations 1..2: %v", err)
+		}
+		km, err := sigilscrypto.NewEphemeralKeyManager()
+		if err != nil {
+			t.Fatalf("NewEphemeralKeyManager: %v", err)
+		}
+		bundle, err := talos.GenerateSecretsBundle("v1.14.9")
+		if err != nil {
+			t.Fatalf("GenerateSecretsBundle: %v", err)
+		}
+		enc, nonce, keyID, err := talos.SealSecretsBundle(ctx, km, bundle)
+		if err != nil {
+			t.Fatalf("SealSecretsBundle: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `
+			INSERT INTO clusters (
+				id, name, endpoint, talos_version, kubernetes_version,
+				secrets_bundle_enc, secrets_nonce, secrets_key_id,
+				controlplane_selector_json, worker_selector_json,
+				reconcile_policy, k8s_label_sync_json, kubeconfig_auth_json,
+				created_at, updated_at
+			) VALUES ('c-legacy', 'legacy-cluster', 'https://legacy.internal:6443', 'v1.14.9', 'v1.33.0',
+				?, ?, ?, '{}', '{}', 'manual', '{}', '{}', ?, ?)`,
+			enc, nonce, keyID, now, now); err != nil {
+			t.Fatalf("insert legacy cluster: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `
+			INSERT INTO machines (
+				id, name, fqdn, provider_type, cluster_id, role, management_address,
+				facts_json, auto_labels_json, manual_labels_json, managed_by, owner_ref,
+				cluster_locked, provisioning_state, sync_status, applying_owner,
+				desired_config_hash, applied_config_hash, observed_talos_version,
+				observed_k8s_version, observed_schematic_id, created_at, updated_at
+			) VALUES ('m-legacy', 'legacy-w1', '', 'generic', 'c-legacy', 'worker', '10.12.2.1',
+				'{}', '{}', '{}', 'sigils', '', 0, 'enriched', 'out_of_sync', '',
+				'sha384:legacy', 'sha384:legacy', '', '', '', ?, ?)`,
+			now, now); err != nil {
+			t.Fatalf("insert legacy machine: %v", err)
+		}
+		// Insert a pre-0003 operation WITHOUT machine_generations in progress_json.
+		if _, err := rawDB.ExecContext(ctx, `
+			INSERT INTO operations (
+				id, kind, cluster_id, machine_ids_json, desired_config_hash, apply_mode,
+				status, progress_json, created_at, updated_at
+			) VALUES ('op-legacy', 'APPLY_CONFIG', 'c-legacy', '["m-legacy"]', 'sha384:legacy', 'NO_REBOOT',
+				'RUNNING', '{"dry_run":false,"machine_states":{"m-legacy":"PENDING"}}', ?, ?)`,
+			now, now); err != nil {
+			t.Fatalf("insert legacy operation: %v", err)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("close rawDB: %v", err)
+		}
+
+		// Upgrade DB from 0002 -> 0003 via sqlite.Open.
+		st, err := sqlite.Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("sqlite.Open upgrade 0002->0003: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		celEng, err := inventory.NewCELEngine()
+		if err != nil {
+			t.Fatalf("NewCELEngine: %v", err)
+		}
+		exec := &spyExecutor{status: "RUNNING"}
+		svcs := api.NewServices(api.Dependencies{
+			Store:      st,
+			KeyManager: km,
+			CELEngine:  celEng,
+			Executor:   exec,
+		})
+		srv := httptest.NewServer(api.NewMux(svcs))
+		t.Cleanup(srv.Close)
+		ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+		// Post-migration apply succeeds and advances operation_generation.
+		newOp, err := ops.ApplyMachineConfig(ctx, connect.NewRequest(&sigilsv1.ApplyMachineConfigRequest{
+			MachineId: "m-legacy",
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ApplyMachineConfig post-migration: %v", err)
+		}
+		if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+			OperationId:       newOp.Msg.GetOperation().GetId(),
+			MachineId:         "m-legacy",
+			Status:            "SUCCEEDED",
+			Step:              "apply_config",
+			AppliedConfigHash: "sha384:post-migration-new",
+		})); err != nil {
+			t.Fatalf("post-migration SUCCEEDED: %v", err)
+		}
+
+		// Delayed callback from pre-migration op-legacy (missing machine_generations) MUST be rejected.
+		if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+			OperationId:       "op-legacy",
+			MachineId:         "m-legacy",
+			Status:            "SUCCEEDED",
+			Step:              "apply_config",
+			AppliedConfigHash: "sha384:stale-legacy",
+		})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("delayed legacy SUCCEEDED code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+		}
+
+		after, err := st.GetMachine(ctx, "m-legacy")
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if after.AppliedConfigHash != "sha384:post-migration-new" || after.DesiredConfigHash != "sha384:post-migration-new" || after.SyncStatus != "in_sync" {
+			t.Fatalf("legacy op overwrote post-migration machine: applied=%q desired=%q sync=%q",
+				after.AppliedConfigHash, after.DesiredConfigHash, after.SyncStatus)
+		}
+	})
+}
+
+func TestLocalExecutorAcquiresOwnershipBeforeRenderingAndRejectsMidApplyDrift(t *testing.T) {
+	ctx := context.Background()
+
+	waitOpTerminal := func(t *testing.T, ops sigilsv1connect.OperationsServiceClient, opID string) *sigilsv1.Operation {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: opID}))
+			if err != nil {
+				t.Fatalf("GetOperation(%s): %v", opID, err)
+			}
+			st := resp.Msg.GetOperation().GetStatus()
+			if st == "SUCCEEDED" || st == "FAILED" || st == "CANCELLED" {
+				return resp.Msg.GetOperation()
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("operation %s stuck non-terminal", opID)
+		return nil
+	}
+
+	t.Run("label edit and drift sweep right before RUNNING are picked up by post-claim render", func(t *testing.T) {
+		st, km, srv, svcs := newTestControlPlane(t, nil)
+		talosEng := talos.NewEngine(st, km)
+		nodeClient := &recordingNodeClient{}
+		clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+		machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+		ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+		cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "pre-run-drift",
+			Endpoint:          "https://pre-run-drift.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"env": "prd"},
+			K8SLabelSync:      &sigilsv1.K8SLabelSyncConfig{Enabled: true},
+			ReconcilePolicy:   "manual",
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster: %v", err)
+		}
+		cID := cResp.Msg.GetCluster().GetId()
+		mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+			Name:              "prd-w1",
+			ManagementAddress: "10.13.0.1",
+			ManualLabels:      map[string]string{"env": "prd", "wave": "1"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+		mID := mResp.Msg.GetMachine().GetId()
+
+		var reconciler *local.ReconcileController
+		var injected sync.Once
+		localExec := local.NewExecutor(st, km, nil, talosEng, nodeClient, func(rCtx context.Context, ev *local.ProgressUpdate) error {
+			// Inject a label edit + controller drift sweep RIGHT BEFORE the RUNNING callback
+			// is processed. Because runApplyConfig acquires ownership (RUNNING) BEFORE rendering,
+			// the render that follows MUST observe wave=2 instead of obsolete wave=1.
+			if ev.MachineID == mID && ev.Status == "RUNNING" {
+				injected.Do(func() {
+					if _, lErr := machines.SetMachineLabels(rCtx, connect.NewRequest(&sigilsv1.SetMachineLabelsRequest{
+						MachineId:    mID,
+						ManualLabels: map[string]string{"env": "prd", "wave": "2"},
+					})); lErr != nil {
+						t.Errorf("SetMachineLabels wave=2: %v", lErr)
+					}
+					if _, sErr := reconciler.ReconcileMachineOnce(rCtx, mID); sErr != nil {
+						t.Errorf("ReconcileMachineOnce: %v", sErr)
+					}
+				})
+			}
+			_, err := svcs.Operations.ReportOperationProgress(rCtx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+				OperationId:          ev.OperationID,
+				MachineId:            ev.MachineID,
+				Status:               ev.Status,
+				Step:                 ev.Step,
+				Message:              ev.Message,
+				AppliedConfigHash:    ev.AppliedConfigHash,
+				ObservedTalosVersion: ev.ObservedTalosVersion,
+				ObservedK8SVersion:   ev.ObservedK8sVersion,
+				ObservedSchematicId:  ev.ObservedSchematicID,
+				ErrorMessage:         ev.ErrorMessage,
+			}))
+			return err
+		})
+		reconciler = local.NewReconcileController(st, talosEng, nodeClient, localExec)
+		svcs.Operations.SetExecutor(localExec)
+
+		opResp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+			ClusterId: cID,
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ReconcileCluster: %v", err)
+		}
+		op := waitOpTerminal(t, ops, opResp.Msg.GetOperation().GetId())
+		if op.GetStatus() != "SUCCEEDED" {
+			t.Fatalf("ReconcileCluster status = %q (err=%q), want SUCCEEDED", op.GetStatus(), op.GetErrorMessage())
+		}
+
+		wantRes, err := talosEng.RenderMachineConfig(ctx, mID)
+		if err != nil {
+			t.Fatalf("RenderMachineConfig wave=2: %v", err)
+		}
+		after, err := st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if after.SyncStatus != "in_sync" || after.AppliedConfigHash != wantRes.DesiredConfigHash || after.DesiredConfigHash != wantRes.DesiredConfigHash {
+			t.Fatalf("expected wave=2 applied and in_sync: sync=%q applied=%q desired=%q want=%q",
+				after.SyncStatus, after.AppliedConfigHash, after.DesiredConfigHash, wantRes.DesiredConfigHash)
+		}
+	})
+
+	t.Run("mid-apply label edit prevents obsolete config from falsely marking machine in_sync", func(t *testing.T) {
+		st, km, srv, svcs := newTestControlPlane(t, nil)
+		talosEng := talos.NewEngine(st, km)
+		barrier := &barrierApplyNodeClient{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		localExec := local.NewExecutor(st, km, nil, talosEng, barrier, func(rCtx context.Context, ev *local.ProgressUpdate) error {
+			_, err := svcs.Operations.ReportOperationProgress(rCtx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+				OperationId:          ev.OperationID,
+				MachineId:            ev.MachineID,
+				Status:               ev.Status,
+				Step:                 ev.Step,
+				Message:              ev.Message,
+				AppliedConfigHash:    ev.AppliedConfigHash,
+				ObservedTalosVersion: ev.ObservedTalosVersion,
+				ObservedK8SVersion:   ev.ObservedK8sVersion,
+				ObservedSchematicId:  ev.ObservedSchematicID,
+				ErrorMessage:         ev.ErrorMessage,
+			}))
+			return err
+		})
+		svcs.Operations.SetExecutor(localExec)
+
+		clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+		machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+		ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+		cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "mid-apply-edit",
+			Endpoint:          "https://mid-apply-edit.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"env": "mae"},
+			K8SLabelSync:      &sigilsv1.K8SLabelSyncConfig{Enabled: true},
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster: %v", err)
+		}
+		mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+			Name:              "mae-w1",
+			ManagementAddress: "10.13.1.1",
+			ManualLabels:      map[string]string{"env": "mae", "wave": "1"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+		mID := mResp.Msg.GetMachine().GetId()
+
+		opResp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+			ClusterId: cResp.Msg.GetCluster().GetId(),
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ReconcileCluster: %v", err)
+		}
+		<-barrier.entered
+
+		// Change labels WHILE ApplyConfiguration(wave=1) is in flight.
+		if _, err := machines.SetMachineLabels(ctx, connect.NewRequest(&sigilsv1.SetMachineLabelsRequest{
+			MachineId:    mID,
+			ManualLabels: map[string]string{"env": "mae", "wave": "2"},
+		})); err != nil {
+			t.Fatalf("SetMachineLabels wave=2: %v", err)
+		}
+
+		close(barrier.release)
+		op := waitOpTerminal(t, ops, opResp.Msg.GetOperation().GetId())
+		if op.GetStatus() != "FAILED" {
+			t.Fatalf("operation status after mid-apply config drift = %q, want FAILED", op.GetStatus())
+		}
+		after, err := st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if after.SyncStatus == "in_sync" || after.ApplyingOwner != "" {
+			t.Fatalf("mid-apply drift should not mark machine in_sync or leave owner set: sync=%q owner=%q", after.SyncStatus, after.ApplyingOwner)
+		}
+	})
 }

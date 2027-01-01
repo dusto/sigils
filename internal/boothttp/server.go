@@ -215,11 +215,30 @@ func (h *Handler) handleMachineConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Mark machine as bootstrap_applied once initial config is served to a booting node.
+	// Re-read and update inside a transaction so a pre-render snapshot can never roll back
+	// operation_generation, erase an active applying_owner claim, or overwrite concurrent edits.
 	if matched.SyncStatus == "" || matched.SyncStatus == "pending_bootstrap" {
-		matched.SyncStatus = "bootstrap_applied"
-		matched.DesiredConfigHash = res.DesiredConfigHash
-		matched.OperationGeneration++
-		_ = h.store.UpdateMachine(r.Context(), matched)
+		expectedCluster := ""
+		if matched.ClusterID != nil {
+			expectedCluster = *matched.ClusterID
+		}
+		expectedRole := matched.Role
+		_ = h.store.WithTx(r.Context(), func(tx store.Store) error {
+			cur, gErr := tx.GetMachine(r.Context(), matched.ID)
+			if gErr != nil {
+				return gErr
+			}
+			if cur.ApplyingOwner != "" || (cur.SyncStatus != "" && cur.SyncStatus != "pending_bootstrap") {
+				return nil
+			}
+			if cur.ClusterID == nil || *cur.ClusterID != expectedCluster || cur.Role != expectedRole {
+				return nil
+			}
+			cur.SyncStatus = "bootstrap_applied"
+			cur.DesiredConfigHash = res.DesiredConfigHash
+			cur.OperationGeneration++
+			return tx.UpdateMachine(r.Context(), cur)
+		})
 	}
 
 	w.Header().Set("Content-Type", "application/yaml")
