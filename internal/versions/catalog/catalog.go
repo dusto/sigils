@@ -171,8 +171,19 @@ func (c *Catalog) ResolveDefault(ctx context.Context) (*ResolvedDefaults, error)
 	res := &ResolvedDefaults{Stored: *d}
 	if d.Mode == store.VersionDefaultModePinned {
 		res.Pair = Pair{Talos: d.TalosVersion, Kubernetes: d.KubernetesVersion}
-		// A pin is re-checked on every use so an SDK bump that drops it fails loudly (S-0014 R4).
+		// A pin is re-checked on every use so an SDK bump that drops it, or a sync that shows it
+		// was never published, fails loudly (S-0014 R4). It gets the same inventory existence
+		// check as an explicit pair.
 		res.Err = versions.CheckPair(versions.CheckNamePair, d.TalosVersion, d.KubernetesVersion)
+		if res.Err == nil {
+			res.Err = c.CheckKnown(ctx, versions.CheckNamePair, store.ReleaseKindTalos, d.TalosVersion)
+		}
+		if res.Err == nil {
+			res.Err = c.CheckKnown(ctx, versions.CheckNamePair, store.ReleaseKindKubernetes, d.KubernetesVersion)
+		}
+		if _, ok := errors.AsType[*versions.CheckError](res.Err); res.Err != nil && !ok {
+			return nil, res.Err // store failure, not an unusable default
+		}
 		return res, nil
 	}
 	talos, err := c.candidates(ctx, s, store.ReleaseKindTalos)

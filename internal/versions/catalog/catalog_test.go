@@ -258,6 +258,35 @@ func TestResolveClusterVersionsRaisesDefaultInvalid(t *testing.T) {
 	}
 }
 
+// TestPinnedDefaultGetsInventoryCheck pins a patch before sync knows its minor, then
+// discovers a sibling: the pin must now fail exactly as an explicit request would.
+func TestPinnedDefaultGetsInventoryCheck(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	seedReleases(t, s, k8sRel("v1.37.1", "sync"))
+	m := NewMetrics(prometheus.NewRegistry())
+	c := New(s, versions.NewChecker(nil), m)
+	if _, err := c.SetDefaults(ctx, store.VersionDefaultModePinned, "v1.14.99", "v1.37.1", "admin"); err != nil {
+		t.Fatalf("pin before sync: %v", err)
+	}
+	seedReleases(t, s, talosRel("v1.14.10", "sync"))
+
+	_, explicitErr := c.ResolveClusterVersions(ctx, "v1.14.99", "v1.37.1")
+	_, defaultErr := c.ResolveClusterVersions(ctx, "", "")
+	for name, err := range map[string]error{"explicit": explicitErr, "default": defaultErr} {
+		ce, ok := errors.AsType[*versions.CheckError](err)
+		if !ok || ce.Code() != connect.CodeFailedPrecondition {
+			t.Errorf("%s: err = %v, want FailedPrecondition CheckError", name, err)
+		}
+	}
+	if ce, _ := errors.AsType[*versions.CheckError](defaultErr); ce == nil || !ce.InvalidDefault {
+		t.Errorf("default: InvalidDefault not set: %v", defaultErr)
+	}
+	if got := testutil.ToFloat64(m.defaultInvalid); got != 1 {
+		t.Errorf("default_invalid = %v, want 1", got)
+	}
+}
+
 func TestSetDefaultsAndMetrics(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
