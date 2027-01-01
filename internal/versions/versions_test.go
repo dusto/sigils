@@ -375,3 +375,50 @@ func TestCheckErrorWrapsCause(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckTalosCeiling(t *testing.T) {
+	tests := []struct {
+		name       string
+		talos      string
+		wantReason Reason
+	}{
+		{name: "SDK minor", talos: "v1.14.9"},
+		{name: "older supported minor", talos: "v1.12.4"},
+		{name: "above ceiling", talos: "v1.15.0", wantReason: ReasonAboveCeiling},
+		{name: "unparsable", talos: "v1.15", wantReason: ReasonInvalidVersion},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := CheckTalosCeiling(CheckNamePair, tt.talos)
+			if tt.wantReason == "" {
+				if err != nil {
+					t.Fatalf("CheckTalosCeiling(%s) = %v", tt.talos, err)
+				}
+				return
+			}
+			var ce *CheckError
+			if !errors.As(err, &ce) || ce.Reason != tt.wantReason || ce.Check != CheckNamePair {
+				t.Fatalf("CheckTalosCeiling(%s) = %v, want %s/%s", tt.talos, err, CheckNamePair, tt.wantReason)
+			}
+		})
+	}
+}
+
+func TestCheckErrorCode(t *testing.T) {
+	tests := []struct {
+		name string
+		err  *CheckError
+		want connect.Code
+	}{
+		{name: "caller input", err: &CheckError{Reason: ReasonK8sOutOfRange}, want: connect.CodeInvalidArgument},
+		{name: "above ceiling", err: &CheckError{Reason: ReasonAboveCeiling}, want: connect.CodeFailedPrecondition},
+		{name: "stale server default", err: &CheckError{Reason: ReasonK8sOutOfRange, InvalidDefault: true}, want: connect.CodeFailedPrecondition},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.err.Code(); got != tt.want {
+				t.Fatalf("Code() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

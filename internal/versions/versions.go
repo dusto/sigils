@@ -180,6 +180,8 @@ type CheckError struct {
 	Check   Check
 	Reason  Reason
 	Message string
+	// InvalidDefault distinguishes unusable server policy from invalid caller input.
+	InvalidDefault bool
 	// Err is the underlying cause (e.g. a semver parse error or the SDK's rejection), if any.
 	Err error
 
@@ -208,6 +210,9 @@ func (e *CheckError) Unwrap() error { return e.Err }
 
 // Code returns the ConnectRPC code callers should see for this rejection.
 func (e *CheckError) Code() connect.Code {
+	if e.InvalidDefault {
+		return connect.CodeFailedPrecondition
+	}
 	switch e.Reason {
 	case ReasonAboveCeiling, ReasonUpgradeOtherFirst, ReasonUnknownRelease:
 		return connect.CodeFailedPrecondition
@@ -233,6 +238,21 @@ func parseFor(check Check, kind, s string) (semver.Version, error) {
 	return v, nil
 }
 
+// CheckTalosCeiling rejects a Talos version whose minor is newer than the compiled SDK (S-0014 R3).
+// Rendering calls it directly so persisted clusters, including restored snapshots, cannot exceed it.
+func CheckTalosCeiling(check Check, talos string) error {
+	v, err := parseFor(check, "Talos", talos)
+	if err != nil {
+		return err
+	}
+	if AboveCeiling(v) {
+		m := MinorOf(v)
+		return reject(check, ReasonAboveCeiling,
+			"Talos %s requires a Sigils release built with Talos SDK ≥ %s (this build uses %s)", m, m, SDKVersion())
+	}
+	return nil
+}
+
 // CheckPair reports whether Kubernetes k8s is supported with Talos talos according to the SDK.
 // check names the caller's check in the returned *CheckError (usually CheckNamePair).
 func CheckPair(check Check, talos, k8s string) error {
@@ -245,9 +265,8 @@ func CheckPair(check Check, talos, k8s string) error {
 		return err
 	}
 	tm := MinorOf(tv)
-	if AboveCeiling(tv) {
-		return reject(check, ReasonAboveCeiling,
-			"Talos %s requires a Sigils release built with Talos SDK ≥ %s (this build uses %s)", tm, tm, SDKVersion())
+	if err := CheckTalosCeiling(check, talos); err != nil {
+		return err
 	}
 	rng, ok := SupportedRange(tm)
 	if !ok {
@@ -298,10 +317,8 @@ func CheckTalosUpgrade(current, target, clusterK8s string) error {
 	if err != nil {
 		return err
 	}
-	if AboveCeiling(tgt) {
-		tm := MinorOf(tgt)
-		return reject(check, ReasonAboveCeiling,
-			"Talos %s requires a Sigils release built with Talos SDK ≥ %s (this build uses %s)", tm, tm, SDKVersion())
+	if err := CheckTalosCeiling(check, target); err != nil {
+		return err
 	}
 	curM, tgtM := MinorOf(cur), MinorOf(tgt)
 	if cur.Major != tgt.Major {
