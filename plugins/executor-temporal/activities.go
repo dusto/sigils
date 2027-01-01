@@ -288,6 +288,31 @@ func (a *Activities) ReportOperationProgress(ctx context.Context, in ReportProgr
 	return nil
 }
 
+// claimDestructiveStep refuses to continue for a terminal operation and then reports a fresh
+// per-machine RUNNING claim to Sigils core. Core rejects the claim unless the operation is
+// still active and still durably owns the machine (same generation, cluster, pinned endpoint,
+// and S-0005 R3 restrictions), so a destructive Reset never runs for a failed, cancelled, or
+// superseded operation. Callers must re-read the machine after a successful claim.
+func (a *Activities) claimDestructiveStep(ctx context.Context, op *sigilsv1.Operation, machineID, step string) error {
+	if op == nil {
+		return fmt.Errorf("cannot %s machine %s: operation metadata unavailable", step, machineID)
+	}
+	switch st := strings.ToUpper(strings.TrimSpace(op.GetStatus())); st {
+	case "SUCCEEDED", "FAILED", "CANCELLED":
+		return fmt.Errorf("refusing %s for machine %s: operation %s is already %s", step, machineID, op.GetId(), st)
+	}
+	if err := a.ReportOperationProgress(ctx, ReportProgressInput{
+		OperationID: op.GetId(),
+		MachineID:   machineID,
+		Status:      "RUNNING",
+		Step:        step,
+		Message:     fmt.Sprintf("claiming machine %s for %s", machineID, step),
+	}); err != nil {
+		return fmt.Errorf("refusing %s for machine %s: ownership claim rejected: %w", step, machineID, err)
+	}
+	return nil
+}
+
 // ExecuteApplyConfig applies rendered machine config to one node (run with MaximumAttempts=1 on live runs).
 func (a *Activities) ExecuteApplyConfig(ctx context.Context, in ApplyConfigInput) (*MachineStepResult, error) {
 	if a.Runner == nil {
@@ -302,6 +327,17 @@ func (a *Activities) ExecuteApplyConfig(ctx context.Context, in ApplyConfigInput
 	cfgCli := sigilsv1connect.NewConfigServiceClient(hc, ep)
 	credCli := sigilsv1connect.NewCredentialServiceClient(hc, ep)
 
+	// Claim the machine (pinning its current endpoint in Sigils core) before reading the
+	// endpoint, so a completion for a replacement endpoint is rejected by core.
+	if err := a.ReportOperationProgress(ctx, ReportProgressInput{
+		OperationID: in.OperationID,
+		MachineID:   in.MachineID,
+		Status:      "RUNNING",
+		Step:        "apply_config",
+		Message:     "claiming machine for apply_config",
+	}); err != nil {
+		return nil, fmt.Errorf("refusing apply_config for machine %s: ownership claim rejected: %w", in.MachineID, err)
+	}
 	_, managementAddr, err := a.fetchMachine(ctx, machineCli, in.MachineID)
 	if err != nil {
 		return nil, err
@@ -389,6 +425,17 @@ func (a *Activities) MoveResetSource(ctx context.Context, in MoveResetInput) (*M
 				forceMove, _ = mv["force"].(bool)
 				membershipCommitted, _ = mv["membership_committed"].(bool)
 			}
+		}
+	}
+	// Claim BEFORE any destructive step and re-read the machine afterwards so every check
+	// below runs against post-claim state.
+	if !membershipCommitted {
+		if err := a.claimDestructiveStep(ctx, opResp.Msg.GetOperation(), in.MachineID, "move_reset_source"); err != nil {
+			return nil, err
+		}
+		m, managementAddr, err = a.fetchMachine(ctx, machineCli, in.MachineID)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if !forceMove && (m.GetClusterLocked() || (m.GetManagedBy() != "" && m.GetManagedBy() != "sigils")) {
@@ -581,6 +628,9 @@ func (a *Activities) ExecuteDecommissionNode(ctx context.Context, in Decommissio
 	}
 	if expectedAddr == "" {
 		return nil, fmt.Errorf("cannot decommission: operation %s has no pinned management_address", in.OperationID)
+	}
+	if err := a.claimDestructiveStep(ctx, opResp.Msg.GetOperation(), in.MachineID, "decommission"); err != nil {
+		return nil, err
 	}
 
 	m, managementAddr, err := a.fetchMachine(ctx, machineCli, in.MachineID)

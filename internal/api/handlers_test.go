@@ -5280,3 +5280,233 @@ func TestCallbackCorrectnessAndFreshnessGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestCallbackOwnershipEndpointAndCompletionGuards(t *testing.T) {
+	ctx := context.Background()
+
+	type env struct {
+		st       store.Store
+		km       sigilscrypto.KeyManager
+		clusters sigilsv1connect.ClusterServiceClient
+		machines sigilsv1connect.MachineServiceClient
+		ops      sigilsv1connect.OperationsServiceClient
+	}
+	newEnv := func(t *testing.T) *env {
+		t.Helper()
+		st, km, srv, svcs := newTestControlPlane(t, &spyExecutor{status: "RUNNING"})
+		svcs.Operations.SetRemoteExecutor(true)
+		return &env{
+			st:       st,
+			km:       km,
+			clusters: sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL),
+			machines: sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL),
+			ops:      sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL),
+		}
+	}
+	createCluster := func(t *testing.T, e *env, name string, sel map[string]string) string {
+		t.Helper()
+		resp, err := e.clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              name,
+			Endpoint:          "https://" + name + ".internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    sel,
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster %s: %v", name, err)
+		}
+		return resp.Msg.GetCluster().GetId()
+	}
+	createMachine := func(t *testing.T, e *env, name, addr string, labels map[string]string) string {
+		t.Helper()
+		resp, err := e.machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+			Name:              name,
+			ManagementAddress: addr,
+			ManualLabels:      labels,
+		}))
+		if err != nil {
+			t.Fatalf("CreateMachine %s: %v", name, err)
+		}
+		return resp.Msg.GetMachine().GetId()
+	}
+	report := func(e *env, opID, mID, status, step, hash string) (*sigilsv1.Operation, error) {
+		resp, err := e.ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+			OperationId:       opID,
+			MachineId:         mID,
+			Status:            status,
+			Step:              step,
+			AppliedConfigHash: hash,
+		}))
+		if err != nil {
+			return nil, err
+		}
+		return resp.Msg.GetOperation(), nil
+	}
+
+	t.Run("apply completion rejects endpoint replaced between RUNNING and SUCCEEDED", func(t *testing.T) {
+		e := newEnv(t)
+		createCluster(t, e, "apply-ep-c", map[string]string{"aep": "1"})
+		mID := createMachine(t, e, "aep-w1", "10.16.0.1", map[string]string{"aep": "1"})
+		rendered, err := talos.NewEngine(e.st, e.km).RenderMachineConfig(ctx, mID)
+		if err != nil {
+			t.Fatalf("RenderMachineConfig: %v", err)
+		}
+		applyResp, err := e.ops.ApplyMachineConfig(ctx, connect.NewRequest(&sigilsv1.ApplyMachineConfigRequest{MachineId: mID, ApplyMode: "NO_REBOOT"}))
+		if err != nil {
+			t.Fatalf("ApplyMachineConfig: %v", err)
+		}
+		opID := applyResp.Msg.GetOperation().GetId()
+		if _, err := report(e, opID, mID, "RUNNING", "apply_config", ""); err != nil {
+			t.Fatalf("RUNNING claim: %v", err)
+		}
+		// Replacement node takes over the machine record; the rendered hash is unchanged.
+		if _, err := e.machines.UpdateMachine(ctx, connect.NewRequest(&sigilsv1.UpdateMachineRequest{Id: mID, ManagementAddress: "10.16.0.99"})); err != nil {
+			t.Fatalf("UpdateMachine addr: %v", err)
+		}
+		if _, err := report(e, opID, mID, "SUCCEEDED", "apply_config", rendered.DesiredConfigHash); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("SUCCEEDED after endpoint replacement code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+		}
+		after, err := e.st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if after.SyncStatus == "in_sync" || after.AppliedConfigHash == rendered.DesiredConfigHash {
+			t.Fatalf("replacement endpoint marked applied: sync=%q applied=%q", after.SyncStatus, after.AppliedConfigHash)
+		}
+	})
+
+	t.Run("unforced decommission completion rejected after cluster_locked becomes true", func(t *testing.T) {
+		e := newEnv(t)
+		createCluster(t, e, "decomm-lock-c", map[string]string{"dlk": "1"})
+		mID := createMachine(t, e, "dlk-w1", "10.16.1.1", map[string]string{"dlk": "1"})
+		decommResp, err := e.ops.DecommissionMachine(ctx, connect.NewRequest(&sigilsv1.DecommissionMachineRequest{MachineId: mID}))
+		if err != nil {
+			t.Fatalf("DecommissionMachine: %v", err)
+		}
+		m, err := e.st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		m.ClusterLocked = true
+		if err := e.st.UpdateMachine(ctx, m); err != nil {
+			t.Fatalf("lock machine: %v", err)
+		}
+		opID := decommResp.Msg.GetOperation().GetId()
+		if _, err := report(e, opID, mID, "RUNNING", "decommission", ""); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("unforced decommission RUNNING on locked machine code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+		}
+		if _, err := report(e, opID, mID, "SUCCEEDED", "DECOMMISSION_MACHINE", ""); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("unforced decommission SUCCEEDED on locked machine code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+		}
+		after, err := e.st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if after.SyncStatus == "in_sync" {
+			t.Fatalf("locked machine marked in_sync by unforced decommission")
+		}
+	})
+
+	t.Run("decommission claim rejected after ownership was released", func(t *testing.T) {
+		e := newEnv(t)
+		createCluster(t, e, "decomm-rel-c", map[string]string{"drl": "1"})
+		mID := createMachine(t, e, "drl-w1", "10.16.2.1", map[string]string{"drl": "1"})
+		decommResp, err := e.ops.DecommissionMachine(ctx, connect.NewRequest(&sigilsv1.DecommissionMachineRequest{MachineId: mID}))
+		if err != nil {
+			t.Fatalf("DecommissionMachine: %v", err)
+		}
+		m, err := e.st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		m.SyncStatus = "in_sync"
+		m.ApplyingOwner = ""
+		if err := e.st.UpdateMachine(ctx, m); err != nil {
+			t.Fatalf("release machine: %v", err)
+		}
+		if _, err := report(e, decommResp.Msg.GetOperation().GetId(), mID, "RUNNING", "decommission", ""); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("decommission RUNNING without held ownership code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+		}
+	})
+
+	t.Run("UpgradeKubernetes op-level SUCCEEDED waits for started machines and never strands ownership", func(t *testing.T) {
+		e := newEnv(t)
+		cID := createCluster(t, e, "k8s-strand-c", map[string]string{"kst": "1"})
+		mID := createMachine(t, e, "kst-w1", "10.16.3.1", map[string]string{"kst": "1"})
+		mIdle := createMachine(t, e, "kst-w2", "10.16.3.2", map[string]string{"kst": "1"})
+		upgResp, err := e.ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: cID, TargetK8SVersion: "v1.34.0"}))
+		if err != nil {
+			t.Fatalf("UpgradeKubernetes: %v", err)
+		}
+		opID := upgResp.Msg.GetOperation().GetId()
+		if _, err := report(e, opID, mID, "RUNNING", "upgrade_k8s", ""); err != nil {
+			t.Fatalf("per-machine RUNNING: %v", err)
+		}
+		op, err := report(e, opID, "", "SUCCEEDED", "upgrade_k8s", "")
+		if err != nil {
+			t.Fatalf("op-level SUCCEEDED: %v", err)
+		}
+		if op.GetStatus() == "SUCCEEDED" {
+			t.Fatalf("operation SUCCEEDED while machine %s still applying under its ownership", mID)
+		}
+		m, err := e.st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if m.SyncStatus != "applying" || m.ApplyingOwner != store.ApplyOwnerOperation(opID) {
+			t.Fatalf("machine ownership = (%q, %q), want applying by %s", m.SyncStatus, m.ApplyingOwner, opID)
+		}
+		// The started machine finishing completes the deferred operation and releases it; the
+		// machine that never reported stays exempt.
+		op, err = report(e, opID, mID, "SUCCEEDED", "upgrade_k8s", "")
+		if err != nil {
+			t.Fatalf("per-machine SUCCEEDED: %v", err)
+		}
+		if op.GetStatus() != "SUCCEEDED" {
+			t.Fatalf("operation status = %q, want SUCCEEDED after started machine completed", op.GetStatus())
+		}
+		m, err = e.st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if m.SyncStatus == "applying" || m.ApplyingOwner != "" {
+			t.Fatalf("machine stranded: sync=%q owner=%q", m.SyncStatus, m.ApplyingOwner)
+		}
+		idle, err := e.st.GetMachine(ctx, mIdle)
+		if err != nil {
+			t.Fatalf("GetMachine idle: %v", err)
+		}
+		if idle.SyncStatus == "applying" {
+			t.Fatalf("unreported machine left applying")
+		}
+	})
+
+	t.Run("deleted machine cannot complete an uncommitted move", func(t *testing.T) {
+		e := newEnv(t)
+		createCluster(t, e, "del-move-src", map[string]string{"dm": "src"})
+		dstID := createCluster(t, e, "del-move-dst", map[string]string{"dm": "dst"})
+		mID := createMachine(t, e, "dm-w1", "10.16.4.1", map[string]string{"dm": "src"})
+		moveResp, err := e.ops.MoveMachine(ctx, connect.NewRequest(&sigilsv1.MoveMachineRequest{MachineId: mID, TargetClusterId: dstID, TargetRole: "worker"}))
+		if err != nil {
+			t.Fatalf("MoveMachine: %v", err)
+		}
+		if err := e.st.DeleteMachine(ctx, mID); err != nil {
+			t.Fatalf("DeleteMachine: %v", err)
+		}
+		opID := moveResp.Msg.GetOperation().GetId()
+		if _, err := report(e, opID, mID, "SUCCEEDED", "MOVE_MACHINE", ""); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("SUCCEEDED for deleted machine code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+		}
+		op, err := e.st.GetOperation(ctx, opID)
+		if err != nil {
+			t.Fatalf("GetOperation: %v", err)
+		}
+		if op.Status == "SUCCEEDED" {
+			t.Fatalf("uncommitted move for deleted machine reported SUCCEEDED")
+		}
+		// The executor can still fail the operation cleanly.
+		if _, err := report(e, opID, mID, "FAILED", "MOVE_MACHINE", ""); err != nil {
+			t.Fatalf("FAILED for deleted machine: %v", err)
+		}
+	})
+}

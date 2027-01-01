@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -880,6 +881,136 @@ func TestLocalExecutorDecommissionFailsClosedWithoutOperationMetadata(t *testing
 			}
 			if len(fake.resetAddrs) != 0 {
 				t.Fatalf("decommission reset replacement node (%v), want 0 resets", fake.resetAddrs)
+			}
+		})
+	}
+}
+
+// opLookupFailingStore injects a transient failure into the first GetOperation call only.
+type opLookupFailingStore struct {
+	store.Store
+	failed atomic.Bool
+}
+
+func (s *opLookupFailingStore) GetOperation(ctx context.Context, id string) (*store.Operation, error) {
+	if s.failed.CompareAndSwap(false, true) {
+		return nil, errors.New("transient operation lookup failure")
+	}
+	return s.Store.GetOperation(ctx, id)
+}
+
+func TestLocalExecutorMoveFailsClosedWithoutMoveMetadata(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name         string
+		failLookup   bool
+		withMoveMeta bool
+	}{
+		{name: "transient operation lookup failure fails closed before reset", failLookup: true, withMoveMeta: true},
+		{name: "operation without move metadata fails closed before reset", withMoveMeta: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "move-closed.db"))
+			if err != nil {
+				t.Fatalf("sqlite.Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			km, err := sigilscrypto.NewEphemeralKeyManager()
+			if err != nil {
+				t.Fatalf("NewEphemeralKeyManager: %v", err)
+			}
+			newCluster := func(name string) *store.Cluster {
+				bundle, err := talos.GenerateSecretsBundle("v1.14.9")
+				if err != nil {
+					t.Fatalf("GenerateSecretsBundle: %v", err)
+				}
+				enc, nonce, keyID, err := talos.SealSecretsBundle(ctx, km, bundle)
+				if err != nil {
+					t.Fatalf("SealSecretsBundle: %v", err)
+				}
+				c := &store.Cluster{
+					Name:              name,
+					Endpoint:          "https://" + name + ".internal:6443",
+					TalosVersion:      "v1.14.9",
+					KubernetesVersion: "v1.33.0",
+					SecretsBundleEnc:  enc,
+					SecretsNonce:      nonce,
+					SecretsKeyID:      keyID,
+				}
+				if err := st.CreateCluster(ctx, c); err != nil {
+					t.Fatalf("CreateCluster %s: %v", name, err)
+				}
+				return c
+			}
+			src := newCluster("move-closed-src")
+			dst := newCluster("move-closed-dst")
+			m := &store.Machine{
+				Name:              "move-closed-w1",
+				ClusterID:         &src.ID,
+				Role:              "worker",
+				ManagementAddress: "10.9.8.1",
+				ManualLabels:      map[string]string{"site": "src"},
+			}
+			if err := st.CreateMachine(ctx, m); err != nil {
+				t.Fatalf("CreateMachine: %v", err)
+			}
+			opID := "op-move-closed"
+			progress := map[string]any{}
+			if tc.withMoveMeta {
+				progress["move"] = map[string]any{
+					"source_cluster_id":     src.ID,
+					"source_role":           "worker",
+					"target_cluster_id":     dst.ID,
+					"management_address":    "10.9.8.1",
+					"updated_manual_labels": map[string]any{"site": "dst"},
+				}
+			}
+			if err := st.CreateOperation(ctx, &store.Operation{
+				ID:         opID,
+				Kind:       "MOVE_MACHINE",
+				ClusterID:  dst.ID,
+				MachineIDs: []string{m.ID},
+				Status:     "PENDING",
+				Progress:   progress,
+			}); err != nil {
+				t.Fatalf("CreateOperation: %v", err)
+			}
+
+			var execStore store.Store = st
+			if tc.failLookup {
+				execStore = &opLookupFailingStore{Store: st}
+			}
+			fake := &fakeNodeClient{}
+			exec := NewExecutor(execStore, km, nil, talos.NewEngine(st, km), fake, nil)
+			exec.SetSyncMode(true)
+			if _, err := exec.StartOperation(ctx, &pluginv1.StartOperationRequest{
+				OperationId:             opID,
+				Kind:                    "MOVE_MACHINE",
+				ClusterId:               dst.ID,
+				MachineIds:              []string{m.ID},
+				InsecureMaintenanceMode: true,
+			}); err != nil {
+				t.Fatalf("StartOperation: %v", err)
+			}
+			stResp, err := exec.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: opID})
+			if err != nil {
+				t.Fatalf("GetOperationStatus: %v", err)
+			}
+			if stResp.GetStatus() != "FAILED" {
+				t.Fatalf("executor status = %q, want FAILED", stResp.GetStatus())
+			}
+			if len(fake.resetAddrs) != 0 || len(fake.appliedAddrs) != 0 {
+				t.Fatalf("move without metadata touched the node: resets=%v applies=%v", fake.resetAddrs, fake.appliedAddrs)
+			}
+			after, err := st.GetMachine(ctx, m.ID)
+			if err != nil {
+				t.Fatalf("GetMachine: %v", err)
+			}
+			if after.ClusterID == nil || *after.ClusterID != src.ID || after.ManualLabels["site"] != "src" {
+				t.Fatalf("move without metadata changed membership: cluster=%v labels=%v", after.ClusterID, after.ManualLabels)
 			}
 		})
 	}

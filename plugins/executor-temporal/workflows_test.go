@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -161,6 +162,16 @@ func (m *mockOpsSvc) ReportOperationProgress(_ context.Context, req *connect.Req
 		m.failReports--
 		m.mu.Unlock()
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("transient callback outage"))
+	}
+	// Mirror Sigils core: terminal operations reject conflicting status transitions.
+	if op, ok := m.ops[req.Msg.GetOperationId()]; ok {
+		switch op.GetStatus() {
+		case "SUCCEEDED", "FAILED", "CANCELLED":
+			if req.Msg.GetStatus() != "" && req.Msg.GetStatus() != op.GetStatus() {
+				m.mu.Unlock()
+				return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("operation %s is already terminal (%s)", op.GetId(), op.GetStatus()))
+			}
+		}
 	}
 	m.reports = append(m.reports, req.Msg)
 	hook := m.onMaintReady
@@ -1518,4 +1529,98 @@ func TestTemporalDecommissionFailsClosedWithoutOperationMetadata(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTemporalDestructiveStepsRefuseTerminalOperations(t *testing.T) {
+	ctx := context.Background()
+	newActs := func(t *testing.T, ops map[string]*sigilsv1.Operation) (*Activities, *recordingRunner, *mockOpsSvc) {
+		t.Helper()
+		machineSvc := &mockMachineSvc{
+			machines: map[string]*sigilsv1.Machine{
+				"m-1": {Id: "m-1", Name: "w1", ClusterId: "c-src", Role: "worker", ManagementAddress: "10.9.7.1"},
+			},
+		}
+		credSvc := &mockCredSvc{
+			enforceGrants: true,
+			allowedRoles:  map[string][]string{"c-src": {"os:admin"}},
+		}
+		opsSvc := &mockOpsSvc{ops: ops}
+		mux := http.NewServeMux()
+		mux.Handle(sigilsv1connect.NewMachineServiceHandler(machineSvc))
+		mux.Handle(sigilsv1connect.NewCredentialServiceHandler(credSvc))
+		mux.Handle(sigilsv1connect.NewOperationsServiceHandler(opsSvc))
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+		runner := &recordingRunner{}
+		return &Activities{SigilsEndpoint: srv.URL, ServiceToken: "tok", HTTPClient: srv.Client(), Runner: runner}, runner, opsSvc
+	}
+	assertNoClaimOrReset := func(t *testing.T, runner *recordingRunner, opsSvc *mockOpsSvc) {
+		t.Helper()
+		if n := runner.resetCalls.Load(); n != 0 {
+			t.Fatalf("destructive reset executed %d times for a terminal operation, want 0", n)
+		}
+		opsSvc.mu.Lock()
+		defer opsSvc.mu.Unlock()
+		for _, r := range opsSvc.reports {
+			if r.GetStatus() == "RUNNING" {
+				t.Fatalf("claim recorded for terminal operation: %+v", r)
+			}
+		}
+	}
+
+	for _, status := range []string{"FAILED", "CANCELLED"} {
+		t.Run("move reset refused for "+status+" operation", func(t *testing.T) {
+			acts, runner, opsSvc := newActs(t, map[string]*sigilsv1.Operation{
+				"op-mv": {
+					Id:           "op-mv",
+					Kind:         "MOVE_MACHINE",
+					ClusterId:    "c-dst",
+					Status:       status,
+					ProgressJson: `{"move":{"source_cluster_id":"c-src","source_role":"worker","target_cluster_id":"c-dst","target_role":"worker","management_address":"10.9.7.1"}}`,
+				},
+			})
+			if _, err := acts.MoveResetSource(ctx, MoveResetInput{OperationID: "op-mv", MachineID: "m-1"}); err == nil {
+				t.Fatalf("expected MoveResetSource to refuse a %s operation", status)
+			}
+			assertNoClaimOrReset(t, runner, opsSvc)
+		})
+		t.Run("decommission refused for "+status+" operation", func(t *testing.T) {
+			acts, runner, opsSvc := newActs(t, map[string]*sigilsv1.Operation{
+				"op-dc": {
+					Id:           "op-dc",
+					Kind:         "DECOMMISSION_MACHINE",
+					ClusterId:    "c-src",
+					Status:       status,
+					ProgressJson: `{"force":false,"management_address":"10.9.7.1"}`,
+				},
+			})
+			if _, err := acts.ExecuteDecommissionNode(ctx, DecommissionInput{OperationID: "op-dc", ClusterID: "c-src", MachineID: "m-1"}); err == nil {
+				t.Fatalf("expected ExecuteDecommissionNode to refuse a %s operation", status)
+			}
+			assertNoClaimOrReset(t, runner, opsSvc)
+		})
+	}
+
+	t.Run("decommission claims ownership before reset for an active operation", func(t *testing.T) {
+		acts, runner, opsSvc := newActs(t, map[string]*sigilsv1.Operation{
+			"op-dc": {
+				Id:           "op-dc",
+				Kind:         "DECOMMISSION_MACHINE",
+				ClusterId:    "c-src",
+				Status:       "RUNNING",
+				ProgressJson: `{"force":false,"management_address":"10.9.7.1"}`,
+			},
+		})
+		if _, err := acts.ExecuteDecommissionNode(ctx, DecommissionInput{OperationID: "op-dc", ClusterID: "c-src", MachineID: "m-1"}); err != nil {
+			t.Fatalf("ExecuteDecommissionNode: %v", err)
+		}
+		if runner.resetCalls.Load() != 1 {
+			t.Fatalf("reset calls = %d, want 1", runner.resetCalls.Load())
+		}
+		opsSvc.mu.Lock()
+		defer opsSvc.mu.Unlock()
+		if len(opsSvc.reports) == 0 || opsSvc.reports[0].GetStatus() != "RUNNING" || opsSvc.reports[0].GetMachineId() != "m-1" {
+			t.Fatalf("expected a RUNNING ownership claim before reset, got %+v", opsSvc.reports)
+		}
+	})
 }

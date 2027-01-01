@@ -1087,20 +1087,25 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 				if mErr != nil && !errors.Is(mErr, store.ErrNotFound) {
 					return mErr
 				}
+				appliedHash := req.Msg.GetAppliedConfigHash()
+				hasObservation := req.Msg.GetObservedTalosVersion() != "" || req.Msg.GetObservedK8SVersion() != "" || req.Msg.GetObservedSchematicId() != ""
+				// Every report that would mutate machine state (claims, completions, applied
+				// hashes, and observation-only updates) is subject to the freshness guards.
+				mutating := reportedStatus == "RUNNING" || reportedStatus == "SUCCEEDED" || appliedHash != "" ||
+					(reportedStatus != "FAILED" && reportedStatus != "CANCELLED" && hasObservation)
+				// A deleted machine can never be claimed or completed: skipping the freshness and
+				// membership guards would let, e.g., an uncommitted move report SUCCEEDED.
+				if mErr != nil && mutating {
+					return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %s no longer exists; operation %s cannot claim or complete it", machineID, op.ID))
+				}
 				if mErr == nil {
 					opOwner := store.ApplyOwnerOperation(op.ID)
 					otherOwnerActive := m.SyncStatus == "applying" && m.ApplyingOwner != "" && m.ApplyingOwner != opOwner
 					expectedGen := machineOperationGeneration(op, machineID)
 					staleGen := m.OperationGeneration != expectedGen
 					clusterMismatch, expectedCluster := machineClusterMismatch(op, m)
-					pinnedAddr := pinnedOperationManagementAddress(op)
+					pinnedAddr := pinnedOperationManagementAddress(op, machineID)
 					endpointMismatch := pinnedAddr != "" && strings.TrimSpace(m.ManagementAddress) != pinnedAddr
-					appliedHash := req.Msg.GetAppliedConfigHash()
-					hasObservation := req.Msg.GetObservedTalosVersion() != "" || req.Msg.GetObservedK8SVersion() != "" || req.Msg.GetObservedSchematicId() != ""
-					// Every report that would mutate machine state (claims, completions, applied
-					// hashes, and observation-only updates) is subject to the freshness guards.
-					mutating := reportedStatus == "RUNNING" || reportedStatus == "SUCCEEDED" || appliedHash != "" ||
-						(reportedStatus != "FAILED" && reportedStatus != "CANCELLED" && hasObservation)
 
 					// Require exclusive machine ownership, matching cluster membership, matching
 					// pinned management endpoint, and a matching per-machine operation generation
@@ -1123,6 +1128,18 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 					// for pre-commit progress such as reset and maintenance_ready.
 					if op.Kind == "MOVE_MACHINE" && (reportedStatus == "SUCCEEDED" || appliedHash != "") && !moveMembershipCommitted(op) {
 						return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("move operation %s cannot complete machine %s before destination membership is committed", op.ID, machineID))
+					}
+					// Destructive operations (MOVE_MACHINE, DECOMMISSION_MACHINE) claim the machine at
+					// dispatch; claims and completions must still hold that ownership (never re-acquire
+					// a released machine) and must still satisfy the S-0005 R3 ownership restrictions
+					// under the force flag recorded at dispatch.
+					if isDestructiveOpKind(op.Kind) && (reportedStatus == "RUNNING" || reportedStatus == "SUCCEEDED") {
+						if m.SyncStatus != "applying" || m.ApplyingOwner != opOwner {
+							return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %s is not owned by operation %s (sync_status=%q, applying_owner=%q)", machineID, op.ID, m.SyncStatus, m.ApplyingOwner))
+						}
+						if !destructiveOpForced(op) && (m.ClusterLocked || (m.ManagedBy != "" && m.ManagedBy != "sigils")) {
+							return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %s (locked=%v, managed_by=%q) cannot be claimed or completed by operation %s without force=true (S-0005 R3): %w", machineID, m.ClusterLocked, m.ManagedBy, op.ID, store.ErrOwnershipLocked))
+						}
 					}
 
 					// For remote executors executing MOVE_MACHINE, commit destination cluster membership
@@ -1212,6 +1229,9 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 							}
 							m.SyncStatus = "applying"
 							m.ApplyingOwner = opOwner
+							// Pin the endpoint observed at claim time so a later completion for a
+							// replacement endpoint (same rendered hash, different node) is rejected.
+							pinMachineEndpoint(op, machineID, m.ManagementAddress)
 						}
 						if err := tx.UpdateMachine(ctx, m); err != nil {
 							return err
@@ -1235,7 +1255,11 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 
 			// Compute aggregate parent operation status from all tracked machines instead of
 			// letting a single machine's completion mark a multi-machine operation SUCCEEDED.
-			op.Status = computeAggregateOpStatus(op.MachineIDs, states, op.Status)
+			if deferred, _ := op.Progress["operation_success_reported"].(bool); deferred && op.Kind == "UPGRADE_KUBERNETES" {
+				op.Status = clusterLevelAggregateStatus(op, states)
+			} else {
+				op.Status = computeAggregateOpStatus(op.MachineIDs, states, op.Status)
+			}
 		} else {
 			if req.Msg.GetErrorMessage() != "" {
 				op.ErrorMessage = req.Msg.GetErrorMessage()
@@ -1246,9 +1270,15 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 				// promote to SUCCEEDED while any machine is still incomplete unless it is a
 				// cluster-level operation (e.g. UPGRADE_KUBERNETES) with no per-machine reports.
 				states := machineStatesMap(op)
-				if reportedStatus == "SUCCEEDED" && hasIncompleteTrackedMachines(op, states) {
+				switch {
+				case reportedStatus == "SUCCEEDED" && op.Kind == "UPGRADE_KUBERNETES":
+					// Remember the executor's cluster-level success so the operation completes
+					// once every started machine finishes, rather than stranding its ownership.
+					op.Progress["operation_success_reported"] = true
+					op.Status = clusterLevelAggregateStatus(op, states)
+				case reportedStatus == "SUCCEEDED" && hasIncompleteTrackedMachines(op, states):
 					op.Status = computeAggregateOpStatus(op.MachineIDs, states, op.Status)
-				} else {
+				default:
 					op.Status = reportedStatus
 				}
 			}
@@ -1335,7 +1365,7 @@ func computeAggregateOpStatus(machineIDs []string, states map[string]any, fallba
 }
 
 func hasIncompleteTrackedMachines(op *store.Operation, states map[string]any) bool {
-	if len(op.MachineIDs) == 0 || op.Kind == "UPGRADE_KUBERNETES" {
+	if len(op.MachineIDs) == 0 {
 		return false
 	}
 	dryRun, _ := op.Progress["dry_run"].(bool)
@@ -1344,11 +1374,37 @@ func hasIncompleteTrackedMachines(op *store.Operation, states map[string]any) bo
 	}
 	for _, id := range op.MachineIDs {
 		st, _ := states[id].(string)
+		if op.Kind == "UPGRADE_KUBERNETES" {
+			// Cluster-level operation: machines that never reported are exempt, but a machine
+			// that started (e.g. per-machine RUNNING) must finish before the operation succeeds,
+			// otherwise it would be stranded as applying with a terminal owner.
+			if st != "" && st != "PENDING" && !isTerminalStatus(st) {
+				return true
+			}
+			continue
+		}
 		if st != "SUCCEEDED" {
 			return true
 		}
 	}
 	return false
+}
+
+// clusterLevelAggregateStatus computes the status of a cluster-level operation (UPGRADE_KUBERNETES)
+// whose executor already reported operation-level SUCCEEDED while machines were still in flight.
+func clusterLevelAggregateStatus(op *store.Operation, states map[string]any) string {
+	for _, id := range op.MachineIDs {
+		switch st, _ := states[id].(string); st {
+		case "FAILED":
+			return "FAILED"
+		case "CANCELLED":
+			return "CANCELLED"
+		}
+	}
+	if hasIncompleteTrackedMachines(op, states) {
+		return "RUNNING"
+	}
+	return "SUCCEEDED"
 }
 
 // GetOperation handles the GetOperation ConnectRPC method.
@@ -1531,6 +1587,18 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 		}
 		// Never blindly promote SUCCEEDED if tracked machines never reported completion.
 		if term == "SUCCEEDED" && hasIncompleteTrackedMachines(cur, machineStatesMap(cur)) {
+			if cur.Kind == "UPGRADE_KUBERNETES" {
+				// Complete once the started machines report, as for an op-level callback.
+				if cur.Progress == nil {
+					cur.Progress = map[string]any{}
+				}
+				if deferred, _ := cur.Progress["operation_success_reported"].(bool); !deferred {
+					cur.Progress["operation_success_reported"] = true
+					if uErr := tx.UpdateOperation(ctx, cur); uErr != nil {
+						return uErr
+					}
+				}
+			}
 			updated = cur
 			return nil
 		}
@@ -1796,23 +1864,64 @@ func (h *OperationsHandler) currentDesiredConfigHash(ctx context.Context, tx sto
 	return res.DesiredConfigHash, true
 }
 
-// pinnedOperationManagementAddress returns the management endpoint recorded at dispatch time
-// for destructive operations (DECOMMISSION_MACHINE and MOVE_MACHINE), or "" if none was pinned.
-func pinnedOperationManagementAddress(op *store.Operation) string {
+// pinnedOperationManagementAddress returns the management endpoint pinned for machineID: the
+// address recorded at dispatch time for destructive operations (DECOMMISSION_MACHINE and
+// MOVE_MACHINE), otherwise the address recorded when the operation first claimed the machine
+// (RUNNING), or "" if none was pinned.
+func pinnedOperationManagementAddress(op *store.Operation, machineID string) string {
 	if op == nil || op.Progress == nil {
 		return ""
 	}
 	switch op.Kind {
 	case "DECOMMISSION_MACHINE":
-		v, _ := op.Progress["management_address"].(string)
-		return strings.TrimSpace(v)
+		if v, _ := op.Progress["management_address"].(string); strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
 	case "MOVE_MACHINE":
 		mv, _ := op.Progress["move"].(map[string]any)
-		v, _ := mv["management_address"].(string)
-		return strings.TrimSpace(v)
-	default:
-		return ""
+		if v, _ := mv["management_address"].(string); strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
 	}
+	eps, _ := op.Progress["machine_endpoints"].(map[string]any)
+	v, _ := eps[machineID].(string)
+	return strings.TrimSpace(v)
+}
+
+// pinMachineEndpoint records addr as machineID's pinned endpoint unless one is already pinned.
+func pinMachineEndpoint(op *store.Operation, machineID, addr string) {
+	addr = strings.TrimSpace(addr)
+	if op == nil || machineID == "" || addr == "" || pinnedOperationManagementAddress(op, machineID) != "" {
+		return
+	}
+	if op.Progress == nil {
+		op.Progress = map[string]any{}
+	}
+	eps, ok := op.Progress["machine_endpoints"].(map[string]any)
+	if !ok || eps == nil {
+		eps = map[string]any{}
+		op.Progress["machine_endpoints"] = eps
+	}
+	eps[machineID] = addr
+}
+
+func isDestructiveOpKind(kind string) bool {
+	return kind == "MOVE_MACHINE" || kind == "DECOMMISSION_MACHINE"
+}
+
+// destructiveOpForced returns the force flag recorded at dispatch for MOVE_MACHINE or
+// DECOMMISSION_MACHINE.
+func destructiveOpForced(op *store.Operation) bool {
+	if op == nil || op.Progress == nil {
+		return false
+	}
+	if op.Kind == "MOVE_MACHINE" {
+		mv, _ := op.Progress["move"].(map[string]any)
+		f, _ := mv["force"].(bool)
+		return f
+	}
+	f, _ := op.Progress["force"].(bool)
+	return f
 }
 
 func moveMembershipCommitted(op *store.Operation) bool {

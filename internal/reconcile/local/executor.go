@@ -736,10 +736,32 @@ func (e *Executor) runDecommission(ctx context.Context, req *pluginv1.StartOpera
 }
 
 func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperationRequest) error {
-	op, _ := e.store.GetOperation(ctx, req.GetOperationId())
-	var moveMeta map[string]any
-	if op != nil && op.Progress != nil {
-		moveMeta, _ = op.Progress["move"].(map[string]any)
+	// Fail closed BEFORE any reset: the move metadata recorded at dispatch (source identity,
+	// destination, requested labels, force flag, pinned endpoint) is required, otherwise a
+	// transient lookup failure could reset the node and silently drop requested labels.
+	failAll := func(cause error) error {
+		for _, mID := range req.GetMachineIds() {
+			_ = e.report(ctx, &ProgressUpdate{
+				OperationID:  req.GetOperationId(),
+				MachineID:    mID,
+				Status:       "FAILED",
+				Step:         "validate_move",
+				Message:      cause.Error(),
+				ErrorMessage: cause.Error(),
+			})
+		}
+		return cause
+	}
+	op, opErr := e.store.GetOperation(ctx, req.GetOperationId())
+	if opErr != nil {
+		return failAll(fmt.Errorf("cannot move: load operation %s metadata: %w", req.GetOperationId(), opErr))
+	}
+	if op == nil || op.Progress == nil {
+		return failAll(fmt.Errorf("cannot move: operation %s has no recorded metadata", req.GetOperationId()))
+	}
+	moveMeta, _ := op.Progress["move"].(map[string]any)
+	if moveMeta == nil {
+		return failAll(fmt.Errorf("cannot move: operation %s has no recorded move metadata", req.GetOperationId()))
 	}
 
 	for _, mID := range req.GetMachineIds() {
