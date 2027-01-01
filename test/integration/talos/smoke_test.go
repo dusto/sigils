@@ -164,6 +164,15 @@ func TestSingleNodeMaintenanceBootstrapAndDay2(t *testing.T) {
 	if _, leaked := node.Labels[RuntimeLabel]; leaked {
 		t.Fatalf("sigils.io/* label %s must not be projected onto v1.Node", RuntimeLabel)
 	}
+	// Label projection merges into the base KubeNodeConfig; the control-plane NoSchedule taint
+	// must survive alongside the projected labels.
+	taints, err := kube.NodeTaints(ctx, node.Name)
+	if err != nil {
+		t.Fatalf("NodeTaints: %v", err)
+	}
+	if !HasTaint(taints, ControlPlaneNoScheduleTaint, "NoSchedule") {
+		t.Fatalf("control-plane node %s lost %s:NoSchedule taint (taints=%+v)", node.Name, ControlPlaneNoScheduleTaint, taints)
+	}
 
 	// 8. Minted talosconfig RBAC enforced by live apid (S-0002 R4, S-0009 R2).
 	t.Run("talosconfig os:admin", func(t *testing.T) {
