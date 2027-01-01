@@ -41,7 +41,8 @@ other component version, with errors telling the caller which component to upgra
 a finished upgrade (API finalization or the local executor) SHALL re-check the resulting pair against the cluster's
 current version of the other component and write the new version only if neither version changed since that
 check; it SHALL NOT persist a pair the SDK rejects. A rejected pair SHALL fail the operation with the SDK
-rejection and record `version_rejected` in its progress, whichever executor ran it.
+rejection and record `version_rejected` in its progress, whichever executor ran it, and active
+`WatchOperation` streams SHALL end with that `FAILED` status rather than the executor's reported step status.
 (Constrained by: `S-0014 R1`, `S-0014 R2`, `S-0014 R3`)
 
 #### Scenario: Minor skip rejected
@@ -70,4 +71,8 @@ rejection and record `version_rejected` in its progress, whichever executor ran 
 
 #### Scenario: Last machine report completes a rejected local upgrade
 - **WHEN** the local executor reports the last machine of an `UpgradeTalos` operation to `v1.13.5` as succeeded after the cluster's Kubernetes version changed to `v1.37.1`
-- **THEN** `GetOperation` and the stored operation both show `FAILED`, and `cluster.talos_version` keeps its previous value
+- **THEN** `GetOperation`, the stored operation, and the terminal event of an active `WatchOperation` stream all show `FAILED`, and `cluster.talos_version` keeps its previous value
+
+#### Scenario: Local Kubernetes upgrade rejected after a Talos downgrade
+- **WHEN** a Talos downgrade to `v1.13.5` completes while a local `UpgradeKubernetes` operation to `v1.37.1` runs
+- **THEN** the Kubernetes operation is `FAILED` with `version_rejected` in its progress, and `cluster.kubernetes_version` keeps its previous value

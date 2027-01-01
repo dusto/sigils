@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -284,101 +285,193 @@ func TestUpgradeFinalizationKeepsSupportedPair(t *testing.T) {
 	})
 }
 
-// overlapTalosNodeClient lands a concurrent Kubernetes upgrade while a Talos node upgrades.
-type overlapTalosNodeClient struct {
+// overlapNodeClient runs onUpgrade once, when the first Talos node upgrade or the upgrade-k8s call starts.
+type overlapNodeClient struct {
 	recordingNodeClient
+	once      sync.Once
 	onUpgrade func()
 }
 
-func (c *overlapTalosNodeClient) Upgrade(ctx context.Context, addr string, tc []byte, img string) error {
-	c.onUpgrade()
+func (c *overlapNodeClient) Upgrade(ctx context.Context, addr string, tc []byte, img string) error {
+	c.once.Do(c.onUpgrade)
 	return c.recordingNodeClient.Upgrade(ctx, addr, tc, img)
 }
 
-// The asynchronous local executor reports every machine through the API before it re-checks the
-// pair, so the last machine report completes the operation. A rejected pair must fail it there.
-func TestLocalUpgradeRejectionFailsOperation(t *testing.T) {
-	ctx := context.Background()
-	st, km, srv, svcs := newTestControlPlane(t, nil)
-	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
-	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
-	ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+func (c *overlapNodeClient) UpgradeKubernetes(ctx context.Context, addr string, tc []byte, target string, dryRun bool) error {
+	c.once.Do(c.onUpgrade)
+	return c.recordingNodeClient.UpgradeKubernetes(ctx, addr, tc, target, dryRun)
+}
 
-	c, err := created(clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
-		Name: "local-reject", Endpoint: "https://local-reject.internal:6443",
-		TalosVersion: "v1.14.0", KubernetesVersion: "v1.36.2", WorkerSelector: map[string]string{"env": "lr"},
-	})))
-	if err != nil {
-		t.Fatalf("CreateCluster: %v", err)
-	}
-	for _, name := range []string{"lr-w1", "lr-w2"} {
-		if _, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
-			Name: name, ManagementAddress: "10.9.0." + name[len(name)-1:], ManualLabels: map[string]string{"env": "lr"},
-		})); err != nil {
-			t.Fatalf("CreateMachine %s: %v", name, err)
+// watchUntilDone collects every event of an open WatchOperation stream until the server closes it.
+func watchUntilDone(t *testing.T, stream *connect.ServerStreamForClient[sigilsv1.WatchOperationResponse]) <-chan []*sigilsv1.OperationEvent {
+	t.Helper()
+	done := make(chan []*sigilsv1.OperationEvent, 1)
+	go func() {
+		var evs []*sigilsv1.OperationEvent
+		for stream.Receive() {
+			evs = append(evs, stream.Msg().GetEvent())
 		}
-	}
+		done <- evs
+	}()
+	return done
+}
 
-	// An upgrade-k8s to v1.37.1 lands while the Talos downgrade to v1.13.5 (Kubernetes only
-	// through v1.36) is still rolling.
-	var once sync.Once
-	nodes := &overlapTalosNodeClient{onUpgrade: func() {
-		once.Do(func() {
-			if ok, err := st.CompareAndSwapClusterVersions(ctx, c.GetId(),
-				store.ClusterVersions{Talos: "v1.14.0", Kubernetes: "v1.36.2"}, store.ClusterVersions{Talos: "v1.14.0", Kubernetes: "v1.37.1"}); err != nil || !ok {
-				t.Errorf("concurrent k8s upgrade: %v, %v", ok, err)
+// The asynchronous local executor reports through the real API. A Talos upgrade completes when its
+// last machine reports, before the executor re-checks the pair; an upgrade-k8s completes only on the
+// executor's own report. Either way a rejected pair must fail the operation, record version_rejected,
+// and end active watches with FAILED.
+func TestLocalUpgradeRejectionFailsOperation(t *testing.T) {
+	tests := []struct {
+		name          string
+		upgrade       func(ctx context.Context, ops sigilsv1connect.OperationsServiceClient, clusterID string) (string, error)
+		opKind        string
+		concurrent    store.ClusterVersions // the other upgrade that lands while this one runs
+		wantPersisted store.ClusterVersions
+	}{
+		{
+			name: "talos downgrade after a concurrent kubernetes upgrade",
+			upgrade: func(ctx context.Context, ops sigilsv1connect.OperationsServiceClient, id string) (string, error) {
+				r, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: id, TargetTalosVersion: "v1.13.5"}))
+				return r.Msg.GetOperation().GetId(), err
+			},
+			opKind:        "UPGRADE_TALOS",
+			concurrent:    store.ClusterVersions{Talos: "v1.14.0", Kubernetes: "v1.37.1"},
+			wantPersisted: store.ClusterVersions{Talos: "v1.14.0", Kubernetes: "v1.37.1"},
+		},
+		{
+			name: "kubernetes upgrade after a concurrent talos downgrade",
+			upgrade: func(ctx context.Context, ops sigilsv1connect.OperationsServiceClient, id string) (string, error) {
+				r, err := ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: id, TargetK8SVersion: "v1.37.1"}))
+				return r.Msg.GetOperation().GetId(), err
+			},
+			opKind:        "UPGRADE_KUBERNETES",
+			concurrent:    store.ClusterVersions{Talos: "v1.13.5", Kubernetes: "v1.36.2"},
+			wantPersisted: store.ClusterVersions{Talos: "v1.13.5", Kubernetes: "v1.36.2"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, km, srv, svcs := newTestControlPlane(t, nil)
+			clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+			machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+			ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+			c, err := created(clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+				Name: "local-reject", Endpoint: "https://local-reject.internal:6443",
+				TalosVersion: "v1.14.0", KubernetesVersion: "v1.36.2", WorkerSelector: map[string]string{"env": "lr"},
+			})))
+			if err != nil {
+				t.Fatalf("CreateCluster: %v", err)
+			}
+			for i, name := range []string{"lr-cp1", "lr-w1"} {
+				mr, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+					Name: name, ManagementAddress: fmt.Sprintf("10.9.0.%d", i+1), ManualLabels: map[string]string{"env": "lr"},
+				}))
+				if err != nil {
+					t.Fatalf("CreateMachine %s: %v", name, err)
+				}
+				if i == 0 { // upgrade-k8s runs against a control-plane node
+					m, err := st.GetMachine(ctx, mr.Msg.GetMachine().GetId())
+					if err != nil {
+						t.Fatal(err)
+					}
+					m.Role = "controlplane"
+					if err := st.UpdateMachine(ctx, m); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			// When the upgrade starts on a node: subscribe a watcher (before any completion can be
+			// reported), then land the other component's upgrade.
+			watched := make(chan (<-chan []*sigilsv1.OperationEvent), 1)
+			nodes := &overlapNodeClient{onUpgrade: func() {
+				all, err := st.ListOperations(ctx, c.GetId())
+				if err != nil {
+					t.Errorf("ListOperations: %v", err)
+					return
+				}
+				for _, op := range all {
+					if op.Kind != tt.opKind {
+						continue
+					}
+					stream, err := ops.WatchOperation(ctx, connect.NewRequest(&sigilsv1.WatchOperationRequest{Id: op.ID}))
+					if err != nil || !stream.Receive() { // the snapshot: the watcher is subscribed
+						t.Errorf("WatchOperation: %v", err)
+						return
+					}
+					watched <- watchUntilDone(t, stream)
+				}
+				if ok, err := st.CompareAndSwapClusterVersions(ctx, c.GetId(),
+					store.ClusterVersions{Talos: "v1.14.0", Kubernetes: "v1.36.2"}, tt.concurrent); err != nil || !ok {
+					t.Errorf("concurrent upgrade: %v, %v", ok, err)
+				}
+			}}
+			localExec := local.NewExecutor(st, km, nil, talos.NewEngine(st, km), nodes, func(rCtx context.Context, ev *local.ProgressUpdate) error {
+				_, err := svcs.Operations.ReportOperationProgress(rCtx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+					OperationId: ev.OperationID, MachineId: ev.MachineID, Status: ev.Status, Step: ev.Step,
+					Message: ev.Message, ObservedTalosVersion: ev.ObservedTalosVersion, ErrorMessage: ev.ErrorMessage,
+				}))
+				return err
+			})
+			svcs.Operations.SetExecutor(localExec)
+
+			opID, err := tt.upgrade(ctx, ops, c.GetId())
+			if err != nil {
+				t.Fatalf("upgrade: %v", err)
+			}
+			var events []*sigilsv1.OperationEvent
+			select {
+			case evCh := <-watched:
+				select {
+				case events = <-evCh:
+				case <-time.After(10 * time.Second):
+					t.Fatal("watch did not end")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("upgrade never reached a node")
+			}
+			if len(events) == 0 || events[len(events)-1].GetStatus() != "FAILED" {
+				t.Fatalf("watch events = %v, want the stream to end with FAILED", events)
+			}
+
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				s, _ := localExec.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: opID})
+				if s.GetStatus() != "RUNNING" {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("local executor did not finish")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			persisted, err := st.GetOperation(ctx, opID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: opID}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if persisted.Status != "FAILED" || got.Msg.GetOperation().GetStatus() != "FAILED" {
+				t.Fatalf("operation persisted=%s api=%s, want FAILED", persisted.Status, got.Msg.GetOperation().GetStatus())
+			}
+			if !strings.Contains(persisted.ErrorMessage, "unsupported") {
+				t.Fatalf("error = %q, want the unsupported pair", persisted.ErrorMessage)
+			}
+			if reason, _ := persisted.Progress["version_rejected"].(string); reason == "" {
+				t.Fatal("version_rejected not recorded")
+			}
+			after, err := st.GetCluster(ctx, c.GetId())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.TalosVersion != tt.wantPersisted.Talos || after.KubernetesVersion != tt.wantPersisted.Kubernetes {
+				t.Fatalf("cluster versions = %s/%s, want %s/%s", after.TalosVersion, after.KubernetesVersion, tt.wantPersisted.Talos, tt.wantPersisted.Kubernetes)
 			}
 		})
-	}}
-	localExec := local.NewExecutor(st, km, nil, talos.NewEngine(st, km), nodes, func(rCtx context.Context, ev *local.ProgressUpdate) error {
-		_, err := svcs.Operations.ReportOperationProgress(rCtx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-			OperationId: ev.OperationID, MachineId: ev.MachineID, Status: ev.Status, Step: ev.Step,
-			Message: ev.Message, ObservedTalosVersion: ev.ObservedTalosVersion, ErrorMessage: ev.ErrorMessage,
-		}))
-		return err
-	})
-	svcs.Operations.SetExecutor(localExec)
-
-	upg, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: c.GetId(), TargetTalosVersion: "v1.13.5"}))
-	if err != nil {
-		t.Fatalf("UpgradeTalos: %v", err)
-	}
-	opID := upg.Msg.GetOperation().GetId()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		s, _ := localExec.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: opID})
-		if s.GetStatus() != "RUNNING" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("local executor did not finish")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	persisted, err := st.GetOperation(ctx, opID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: opID}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if persisted.Status != "FAILED" || got.Msg.GetOperation().GetStatus() != "FAILED" {
-		t.Fatalf("operation persisted=%s api=%s, want FAILED", persisted.Status, got.Msg.GetOperation().GetStatus())
-	}
-	if !strings.Contains(persisted.ErrorMessage, "unsupported") {
-		t.Fatalf("error = %q, want the unsupported pair", persisted.ErrorMessage)
-	}
-	if reason, _ := persisted.Progress["version_rejected"].(string); reason == "" {
-		t.Fatal("version_rejected not recorded")
-	}
-	after, err := st.GetCluster(ctx, c.GetId())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if after.TalosVersion != "v1.14.0" || after.KubernetesVersion != "v1.37.1" {
-		t.Fatalf("cluster versions = %s/%s, want v1.14.0/v1.37.1", after.TalosVersion, after.KubernetesVersion)
 	}
 }
 

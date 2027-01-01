@@ -1339,6 +1339,12 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 	}
 
 	if !idempotentNoop {
+		now := timestamppb.New(time.Now().UTC())
+		opTerminal := isTerminalStatus(op.Status)
+		// The reported status describes the caller's step; the operation can end differently
+		// (e.g. finalization rejected the upgraded pair). Watchers then get the step event
+		// followed by a terminal event that carries the operation's own status.
+		stepIsOutcome := !opTerminal || req.Msg.GetStatus() == op.Status
 		h.broker.Publish(&sigilsv1.OperationEvent{
 			OperationId:          op.ID,
 			MachineId:            req.Msg.GetMachineId(),
@@ -1349,8 +1355,17 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 			ObservedTalosVersion: req.Msg.GetObservedTalosVersion(),
 			ObservedK8SVersion:   req.Msg.GetObservedK8SVersion(),
 			ObservedSchematicId:  req.Msg.GetObservedSchematicId(),
-			Timestamp:            timestamppb.New(time.Now().UTC()),
-		}, isTerminalStatus(op.Status))
+			Timestamp:            now,
+		}, opTerminal && stepIsOutcome)
+		if !stepIsOutcome {
+			h.broker.Publish(&sigilsv1.OperationEvent{
+				OperationId: op.ID,
+				Status:      op.Status,
+				Step:        "complete",
+				Message:     op.ErrorMessage,
+				Timestamp:   now,
+			}, true)
+		}
 	}
 
 	return connect.NewResponse(&sigilsv1.ReportOperationProgressResponse{Operation: protoOperation(op)}), nil

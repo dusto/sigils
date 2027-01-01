@@ -17,6 +17,7 @@ import (
 	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
+	"github.com/dusto/sigils/internal/versions"
 	"github.com/dusto/sigils/internal/versions/catalog"
 )
 
@@ -1214,7 +1215,7 @@ func (e *Executor) runUpgradeTalos(ctx context.Context, req *pluginv1.StartOpera
 	if !req.GetDryRun() && targetVersion != "" && prevTalosVersion != targetVersion {
 		// Shared with API finalization: re-checks the pair against the current Kubernetes version
 		// and writes only if neither version moved (S-0014 R1).
-		if _, err := catalog.AdvanceClusterVersion(ctx, e.store, cluster.ID, catalog.ComponentTalos, prevTalosVersion, targetVersion); err != nil {
+		if err := e.advanceClusterVersion(ctx, req, catalog.ComponentTalos, prevTalosVersion); err != nil {
 			return err
 		}
 	}
@@ -1344,11 +1345,40 @@ func (e *Executor) runUpgradeKubernetes(ctx context.Context, req *pluginv1.Start
 		return err
 	}
 	if !req.GetDryRun() && req.GetTargetVersion() != "" && prevK8sVersion != req.GetTargetVersion() {
-		if _, err := catalog.AdvanceClusterVersion(ctx, e.store, cluster.ID, catalog.ComponentKubernetes, prevK8sVersion, req.GetTargetVersion()); err != nil {
+		if err := e.advanceClusterVersion(ctx, req, catalog.ComponentKubernetes, prevK8sVersion); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// advanceClusterVersion records a finished upgrade through the checked, two-column write shared
+// with API finalization. An SDK rejection is recorded on the operation as version_rejected, as API
+// finalization does, and returned so the operation fails (S-0014 R1).
+func (e *Executor) advanceClusterVersion(ctx context.Context, req *pluginv1.StartOperationRequest, component, previous string) error {
+	_, err := catalog.AdvanceClusterVersion(ctx, e.store, req.GetClusterId(), component, previous, req.GetTargetVersion())
+	ce, ok := errors.AsType[*versions.CheckError](err)
+	if !ok {
+		return err
+	}
+	if recErr := e.store.WithTx(ctx, func(tx store.Store) error {
+		op, gErr := tx.GetOperationForUpdate(ctx, req.GetOperationId())
+		if gErr != nil {
+			return gErr
+		}
+		if op.Progress == nil {
+			op.Progress = map[string]any{}
+		}
+		if _, done := op.Progress["version_rejected"]; done {
+			return nil
+		}
+		op.Progress["version_applied"] = false
+		op.Progress["version_rejected"] = ce.Error()
+		return tx.UpdateOperation(ctx, op)
+	}); recErr != nil && !errors.Is(recErr, store.ErrNotFound) {
+		return errors.Join(err, fmt.Errorf("record version rejection: %w", recErr))
+	}
+	return err
 }
 
 func (e *Executor) report(ctx context.Context, ev *ProgressUpdate) error {
