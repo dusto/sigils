@@ -48,8 +48,9 @@ re-checked against the SDK and the inventory on every use and fail loudly when i
 
 ### Requirement: VersionService
 The system SHALL expose `VersionService` with `ListVersions`, `CheckVersions`, `GetDefaultVersions`,
-`SetDefaultVersions`, and `AddRelease`, each annotated with `sigils.v1.rpc_auth`; listing and checking are
-available to any authenticated caller, mutations require the admin role and are audited.
+`SetDefaultVersions`, `AddRelease`, `SyncVersions`, `GetSyncStatus`, and `GetTalosRelease`, each annotated with
+`sigils.v1.rpc_auth`; listing and checking are available to any authenticated caller, mutations require the admin
+role and are audited.
 (Constrained by: `S-0003 R3`, `S-0009 R3`, `S-0012 R1`)
 
 #### Scenario: Dry-run an upgrade
@@ -59,3 +60,42 @@ available to any authenticated caller, mutations require the admin role and are 
 #### Scenario: Pin the default
 - **WHEN** an administrator calls `SetDefaultVersions(mode = pinned, talos_version = v1.14.9, kubernetes_version = v1.36.2)`
 - **THEN** the pair is checked, stored, audited, and returned as the resolved default until changed
+
+### Requirement: Automatic release sync
+The system SHALL periodically (and on `SyncVersions`) discover Talos and Kubernetes patch releases and Image
+Factory extension/overlay data from upstream or a configured mirror using stdlib HTTP, run each scheduled sync on
+at most one replica, record each run, expose Prometheus metrics under the `sigils_version_` prefix on the metrics
+listener, and never affect readiness. Sync SHALL use HTTPS with TLS 1.3 or newer except for
+`http://127.0.0.1` in bootstrap mode. Registry pagination and authenticated redirects SHALL stay
+on the original origin. Configured upstream URLs SHALL appear in `GetSyncStatus`, recorded run errors, and logs
+only without userinfo, query, or fragment.
+(Constrained by: `S-0002 R1`, `S-0008 R1`, `S-0013 R1`, `S-0013 R4`, `S-0014 R1`)
+
+#### Scenario: Above-ceiling release discovered
+- **WHEN** sync discovers Talos `v1.15.0` on a build whose SDK ceiling is `v1.14`
+- **THEN** the release is recorded and listed as "needs Sigils upgrade", is not used as a default, and `sigils_version_releases_above_ceiling{kind="talos"}` is at least `1`
+
+#### Scenario: Upstream rate limited
+- **WHEN** the Talos source returns HTTP `429`
+- **THEN** the run is recorded as `failed` (or the fallback source is used), `sigils_version_sync_errors_total{reason="http_status"}` increases, and `/readyz` stays `200`
+
+#### Scenario: Concurrent replicas
+- **WHEN** two PostgreSQL-backed replicas start a scheduled sync at the same time
+- **THEN** one runs the sync and the other records `sigils_version_sync_runs_total{result="skipped_locked"}`
+
+#### Scenario: Readiness with a single pooled connection
+- **WHEN** a PostgreSQL replica with one pooled connection holds the version sync lock
+- **THEN** readiness probes can still ping the store and inventory queries can proceed
+
+#### Scenario: Staggered replicas
+- **WHEN** another replica wakes after the first scheduled sync finishes but before the interval elapses
+- **THEN** it records `skipped_recent`, refreshes its gauges from shared state and makes no upstream requests
+- **AND** a manual sync can still run before the next scheduled interval
+
+#### Scenario: Mirror URL with credentials
+- **WHEN** `versions.mirror_url` contains userinfo or a signed query string and the mirror request fails
+- **THEN** `GetSyncStatus.mirror_url`, the recorded run error, and the log line show only `scheme://host/path` (a query is shown as `?<redacted>`)
+
+#### Scenario: Sparse mirror artifacts
+- **WHEN** the mirror document lists more than 20 supported Talos releases but has Image Factory data only for the oldest
+- **THEN** one sync records that release's artifacts; the per-run fetch budget applies only to upstream Image Factory requests
