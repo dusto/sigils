@@ -9,12 +9,36 @@ The system SHALL generate or import Talos `v1.14+` clusters by persisting the fu
 `default_schematic_id`, `gen_options`, `kubeconfig_auth` (optional OIDC/`exec` auth
 options, server URL override, and default context/namespace for kubeconfig generation),
 `controlplane_selector`, `worker_selector`, `k8s_label_sync`, `auto_hostname_config`,
-and `revision`, rather than storing plaintext static YAML configs.
-(Constrained by: `S-0002 R2`, `S-0005 R1`, `S-0006 R1`)
+and `revision`, rather than storing plaintext static YAML configs. When `talos_version` and
+`kubernetes_version` are both omitted the resolved global default is used; when only one is given the
+other is the newest known release supported with it. The resulting pair (and any pair produced by
+`UpdateCluster`) SHALL pass the SDK compatibility check before anything is persisted, and the stored
+cluster versions act as the per-cluster override of the global default. When a cluster has assigned
+machines, `UpdateCluster` SHALL also check each changed version against the original cluster's upgrade
+path before committing the edit, and SHALL refuse version edits with `CodeFailedPrecondition` while an
+`UPGRADE_TALOS` or `UPGRADE_KUBERNETES` operation on the cluster is in progress. Empty clusters may
+select any supported pair.
+(Constrained by: `S-0002 R2`, `S-0005 R1`, `S-0006 R1`, `S-0014 R1`, `S-0014 R2`, `S-0014 R3`, `S-0014 R4`)
 
 #### Scenario: Generate v2 cluster with encrypted secrets bundle
 - **WHEN** a new cluster is created
 - **THEN** a Talos `secrets.Bundle` is generated, encrypted with the active PQC `KeyManager`, and persisted with zero plaintext private keys in the database
+
+#### Scenario: Create without versions uses the default
+- **WHEN** `CreateCluster` is called without `talos_version` or `kubernetes_version`
+- **THEN** the cluster is created with the resolved default pair
+
+#### Scenario: Reject an unsupported pair
+- **WHEN** `CreateCluster`, `ImportCluster`, or `UpdateCluster` would store Talos `v1.14.9` with Kubernetes `v1.31.0`
+- **THEN** the call fails with `CodeInvalidArgument` and nothing is persisted
+
+#### Scenario: Version edits cannot skip minors through reconciliation
+- **WHEN** a cluster with an assigned machine on Talos `v1.12.4` and Kubernetes `v1.33.0` is edited to use Talos `v1.14.9` or Kubernetes `v1.35.2`
+- **THEN** the edit fails with `CodeInvalidArgument` and the machine still renders the original versions
+
+#### Scenario: Version edits wait for a running upgrade
+- **WHEN** `UpdateCluster` changes `talos_version` while an `UpgradeKubernetes` operation on the cluster is still running
+- **THEN** the edit fails with `CodeFailedPrecondition`; edits that leave both versions unchanged still succeed
 
 ### Requirement: Transactional single-cluster membership invariant
 The system SHALL dynamically match machines to clusters via `controlplane_selector`
