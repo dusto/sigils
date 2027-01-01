@@ -160,10 +160,7 @@ func newestTalosFor(k8s string, talos []parsedRelease) (string, bool) {
 // ResolveDefault resolves the stored default policy without touching metrics. A non-nil error
 // means the store failed; an unusable default is reported in ResolvedDefaults.Err.
 func (c *Catalog) ResolveDefault(ctx context.Context) (*ResolvedDefaults, error) {
-	return c.resolveDefault(ctx, store.FromContext(ctx, c.store))
-}
-
-func (c *Catalog) resolveDefault(ctx context.Context, s store.Store) (*ResolvedDefaults, error) {
+	s := store.FromContext(ctx, c.store)
 	d, err := s.GetVersionDefaults(ctx)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -231,12 +228,10 @@ func (c *Catalog) NoteSeed(ctx context.Context, seeded SeedResult) (*ResolvedDef
 
 // CheckKnown rejects a version that is missing from an inventory minor that sync has populated
 // (unknown_release). Seed-only or manual-only minors accept any version: the inventory is an
-// existence check, never a support decision (S-0014 R1).
+// existence check, never a support decision (S-0014 R1). It does not record metrics; callers
+// record the rejection with Checker.Observe.
 func (c *Catalog) CheckKnown(ctx context.Context, check versions.Check, kind, version string) error {
-	return c.checker.Observe(c.checkKnown(ctx, store.FromContext(ctx, c.store), check, kind, version))
-}
-
-func (c *Catalog) checkKnown(ctx context.Context, s store.Store, check versions.Check, kind, version string) error {
+	s := store.FromContext(ctx, c.store)
 	v, err := versions.Parse(version)
 	if err != nil {
 		return invalidVersion(check, kind, version, err)
@@ -287,16 +282,9 @@ func newestOf(vs []string) string {
 // CreateCluster and ImportCluster. Both empty: the resolved default. Only Talos: the newest known
 // Kubernetes release supported with it. Only Kubernetes: the newest known Talos release at or below
 // the ceiling that supports it. The pair is then checked against the SDK and the inventory.
-func (c *Catalog) ResolveClusterVersions(ctx context.Context, talos, k8s string) (Pair, error) {
+func (c *Catalog) ResolveClusterVersions(ctx context.Context, talos, k8s string) (_ Pair, err error) {
+	defer func() { _ = c.checker.Observe(err) }()
 	s := store.FromContext(ctx, c.store)
-	pair, err := c.resolveClusterVersions(ctx, s, talos, k8s)
-	if err != nil {
-		return Pair{}, c.checker.Observe(err)
-	}
-	return pair, nil
-}
-
-func (c *Catalog) resolveClusterVersions(ctx context.Context, s store.Store, talos, k8s string) (Pair, error) {
 	const check = versions.CheckNamePair
 	var pair Pair
 	if talos != "" {
@@ -316,7 +304,7 @@ func (c *Catalog) resolveClusterVersions(ctx context.Context, s store.Store, tal
 
 	switch {
 	case pair.Talos == "" && pair.Kubernetes == "":
-		res, err := c.resolveDefault(ctx, s)
+		res, err := c.ResolveDefault(ctx)
 		if err != nil {
 			return Pair{}, err
 		}
@@ -364,10 +352,10 @@ func (c *Catalog) resolveClusterVersions(ctx context.Context, s store.Store, tal
 	if err := versions.CheckPair(pair.Talos, pair.Kubernetes); err != nil {
 		return Pair{}, err
 	}
-	if err := c.checkKnown(ctx, s, check, store.ReleaseKindTalos, pair.Talos); err != nil {
+	if err := c.CheckKnown(ctx, check, store.ReleaseKindTalos, pair.Talos); err != nil {
 		return Pair{}, err
 	}
-	if err := c.checkKnown(ctx, s, check, store.ReleaseKindKubernetes, pair.Kubernetes); err != nil {
+	if err := c.CheckKnown(ctx, check, store.ReleaseKindKubernetes, pair.Kubernetes); err != nil {
 		return Pair{}, err
 	}
 	return pair, nil
@@ -508,7 +496,7 @@ func (c *Catalog) List(ctx context.Context) (*Listing, error) {
 	for _, k := range k8s {
 		out.Kubernetes = append(out.Kubernetes, KubernetesInfo(k.rel))
 	}
-	out.Defaults, err = c.resolveDefault(ctx, s)
+	out.Defaults, err = c.ResolveDefault(ctx)
 	if err != nil {
 		return nil, err
 	}

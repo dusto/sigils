@@ -66,9 +66,9 @@ func (h *VersionHandler) CheckVersions(ctx context.Context, req *connect.Request
 				return err
 			}
 			if err := h.catalog.CheckKnown(ctx, versions.CheckNamePair, store.ReleaseKindTalos, talos); err != nil {
-				return err
+				return checker.Observe(err)
 			}
-			return h.catalog.CheckKnown(ctx, versions.CheckNamePair, store.ReleaseKindKubernetes, k8s)
+			return checker.Observe(h.catalog.CheckKnown(ctx, versions.CheckNamePair, store.ReleaseKindKubernetes, k8s))
 		}})
 	}
 	if talos != "" && curTalos != "" {
@@ -80,7 +80,7 @@ func (h *VersionHandler) CheckVersions(ctx context.Context, req *connect.Request
 			if err := checker.CheckTalosUpgrade(curTalos, talos, clusterK8s); err != nil {
 				return err
 			}
-			return h.catalog.CheckKnown(ctx, versions.CheckNameTalosUpgrade, store.ReleaseKindTalos, talos)
+			return checker.Observe(h.catalog.CheckKnown(ctx, versions.CheckNameTalosUpgrade, store.ReleaseKindTalos, talos))
 		}})
 	}
 	if k8s != "" && curK8s != "" {
@@ -96,7 +96,7 @@ func (h *VersionHandler) CheckVersions(ctx context.Context, req *connect.Request
 			if err := checker.CheckKubernetesUpgrade(clusterTalos, curK8s, k8s); err != nil {
 				return err
 			}
-			return h.catalog.CheckKnown(ctx, versions.CheckNameK8sUpgrade, store.ReleaseKindKubernetes, k8s)
+			return checker.Observe(h.catalog.CheckKnown(ctx, versions.CheckNameK8sUpgrade, store.ReleaseKindKubernetes, k8s))
 		}})
 	}
 	if len(checks) == 0 {
