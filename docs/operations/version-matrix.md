@@ -52,7 +52,9 @@ Talos v1.12 / K8s v1.34  →  Talos v1.13  →  K8s v1.35 → K8s v1.36  →  Ta
 Version edits through `UpdateCluster` are refused with `FailedPrecondition` while an upgrade operation on
 the cluster is running. If the other component still changes during an upgrade (for example two upgrades
 run concurrently), the finished upgrade does not advance the cluster version when the resulting pair is
-unsupported; its operation progress shows `version_rejected`.
+unsupported. With a remote executor the operation succeeds and its progress shows `version_rejected`;
+with the local executor the operation fails with the SDK rejection. Either way, re-plan the next step
+from the cluster's recorded versions.
 
 Dry-run any step before starting it:
 
@@ -113,7 +115,8 @@ sigils versions sync status      # last run per source, last success, next sched
   outside the connection pool so readiness probes can run even with a pool size of one.
 - Sync failures never affect `/readyz` (`S-0013 R1`); they show up only in metrics and `sync status`.
 - In `latest` mode the default moves forward automatically after a sync. The change is audited with
-  principal `system:version-sync` (`S-0009 R3`). A pinned default never moves.
+  principal `system:version-sync` (`S-0009 R3`) only when the new pair uses a release that sync added;
+  a concurrent administrator change is audited only as the administrator's. A pinned default never moves.
 - Without a sync the inventory does not block unknown patches; once sync has recorded releases for a
   minor, a patch missing from that minor is rejected (`unknown_release`). Use
   `sigils versions add-release` for releases sync cannot see.

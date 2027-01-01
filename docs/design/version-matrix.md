@@ -94,7 +94,9 @@ them so operators can check which extensions and overlays a target release offer
 - Outbound HTTPS uses `crypto.NewClientTLSConfig` (TLS 1.3, hybrid PQC preferred, strict with
   `--tls-pqc-only`) per `S-0002 R1`. Plain HTTP requires `--bootstrap` and `127.0.0.1`. `versions.ca_file`
   replaces the system roots for a private mirror.
-- Default changes caused by sync are audited with principal `system:version-sync` (`S-0009 R3`).
+- Default changes caused by sync are audited with principal `system:version-sync` (`S-0009 R3`). A change
+  counts as caused by sync only if the stored policy is unchanged, in `latest` mode, and the new pair uses a
+  release the sync added; before/after comparison alone would claim concurrent administrator changes.
 - Sync never affects `/readyz` (`S-0013 R1`).
 
 ## Metrics
