@@ -68,8 +68,10 @@ at most one replica, record each run, expose Prometheus metrics under the `sigil
 listener, and never affect readiness. Sync SHALL use HTTPS with TLS 1.3 or newer except for
 `http://127.0.0.1` in bootstrap mode. Registry pagination and authenticated redirects SHALL stay
 on the original origin. Configured upstream URLs SHALL appear in `GetSyncStatus`, recorded run errors, and logs
-only without userinfo, query, or fragment.
-(Constrained by: `S-0002 R1`, `S-0008 R1`, `S-0013 R1`, `S-0013 R4`, `S-0014 R1`)
+only without userinfo, query, or fragment. A sync SHALL report and audit a default change as its own
+(principal `system:version-sync`) only when the stored default policy is unchanged, in `latest` mode, and the
+new resolved pair uses a release that sync added.
+(Constrained by: `S-0002 R1`, `S-0008 R1`, `S-0009 R3`, `S-0013 R1`, `S-0013 R4`, `S-0014 R1`)
 
 #### Scenario: Above-ceiling release discovered
 - **WHEN** sync discovers Talos `v1.15.0` on a build whose SDK ceiling is `v1.14`
@@ -99,3 +101,7 @@ only without userinfo, query, or fragment.
 #### Scenario: Sparse mirror artifacts
 - **WHEN** the mirror document lists more than 20 supported Talos releases but has Image Factory data only for the oldest
 - **THEN** one sync records that release's artifacts; the per-run fetch budget applies only to upstream Image Factory requests
+
+#### Scenario: Administrator changes the default during a sync
+- **WHEN** an administrator pins the default (or adds a manual release in `latest` mode) while a sync runs that discovers no releases
+- **THEN** the sync reports no default change, emits no `version.default.auto_advance` audit event, and does not count `sigils_version_default_changes_total{cause="sync"}`

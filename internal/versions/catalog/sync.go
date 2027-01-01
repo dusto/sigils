@@ -267,20 +267,44 @@ func (s *Syncer) Sync(ctx context.Context, trigger string, dryRun bool) (*SyncRe
 		return nil, err
 	}
 
-	cause := CauseSync
-	if dryRun {
-		cause = ""
-	}
-	after, err := s.cat.Refresh(ctx, cause)
+	after, err := s.cat.ResolveDefault(ctx)
 	if err != nil {
 		return nil, err
 	}
 	res.Defaults = after
-	res.DefaultChanged = !dryRun && (before.Pair != after.Pair)
+	res.DefaultChanged = !dryRun && syncMovedDefault(before, after, res.Runs)
+	cause := ""
+	if res.DefaultChanged {
+		cause = CauseSync
+	}
+	s.cat.publish(after, cause, false)
 	if res.DefaultChanged {
 		s.auditDefaultChange(ctx, trigger, before, after)
 	}
 	return res, nil
+}
+
+// syncMovedDefault reports whether this sync, and not a concurrent administrator, moved the
+// resolved default: the stored policy is unchanged and still "latest", and the new pair uses a
+// release this sync added. Before/after alone cannot tell the two apart, and a wrong
+// attribution would credit an administrator's change to system:version-sync (S-0009 R3).
+func syncMovedDefault(before, after *ResolvedDefaults, runs []SyncRun) bool {
+	if before.Pair == after.Pair || after.Stored.Mode != store.VersionDefaultModeLatest {
+		return false
+	}
+	b, a := before.Stored, after.Stored
+	if b.Mode != a.Mode || b.TalosVersion != a.TalosVersion || b.KubernetesVersion != a.KubernetesVersion ||
+		b.UpdatedBy != a.UpdatedBy || !b.UpdatedAt.Equal(a.UpdatedAt) {
+		return false
+	}
+	for _, r := range runs {
+		for _, v := range r.Discovered {
+			if (v == after.Pair.Talos && before.Pair.Talos != v) || (v == after.Pair.Kubernetes && before.Pair.Kubernetes != v) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Syncer) auditDefaultChange(ctx context.Context, trigger string, before, after *ResolvedDefaults) {

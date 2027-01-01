@@ -787,3 +787,64 @@ func TestSyncRedactsConfiguredURLs(t *testing.T) {
 		})
 	}
 }
+
+// TestSyncDoesNotClaimConcurrentAdminDefaultChange: an administrator changes the default while
+// a sync that discovers nothing is running; the sync must not report or audit the change as
+// its own (S-0009 R3).
+func TestSyncDoesNotClaimConcurrentAdminDefaultChange(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name  string
+		admin func(t *testing.T, fx *syncFixture)
+	}{
+		{name: "pin during sync", admin: func(t *testing.T, fx *syncFixture) {
+			if _, err := fx.cat.SetDefaults(ctx, store.VersionDefaultModePinned, "v1.13.5", "v1.35.4", "admin"); err != nil {
+				t.Errorf("SetDefaults: %v", err)
+			}
+		}},
+		{name: "manual release during sync in latest mode", admin: func(t *testing.T, fx *syncFixture) {
+			if _, _, err := fx.cat.AddRelease(ctx, store.ReleaseKindKubernetes, "v1.37.9", nil); err != nil {
+				t.Errorf("AddRelease: %v", err)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := newSyncFixture(t, nil)
+			seedReleases(t, fx.st, talosRel("v1.13.5", "sync"), talosRel("v1.14.9", "sync"),
+				k8sRel("v1.35.4", "sync"), k8sRel("v1.37.1", "sync"))
+			mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				tt.admin(t, fx)
+				w.WriteHeader(http.StatusTooManyRequests)
+			}))
+			t.Cleanup(mirror.Close)
+			var audits []*store.AuditEvent
+			fx.syncer = NewSyncer(fx.cat, SyncConfig{Bootstrap: true, MirrorURL: mirror.URL + "/versions.json", HTTPClient: mirror.Client()},
+				fx.metrics, nil, func(_ context.Context, ev *store.AuditEvent) error {
+					audits = append(audits, ev)
+					return nil
+				})
+			before, err := fx.cat.ResolveDefault(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := fx.syncer.Sync(ctx, TriggerSchedule, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Defaults.Pair == before.Pair {
+				t.Fatalf("admin change did not move the default (%+v); test is not exercising the race", res.Defaults.Pair)
+			}
+			if res.DefaultChanged {
+				t.Error("DefaultChanged = true for a sync that discovered nothing")
+			}
+			if len(audits) != 0 {
+				t.Errorf("sync audited %d events, want 0: %+v", len(audits), audits[0])
+			}
+			if got := fx.counter(t, fx.metrics.defaultChanges, res.Defaults.Stored.Mode, CauseSync); got != 0 {
+				t.Errorf("default_changes{cause=sync} = %v, want 0", got)
+			}
+		})
+	}
+}
