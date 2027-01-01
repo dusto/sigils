@@ -232,7 +232,8 @@ func TestMultiClusterIsolationAndStateMigration(t *testing.T) {
 }
 
 // isCredentialRejectionErr returns true only when err reflects an mTLS/TLS certificate or
-// gRPC authentication/authorization rejection, excluding timeouts and unrelated dial errors.
+// gRPC authentication/authorization rejection, excluding timeouts, EOF, resets, and other
+// unrelated transport/dial errors.
 func isCredentialRejectionErr(err error) bool {
 	if err == nil {
 		return false
@@ -249,13 +250,19 @@ func isCredentialRejectionErr(err error) bool {
 	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
 		return true
 	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	for _, needle := range []string{
 		"certificate signed by unknown authority",
 		"failed to verify certificate",
 		"bad certificate",
 		"unknown certificate authority",
-		"authentication handshake failed",
+		"certificate required",
 		"certificate is not valid",
 	} {
 		if strings.Contains(msg, needle) {

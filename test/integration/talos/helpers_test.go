@@ -70,10 +70,14 @@ func TestIsCredentialRejectionErr(t *testing.T) {
 		{name: "context deadline exceeded", err: context.DeadlineExceeded, want: false},
 		{name: "grpc deadline exceeded", err: status.Error(codes.DeadlineExceeded, "context deadline exceeded"), want: false},
 		{name: "connection refused", err: status.Error(codes.Unavailable, "dial tcp 10.0.0.2:50000: connect: connection refused"), want: false},
+		{name: "grpc handshake wrapper around EOF", err: status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`), want: false},
+		{name: "grpc handshake wrapper around connection reset", err: status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: read tcp 10.0.0.1:43210->10.0.0.2:50000: read: connection reset by peer"`), want: false},
+		{name: "grpc handshake wrapper around io timeout", err: status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: read tcp 10.0.0.1:43210->10.0.0.2:50000: i/o timeout"`), want: false},
 		{name: "grpc unauthenticated", err: status.Error(codes.Unauthenticated, "invalid client cert"), want: true},
 		{name: "grpc permission denied", err: status.Error(codes.PermissionDenied, "not authorized"), want: true},
 		{name: "x509 unknown authority", err: x509.UnknownAuthorityError{}, want: true},
 		{name: "grpc tls handshake unknown authority", err: status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate signed by unknown authority"`), want: true},
+		{name: "grpc tls handshake unknown CA alert", err: status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: remote error: tls: unknown certificate authority"`), want: true},
 		{name: "tls bad certificate alert", err: errors.New("remote error: tls: bad certificate"), want: true},
 	}
 
