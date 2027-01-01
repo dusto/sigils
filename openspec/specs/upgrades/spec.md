@@ -40,8 +40,8 @@ downgrade across minors), SHALL satisfy the SDK's upgrade path, and SHALL remain
 other component version, with errors telling the caller which component to upgrade first. Whichever path records
 a finished upgrade (API finalization or the local executor) SHALL re-check the resulting pair against the cluster's
 current version of the other component and write the new version only if neither version changed since that
-check; it SHALL NOT persist a pair the SDK rejects. API finalization records `version_rejected` on the operation;
-the local executor fails the operation with the SDK rejection.
+check; it SHALL NOT persist a pair the SDK rejects. A rejected pair SHALL fail the operation with the SDK
+rejection and record `version_rejected` in its progress, whichever executor ran it.
 (Constrained by: `S-0014 R1`, `S-0014 R2`, `S-0014 R3`)
 
 #### Scenario: Minor skip rejected
@@ -65,5 +65,9 @@ the local executor fails the operation with the SDK rejection.
 - **THEN** the check passes and the upgrade is planned
 
 #### Scenario: The other component moved during the upgrade
-- **WHEN** an `UpgradeKubernetes` operation to `v1.37.1` succeeds after the cluster's Talos version changed to `v1.13.5` (supports Kubernetes up to `v1.36`)
-- **THEN** `cluster.kubernetes_version` keeps its previous value, whether completion is recorded by API finalization (progress records `version_rejected`) or by the local executor (the operation fails)
+- **WHEN** an `UpgradeKubernetes` operation to `v1.37.1` finishes on every node after the cluster's Talos version changed to `v1.13.5` (supports Kubernetes up to `v1.36`)
+- **THEN** `cluster.kubernetes_version` keeps its previous value and the operation is `FAILED` with the SDK rejection and `version_rejected` in its progress, for both the local and a remote executor
+
+#### Scenario: Last machine report completes a rejected local upgrade
+- **WHEN** the local executor reports the last machine of an `UpgradeTalos` operation to `v1.13.5` as succeeded after the cluster's Kubernetes version changed to `v1.37.1`
+- **THEN** `GetOperation` and the stored operation both show `FAILED`, and `cluster.talos_version` keeps its previous value

@@ -1519,11 +1519,18 @@ func finalizeClusterUpgradeVersion(ctx context.Context, tx store.Store, op *stor
 		return false, nil
 	}
 	// The other component may have moved while this upgrade ran (a concurrent upgrade of the
-	// other component, or a state import). Never persist a pair the SDK rejects (S-0014 R1).
+	// other component, or a state import). Never persist a pair the SDK rejects (S-0014 R1), and
+	// fail the operation so every executor reports the same outcome: the local executor's own
+	// re-check runs after the last machine report has already completed the operation here.
 	applied, err := catalog.AdvanceClusterVersion(ctx, tx, op.ClusterID, component, prevVersion, op.TargetVersion)
 	if ce, ok := errors.AsType[*versions.CheckError](err); ok {
 		op.Progress["version_applied"] = false
 		op.Progress["version_rejected"] = ce.Error()
+		op.Status = "FAILED"
+		op.ErrorMessage = err.Error()
+		if _, relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, op, op.Status); relErr != nil {
+			return false, relErr
+		}
 		return false, nil
 	}
 	if err != nil {
