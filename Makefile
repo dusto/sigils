@@ -52,9 +52,11 @@ test-integration-k8s-upgrade:
 	SIGILS_IT_INCLUDE_K8S_UPGRADE=1 $(INTEGRATION_GO_TEST) -run 'TestKubernetesUpgradeLive' ./test/integration/talos/
 
 # Every live suite in sequence, appending one SIGILS_IT_BENCH JSON line per test to $(SIGILS_IT_BENCH_FILE).
+# -j1 keeps the suites sequential even under `make -jN`: concurrent suites distort the benchmark
+# timings and PostgreSQL-backed suites would truncate each other's tables.
 SIGILS_IT_BENCH_FILE ?= $(CURDIR)/sigils-it-bench.jsonl
 test-integration-bench:
-	SIGILS_IT_BENCH_FILE=$(SIGILS_IT_BENCH_FILE) $(MAKE) test-integration-smoke test-integration-multi test-integration-ha test-integration-scenarios
+	SIGILS_IT_BENCH_FILE=$(SIGILS_IT_BENCH_FILE) $(MAKE) -j1 test-integration-smoke test-integration-multi test-integration-ha test-integration-scenarios
 
 check:
 	scripts/gen-adr-index.sh docs/adr --check
