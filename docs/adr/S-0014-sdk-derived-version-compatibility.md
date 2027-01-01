@@ -2,8 +2,8 @@
 
 - Status: accepted
 - Date: 2027-01-01
-- PR: —
-- Sign-off: —
+- PR: #17
+- Sign-off: @dusto
 - Supersedes: —
 - Superseded-by: —
 
