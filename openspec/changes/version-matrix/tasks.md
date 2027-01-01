@@ -14,5 +14,6 @@
    advisory-lock leadership, all sync metrics, example `PrometheusRule`. Tests use `httptest` upstreams (success,
    429, malformed payload, above-ceiling release) and assert metric deltas with `prometheus/testutil`
    (`S-0008 R1`, `S-0013 R1`, `S-0013 R4`).
-6. [ ] CI/Renovate note for SDK bumps; update the contract, system overview, and operations doc; archive this
-   change into `openspec/specs/` (`S-0010 R4`).
+6. [ ] CI/Renovate note for SDK bumps; update the contract, system overview, and operations doc; remove this
+   change directory. Each earlier slice archives the spec changes for the behavior it ships into
+   `openspec/specs/` in its own PR (`S-0010 R4`).
