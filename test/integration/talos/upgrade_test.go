@@ -21,6 +21,9 @@ import (
 // SIGILS_IT_K8S_UPGRADE_FROM / SIGILS_IT_K8S_UPGRADE_TO (both must be supported by the Talos image).
 const defaultK8sUpgradeFrom = "1.37.0"
 
+// controlPlaneRoleLabel is the v1.Node role label Talos upgrade-k8s uses to discover control planes.
+const controlPlaneRoleLabel = "node-role.kubernetes.io/control-plane"
+
 // TestKubernetesUpgradeLive is Suite 3d (opt-in, SIGILS_IT_INCLUDE_K8S_UPGRADE=1): a single-node
 // cluster created at an older Kubernetes patch release is upgraded in place through
 // OperationsService.UpgradeKubernetes (local executor, Talos upgrade-k8s SDK), after which the
@@ -33,6 +36,10 @@ func TestKubernetesUpgradeLive(t *testing.T) {
 	}
 	from := "v" + strings.TrimPrefix(envOr("SIGILS_IT_K8S_UPGRADE_FROM", defaultK8sUpgradeFrom), "v")
 	to := "v" + strings.TrimPrefix(envOr("SIGILS_IT_K8S_UPGRADE_TO", talosconstants.DefaultKubernetesVersion), "v")
+	if from == to {
+		// An identical pair makes upgrade-k8s a no-op, so the test would pass without upgrading.
+		t.Fatalf("Kubernetes upgrade source and target are both %s; set SIGILS_IT_K8S_UPGRADE_FROM/_TO to different versions", from)
+	}
 	env := NewEnv(t, cfg)
 	if env.Mode == NetworkModePortmap {
 		// Talos upgrade-k8s talks to the cluster endpoint (a bridge IP) from the Sigils host.
@@ -80,6 +87,23 @@ func TestKubernetesUpgradeLive(t *testing.T) {
 	nodes := WaitReadyNodes(ctx, t, kube, []string{cp.Name}, 15*time.Minute)
 	if got := nodes[0].KubeletVersion; got != from {
 		t.Fatalf("kubelet version before upgrade = %q, want %q", got, from)
+	}
+	// Talos upgrade-k8s discovers control planes from v1.Node objects carrying the control-plane
+	// role label and an InternalIP; both can lag Ready, which fails with "no controlplane nodes
+	// discovered".
+	if _, err := kube.WaitNodes(ctx, 5*time.Minute, func(ns []KubeNode) error {
+		if len(ns) != 1 {
+			return fmt.Errorf("want 1 node, got %d", len(ns))
+		}
+		if _, ok := ns[0].Labels[controlPlaneRoleLabel]; !ok {
+			return fmt.Errorf("node %s lacks the %s role label (labels=%v)", ns[0].Name, controlPlaneRoleLabel, ns[0].Labels)
+		}
+		if len(ns[0].InternalIPs) == 0 {
+			return fmt.Errorf("node %s has no InternalIP yet", ns[0].Name)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("control plane not discoverable for upgrade-k8s: %v", err)
 	}
 
 	start := time.Now()

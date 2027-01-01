@@ -93,6 +93,7 @@ type KubeNode struct {
 	Annotations    map[string]string
 	Ready          bool
 	KubeletVersion string
+	InternalIPs    []string
 }
 
 // ListNodes lists v1.Node objects.
@@ -125,6 +126,10 @@ func (k *KubeClient) ListNodes(ctx context.Context) ([]KubeNode, error) {
 					Type   string `json:"type"`
 					Status string `json:"status"`
 				} `json:"conditions"`
+				Addresses []struct {
+					Type    string `json:"type"`
+					Address string `json:"address"`
+				} `json:"addresses"`
 			} `json:"status"`
 		} `json:"items"`
 	}
@@ -142,6 +147,11 @@ func (k *KubeClient) ListNodes(ctx context.Context) ([]KubeNode, error) {
 		for _, c := range it.Status.Conditions {
 			if c.Type == "Ready" && c.Status == "True" {
 				n.Ready = true
+			}
+		}
+		for _, a := range it.Status.Addresses {
+			if a.Type == "InternalIP" && a.Address != "" {
+				n.InternalIPs = append(n.InternalIPs, a.Address)
 			}
 		}
 		out = append(out, n)
