@@ -999,15 +999,21 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 					opOwner := store.ApplyOwnerOperation(op.ID)
 					otherOwnerActive := m.SyncStatus == "applying" && m.ApplyingOwner != "" && m.ApplyingOwner != opOwner
 					appliedHash := req.Msg.GetAppliedConfigHash()
-					if otherOwnerActive && (reportedStatus == "SUCCEEDED" || appliedHash != "") {
+					baseline, hasBaseline := baselineDesiredHash(op, machineID)
+					desiredAdvanced := hasBaseline && m.DesiredConfigHash != "" && m.DesiredConfigHash != baseline
+					if otherOwnerActive && (reportedStatus == "SUCCEEDED" || appliedHash != "" || (reportedStatus == "RUNNING" && op.Kind == "APPLY_CONFIG")) {
 						return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %s is actively owned by %s", machineID, m.ApplyingOwner))
 					}
-					if reportedStatus == "SUCCEEDED" && appliedHash != "" && m.DesiredConfigHash != "" && m.DesiredConfigHash != appliedHash {
-						if baseline, ok := baselineDesiredHash(op, machineID); ok && m.DesiredConfigHash != baseline {
-							return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("stale progress report for machine %s: applied_config_hash %q does not match newer desired_config_hash %q", machineID, appliedHash, m.DesiredConfigHash))
-						}
+					if reportedStatus == "RUNNING" && desiredAdvanced {
+						return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("stale progress report for machine %s: desired_config_hash %q advanced past operation baseline %q", machineID, m.DesiredConfigHash, baseline))
 					}
-					if !otherOwnerActive {
+					if reportedStatus == "SUCCEEDED" && desiredAdvanced && m.DesiredConfigHash != appliedHash {
+						return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("stale progress report for machine %s: applied_config_hash %q does not match newer desired_config_hash %q", machineID, appliedHash, m.DesiredConfigHash))
+					}
+					// Never mutate machine state from a stale operation (owned by another op or whose
+					// desired_config_hash already advanced past this operation's dispatch baseline);
+					// FAILED/CANCELLED callbacks still record operation-level termination below.
+					if !otherOwnerActive && !desiredAdvanced {
 						if appliedHash != "" {
 							m.AppliedConfigHash = appliedHash
 						}
@@ -1041,9 +1047,6 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 						case "RUNNING":
 							if m.SyncStatus != "applying" {
 								recordPreviousSyncStatus(op, machineID, m.SyncStatus)
-								if op.DesiredConfigHash == "" {
-									setBaselineDesiredHash(op, machineID, m.DesiredConfigHash)
-								}
 							}
 							m.SyncStatus = "applying"
 							m.ApplyingOwner = opOwner
@@ -1589,21 +1592,6 @@ func (h *OperationsHandler) WatchOperation(ctx context.Context, req *connect.Req
 			}
 		}
 	}
-}
-
-func setBaselineDesiredHash(op *store.Operation, machineID, desiredHash string) {
-	if op == nil || machineID == "" {
-		return
-	}
-	if op.Progress == nil {
-		op.Progress = map[string]any{}
-	}
-	m, ok := op.Progress["baseline_desired_hashes"].(map[string]any)
-	if !ok || m == nil {
-		m = map[string]any{}
-		op.Progress["baseline_desired_hashes"] = m
-	}
-	m[machineID] = desiredHash
 }
 
 func baselineDesiredHash(op *store.Operation, machineID string) (string, bool) {

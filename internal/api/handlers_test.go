@@ -18,6 +18,7 @@ import (
 	"github.com/dusto/sigils/internal/api"
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
 	"github.com/dusto/sigils/internal/inventory"
+	"github.com/dusto/sigils/internal/reconcile/local"
 	"github.com/dusto/sigils/internal/repository/sqlite"
 	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
@@ -2339,7 +2340,39 @@ func TestStalePerMachineCallbacksDoNotOverwriteNewerHashes(t *testing.T) {
 			wantSync:    "in_sync",
 		},
 		{
-			name: "sequential newer op acquiring RUNNING after older op finishes succeeds cleanly",
+			name: "delayed RUNNING then stale SUCCEEDED cannot overwrite newer desired hash or mark in_sync",
+			run: func(t *testing.T, st store.Store, ops sigilsv1connect.OperationsServiceClient, cID, m1ID, _ string) error {
+				t.Helper()
+				op1, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{ClusterId: cID, ApplyMode: "NO_REBOOT"}))
+				if err != nil {
+					t.Fatalf("ReconcileCluster op1: %v", err)
+				}
+				// Newer desired hash arrives (e.g. from a newer reconciliation or pending change).
+				m, _ := st.GetMachine(ctx, m1ID)
+				m.DesiredConfigHash = "sha384:new"
+				m.SyncStatus = "out_of_sync"
+				if err := st.UpdateMachine(ctx, m); err != nil {
+					t.Fatalf("UpdateMachine: %v", err)
+				}
+				// Delayed RUNNING from op1 MUST be rejected and MUST NOT replace op1's baseline.
+				if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+					OperationId: op1.Msg.GetOperation().GetId(), MachineId: m1ID, Status: "RUNNING", Step: "apply_config",
+				})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+					t.Fatalf("delayed RUNNING code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+				}
+				// Subsequent stale SUCCEEDED from op1 MUST still be rejected.
+				_, err = ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+					OperationId: op1.Msg.GetOperation().GetId(), MachineId: m1ID, Status: "SUCCEEDED", Step: "apply_config", AppliedConfigHash: "sha384:old",
+				}))
+				return err
+			},
+			wantCode:    connect.CodeFailedPrecondition,
+			wantApplied: "sha384:v0",
+			wantDesired: "sha384:new",
+			wantSync:    "out_of_sync",
+		},
+		{
+			name: "stale FAILED after rejected older SUCCEEDED transitions op to FAILED without marking in_sync machine apply_failed",
 			run: func(t *testing.T, _ store.Store, ops sigilsv1connect.OperationsServiceClient, cID, m1ID, _ string) error {
 				t.Helper()
 				op1, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{ClusterId: cID, ApplyMode: "NO_REBOOT"}))
@@ -2351,9 +2384,48 @@ func TestStalePerMachineCallbacksDoNotOverwriteNewerHashes(t *testing.T) {
 					t.Fatalf("ReconcileCluster op2: %v", err)
 				}
 				if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+					OperationId: op2.Msg.GetOperation().GetId(), MachineId: m1ID, Status: "SUCCEEDED", Step: "apply_config", AppliedConfigHash: "sha384:new",
+				})); err != nil {
+					t.Fatalf("op2 SUCCEEDED: %v", err)
+				}
+				if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+					OperationId: op1.Msg.GetOperation().GetId(), MachineId: m1ID, Status: "SUCCEEDED", Step: "apply_config", AppliedConfigHash: "sha384:old",
+				})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+					t.Fatalf("stale SUCCEEDED code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+				}
+				// Follow-up FAILED from op1 finalizes op1 without clobbering the in_sync machine.
+				resp, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+					OperationId: op1.Msg.GetOperation().GetId(), MachineId: m1ID, Status: "FAILED", Step: "apply_config", ErrorMessage: "superseded",
+				}))
+				if err != nil {
+					return err
+				}
+				if got := resp.Msg.GetOperation().GetStatus(); got != "FAILED" {
+					t.Fatalf("op1 status after stale FAILED = %q, want FAILED", got)
+				}
+				return nil
+			},
+			wantCode:    0,
+			wantApplied: "sha384:new",
+			wantDesired: "sha384:new",
+			wantSync:    "in_sync",
+		},
+		{
+			name: "sequential ReconcileCluster dispatched after older op finishes succeeds cleanly",
+			run: func(t *testing.T, _ store.Store, ops sigilsv1connect.OperationsServiceClient, cID, m1ID, _ string) error {
+				t.Helper()
+				op1, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{ClusterId: cID, ApplyMode: "NO_REBOOT"}))
+				if err != nil {
+					t.Fatalf("ReconcileCluster op1: %v", err)
+				}
+				if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
 					OperationId: op1.Msg.GetOperation().GetId(), MachineId: m1ID, Status: "SUCCEEDED", Step: "apply_config", AppliedConfigHash: "sha384:v1",
 				})); err != nil {
 					t.Fatalf("op1 SUCCEEDED: %v", err)
+				}
+				op2, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{ClusterId: cID, ApplyMode: "NO_REBOOT"}))
+				if err != nil {
+					t.Fatalf("ReconcileCluster op2: %v", err)
 				}
 				if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
 					OperationId: op2.Msg.GetOperation().GetId(), MachineId: m1ID, Status: "RUNNING", Step: "apply_config",
@@ -2448,4 +2520,178 @@ func TestStalePerMachineCallbacksDoNotOverwriteNewerHashes(t *testing.T) {
 			}
 		})
 	}
+}
+
+type barrierApplyNodeClient struct {
+	recordingNodeClient
+	entered chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (b *barrierApplyNodeClient) ApplyConfiguration(ctx context.Context, _ string, _ []byte, _ local.ApplyOptions) (*local.ApplyOutcome, error) {
+	if b.calls.Add(1) == 1 {
+		close(b.entered)
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return &local.ApplyOutcome{Message: "ok"}, nil
+}
+
+func TestOverlappingLocalReconciliationsTerminateWithoutLeavingOpRunning(t *testing.T) {
+	ctx := context.Background()
+
+	waitOpTerminal := func(t *testing.T, ops sigilsv1connect.OperationsServiceClient, opID string) *sigilsv1.Operation {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: opID}))
+			if err != nil {
+				t.Fatalf("GetOperation(%s): %v", opID, err)
+			}
+			st := resp.Msg.GetOperation().GetStatus()
+			if st == "SUCCEEDED" || st == "FAILED" || st == "CANCELLED" {
+				return resp.Msg.GetOperation()
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		resp, _ := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: opID}))
+		t.Fatalf("operation %s stuck non-terminal: status=%q", opID, resp.Msg.GetOperation().GetStatus())
+		return nil
+	}
+
+	setupLocal := func(t *testing.T) (store.Store, *barrierApplyNodeClient, sigilsv1connect.OperationsServiceClient, string, string) {
+		t.Helper()
+		st, km, srv, svcs := newTestControlPlane(t, nil)
+		talosEng := talos.NewEngine(st, km)
+		barrier := &barrierApplyNodeClient{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		localExec := local.NewExecutor(st, km, nil, talosEng, barrier, func(rCtx context.Context, ev *local.ProgressUpdate) error {
+			_, err := svcs.Operations.ReportOperationProgress(rCtx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+				OperationId:          ev.OperationID,
+				MachineId:            ev.MachineID,
+				Status:               ev.Status,
+				Step:                 ev.Step,
+				Message:              ev.Message,
+				AppliedConfigHash:    ev.AppliedConfigHash,
+				ObservedTalosVersion: ev.ObservedTalosVersion,
+				ObservedK8SVersion:   ev.ObservedK8sVersion,
+				ObservedSchematicId:  ev.ObservedSchematicID,
+				ErrorMessage:         ev.ErrorMessage,
+			}))
+			return err
+		})
+		svcs.Operations.SetExecutor(localExec)
+
+		clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+		machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+		ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+		cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "overlap-local",
+			Endpoint:          "https://overlap-local.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"env": "overlap"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster: %v", err)
+		}
+		mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+			Name:              "overlap-w1",
+			ManagementAddress: "10.9.6.1",
+			ManualLabels:      map[string]string{"env": "overlap"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+		return st, barrier, ops, cResp.Msg.GetCluster().GetId(), mResp.Msg.GetMachine().GetId()
+	}
+
+	t.Run("overlapping ReconcileCluster fails fast while first op owns machine and never stays RUNNING", func(t *testing.T) {
+		st, barrier, ops, cID, mID := setupLocal(t)
+
+		op1Resp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+			ClusterId: cID,
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ReconcileCluster op1: %v", err)
+		}
+		<-barrier.entered
+
+		// Launch overlapping second ReconcileCluster while op1 owns mID and is applying.
+		op2Resp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+			ClusterId: cID,
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ReconcileCluster op2: %v", err)
+		}
+		op2 := waitOpTerminal(t, ops, op2Resp.Msg.GetOperation().GetId())
+		if op2.GetStatus() != "FAILED" {
+			t.Fatalf("overlapping op2 status = %q, want FAILED", op2.GetStatus())
+		}
+		if barrier.calls.Load() != 1 {
+			t.Fatalf("overlapping op2 should not have called ApplyConfiguration while op1 owned machine (calls=%d)", barrier.calls.Load())
+		}
+
+		// Release op1 and verify it succeeds cleanly and leaves machine in_sync.
+		close(barrier.release)
+		op1 := waitOpTerminal(t, ops, op1Resp.Msg.GetOperation().GetId())
+		if op1.GetStatus() != "SUCCEEDED" {
+			t.Fatalf("op1 status = %q, want SUCCEEDED (err=%q)", op1.GetStatus(), op1.GetErrorMessage())
+		}
+		after, err := st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if after.SyncStatus != "in_sync" || after.ApplyingOwner != "" || after.AppliedConfigHash == "" || after.AppliedConfigHash != after.DesiredConfigHash {
+			t.Fatalf("machine after op1: sync=%q owner=%q applied=%q desired=%q", after.SyncStatus, after.ApplyingOwner, after.AppliedConfigHash, after.DesiredConfigHash)
+		}
+	})
+
+	t.Run("mid-apply supersession rejected at SUCCEEDED transitions op to FAILED instead of staying RUNNING", func(t *testing.T) {
+		st, barrier, ops, cID, mID := setupLocal(t)
+
+		op1Resp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+			ClusterId: cID,
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ReconcileCluster op1: %v", err)
+		}
+		<-barrier.entered
+
+		// Simulate another operation superseding ownership and advancing desired_config_hash while op1 is mid-apply.
+		m, err := st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		m.SyncStatus = "in_sync"
+		m.ApplyingOwner = ""
+		m.AppliedConfigHash = "sha384:superseding"
+		m.DesiredConfigHash = "sha384:superseding"
+		if err := st.UpdateMachine(ctx, m); err != nil {
+			t.Fatalf("UpdateMachine: %v", err)
+		}
+
+		close(barrier.release)
+		op1 := waitOpTerminal(t, ops, op1Resp.Msg.GetOperation().GetId())
+		if op1.GetStatus() != "FAILED" {
+			t.Fatalf("superseded op1 status = %q, want FAILED", op1.GetStatus())
+		}
+		after, err := st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine after: %v", err)
+		}
+		if after.SyncStatus != "in_sync" || after.AppliedConfigHash != "sha384:superseding" || after.DesiredConfigHash != "sha384:superseding" {
+			t.Fatalf("superseded op1 mutated machine: sync=%q applied=%q desired=%q", after.SyncStatus, after.AppliedConfigHash, after.DesiredConfigHash)
+		}
+	})
 }

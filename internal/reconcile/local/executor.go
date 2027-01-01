@@ -233,7 +233,7 @@ func (e *Executor) StartOperation(ctx context.Context, req *pluginv1.StartOperat
 		delete(e.cancels, opID)
 		e.mu.Unlock()
 
-		e.report(context.Background(), &ProgressUpdate{
+		_ = e.report(context.Background(), &ProgressUpdate{
 			OperationID:  opID,
 			Status:       finalStatus,
 			Step:         "complete",
@@ -338,13 +338,15 @@ func (e *Executor) runApplyConfig(ctx context.Context, req *pluginv1.StartOperat
 			}
 		}
 
-		e.report(ctx, &ProgressUpdate{
+		if err := e.report(ctx, &ProgressUpdate{
 			OperationID: req.GetOperationId(),
 			MachineID:   m.ID,
 			Status:      "RUNNING",
 			Step:        "apply_config",
 			Message:     fmt.Sprintf("applying config to %s (%s)", m.Name, m.ManagementAddress),
-		})
+		}); err != nil {
+			return err
+		}
 
 		outcome, err := e.nodeClient.ApplyConfiguration(ctx, m.ManagementAddress, res.YAML, ApplyOptions{
 			InsecureMaintenanceMode: req.GetInsecureMaintenanceMode(),
@@ -354,7 +356,7 @@ func (e *Executor) runApplyConfig(ctx context.Context, req *pluginv1.StartOperat
 			TalosConfigYAML:         tcYAML,
 		})
 		if err != nil {
-			e.report(ctx, &ProgressUpdate{
+			_ = e.report(ctx, &ProgressUpdate{
 				OperationID:  req.GetOperationId(),
 				MachineID:    m.ID,
 				Status:       "FAILED",
@@ -372,7 +374,7 @@ func (e *Executor) runApplyConfig(ctx context.Context, req *pluginv1.StartOperat
 					k8sVer = c.KubernetesVersion
 				}
 			}
-			e.report(ctx, &ProgressUpdate{
+			if err := e.report(ctx, &ProgressUpdate{
 				OperationID:          req.GetOperationId(),
 				MachineID:            m.ID,
 				Status:               "SUCCEEDED",
@@ -382,7 +384,9 @@ func (e *Executor) runApplyConfig(ctx context.Context, req *pluginv1.StartOperat
 				ObservedTalosVersion: clusterVer,
 				ObservedK8sVersion:   k8sVer,
 				ObservedSchematicID:  res.SchematicID,
-			})
+			}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -403,13 +407,15 @@ func (e *Executor) runBootstrapCluster(ctx context.Context, req *pluginv1.StartO
 	if err := e.nodeClient.Bootstrap(ctx, m.ManagementAddress, tcYAML); err != nil {
 		return err
 	}
-	e.report(ctx, &ProgressUpdate{
+	if err := e.report(ctx, &ProgressUpdate{
 		OperationID: req.GetOperationId(),
 		MachineID:   m.ID,
 		Status:      "SUCCEEDED",
 		Step:        "bootstrap_etcd",
 		Message:     "bootstrapped etcd on " + m.Name,
-	})
+	}); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -432,13 +438,15 @@ func (e *Executor) runDecommission(ctx context.Context, req *pluginv1.StartOpera
 		if err := e.nodeClient.Reset(ctx, m.ManagementAddress, tcYAML, true); err != nil {
 			return err
 		}
-		e.report(ctx, &ProgressUpdate{
+		if err := e.report(ctx, &ProgressUpdate{
 			OperationID: req.GetOperationId(),
 			MachineID:   m.ID,
 			Status:      "SUCCEEDED",
 			Step:        "reset",
 			Message:     "decommissioned and reset " + m.Name,
-		})
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -497,7 +505,7 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 		// Defense in depth: never execute destructive EtcdLeave/Reset without a destination.
 		if targetClusterID == "" && len(updatedLabels) == 0 {
 			err := fmt.Errorf("move operation for %s has no destination cluster or updated_manual_labels", m.Name)
-			e.report(ctx, &ProgressUpdate{
+			_ = e.report(ctx, &ProgressUpdate{
 				OperationID:  req.GetOperationId(),
 				MachineID:    m.ID,
 				Status:       "FAILED",
@@ -509,16 +517,18 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 
 		// 1. Reset source node into Maintenance Mode using SOURCE cluster credentials (S-0007 R2).
 		if sourceClusterID != "" {
-			e.report(ctx, &ProgressUpdate{
+			if err := e.report(ctx, &ProgressUpdate{
 				OperationID: req.GetOperationId(),
 				MachineID:   m.ID,
 				Status:      "RUNNING",
 				Step:        "reset_source",
 				Message:     fmt.Sprintf("resetting %s from source cluster %s", m.Name, sourceClusterID),
-			})
+			}); err != nil {
+				return err
+			}
 			tcYAML, err := e.mintEphemeralTalosConfig(ctx, sourceClusterID, m.ManagementAddress)
 			if err != nil {
-				e.report(ctx, &ProgressUpdate{
+				_ = e.report(ctx, &ProgressUpdate{
 					OperationID:  req.GetOperationId(),
 					MachineID:    m.ID,
 					Status:       "FAILED",
@@ -529,7 +539,7 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 			}
 			if sourceRole == "controlplane" {
 				if err := e.nodeClient.EtcdLeave(ctx, m.ManagementAddress, tcYAML); err != nil {
-					e.report(ctx, &ProgressUpdate{
+					_ = e.report(ctx, &ProgressUpdate{
 						OperationID:  req.GetOperationId(),
 						MachineID:    m.ID,
 						Status:       "FAILED",
@@ -540,7 +550,7 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 				}
 			}
 			if err := e.nodeClient.Reset(ctx, m.ManagementAddress, tcYAML, true); err != nil {
-				e.report(ctx, &ProgressUpdate{
+				_ = e.report(ctx, &ProgressUpdate{
 					OperationID:  req.GetOperationId(),
 					MachineID:    m.ID,
 					Status:       "FAILED",
@@ -553,7 +563,7 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 			// maintenance API check (configured apid requires mTLS and rejects it) before
 			// committing destination cluster membership.
 			if err := e.nodeClient.WaitMaintenanceReady(ctx, m.ManagementAddress, 5*time.Minute); err != nil {
-				e.report(ctx, &ProgressUpdate{
+				_ = e.report(ctx, &ProgressUpdate{
 					OperationID:  req.GetOperationId(),
 					MachineID:    m.ID,
 					Status:       "FAILED",
@@ -587,7 +597,7 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 				}
 				return tx.UpdateMachine(ctx, cur)
 			}); err != nil {
-				e.report(ctx, &ProgressUpdate{
+				_ = e.report(ctx, &ProgressUpdate{
 					OperationID:  req.GetOperationId(),
 					MachineID:    m.ID,
 					Status:       "FAILED",
@@ -607,7 +617,7 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 			InsecureMaintenanceMode: true,
 			Mode:                    "AUTO",
 		}); err != nil {
-			e.report(ctx, &ProgressUpdate{
+			_ = e.report(ctx, &ProgressUpdate{
 				OperationID:  req.GetOperationId(),
 				MachineID:    m.ID,
 				Status:       "FAILED",
@@ -616,14 +626,16 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 			})
 			return err
 		}
-		e.report(ctx, &ProgressUpdate{
+		if err := e.report(ctx, &ProgressUpdate{
 			OperationID:       req.GetOperationId(),
 			MachineID:         m.ID,
 			Status:            "SUCCEEDED",
 			Step:              "move_machine",
 			Message:           "moved " + m.Name + " in place via Talos Reset + ApplyConfiguration",
 			AppliedConfigHash: res.DesiredConfigHash,
-		})
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -693,13 +705,15 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 	if err != nil {
 		return err
 	}
-	e.report(ctx, &ProgressUpdate{
+	if err := e.report(ctx, &ProgressUpdate{
 		OperationID: req.GetOperationId(),
 		MachineID:   m.ID,
 		Status:      "RUNNING",
 		Step:        "upgrade_talos",
 		Message:     fmt.Sprintf("upgrading %s to %s (%s)", m.Name, req.GetTargetVersion(), target.InstallerImage),
-	})
+	}); err != nil {
+		return err
+	}
 	if req.GetDryRun() {
 		return nil
 	}
@@ -710,7 +724,7 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 	// Verify etcd quorum margin BEFORE disrupting ANY control-plane node (including the first one).
 	if m.Role == "controlplane" {
 		if err := e.nodeClient.VerifyEtcdQuorumForDisruption(ctx, m.ManagementAddress, tcYAML, cpAddrs); err != nil {
-			e.report(ctx, &ProgressUpdate{
+			_ = e.report(ctx, &ProgressUpdate{
 				OperationID:  req.GetOperationId(),
 				MachineID:    m.ID,
 				Status:       "FAILED",
@@ -721,7 +735,7 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 		}
 	}
 	if err := e.nodeClient.Upgrade(ctx, m.ManagementAddress, tcYAML, target.InstallerImage); err != nil {
-		e.report(ctx, &ProgressUpdate{
+		_ = e.report(ctx, &ProgressUpdate{
 			OperationID:  req.GetOperationId(),
 			MachineID:    m.ID,
 			Status:       "FAILED",
@@ -737,7 +751,7 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 	}
 	obsVer, err := e.nodeClient.VerifyNodeUpgrade(ctx, m.ManagementAddress, verifyTC, req.GetTargetVersion(), m.Role == "controlplane", cpAddrs, remainingCP)
 	if err != nil {
-		e.report(ctx, &ProgressUpdate{
+		_ = e.report(ctx, &ProgressUpdate{
 			OperationID:  req.GetOperationId(),
 			MachineID:    m.ID,
 			Status:       "FAILED",
@@ -748,7 +762,7 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 	}
 	if normalizeVersion(obsVer) != normalizeVersion(req.GetTargetVersion()) {
 		err := fmt.Errorf("node %s reported version %q instead of target %q after upgrade", m.Name, obsVer, req.GetTargetVersion())
-		e.report(ctx, &ProgressUpdate{
+		_ = e.report(ctx, &ProgressUpdate{
 			OperationID:  req.GetOperationId(),
 			MachineID:    m.ID,
 			Status:       "FAILED",
@@ -757,7 +771,7 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 		})
 		return err
 	}
-	e.report(ctx, &ProgressUpdate{
+	if err := e.report(ctx, &ProgressUpdate{
 		OperationID:          req.GetOperationId(),
 		MachineID:            m.ID,
 		Status:               "SUCCEEDED",
@@ -765,7 +779,9 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 		Message:              fmt.Sprintf("upgraded and verified %s healthy", obsVer),
 		ObservedTalosVersion: obsVer,
 		ObservedSchematicID:  target.SchematicID,
-	})
+	}); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -789,12 +805,14 @@ func (e *Executor) runUpgradeKubernetes(ctx context.Context, req *pluginv1.Start
 		return fmt.Errorf("cluster %q has no control-plane machine with management_address for upgrade-k8s", cluster.Name)
 	}
 
-	e.report(ctx, &ProgressUpdate{
+	if err := e.report(ctx, &ProgressUpdate{
 		OperationID: req.GetOperationId(),
 		Status:      "RUNNING",
 		Step:        "upgrade_k8s",
 		Message:     fmt.Sprintf("executing upgrade-k8s on %s (%s) -> %s", cluster.Name, cpAddr, req.GetTargetVersion()),
-	})
+	}); err != nil {
+		return err
+	}
 
 	prevK8sVersion := cluster.KubernetesVersion
 	tcYAML, err := e.mintEphemeralTalosConfig(ctx, cluster.ID, cpAddr)
@@ -812,8 +830,9 @@ func (e *Executor) runUpgradeKubernetes(ctx context.Context, req *pluginv1.Start
 	return nil
 }
 
-func (e *Executor) report(ctx context.Context, ev *ProgressUpdate) {
+func (e *Executor) report(ctx context.Context, ev *ProgressUpdate) error {
 	if e.reporter != nil {
-		_ = e.reporter(ctx, ev)
+		return e.reporter(ctx, ev)
 	}
+	return nil
 }
