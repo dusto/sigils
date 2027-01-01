@@ -319,14 +319,106 @@ func (e *Executor) mintEphemeralTalosConfig(ctx context.Context, clusterID, endp
 	return res.YAML, nil
 }
 
+func isTerminalOpStatus(status string) bool {
+	return status == "SUCCEEDED" || status == "FAILED" || status == "CANCELLED"
+}
+
+func operationMachineGenerationLookup(op *store.Operation, machineID string) (int64, bool) {
+	if op == nil || op.Progress == nil || machineID == "" {
+		return 0, false
+	}
+	gens, ok := op.Progress["machine_generations"].(map[string]any)
+	if !ok || gens == nil {
+		return 0, false
+	}
+	raw, exists := gens[machineID]
+	if !exists {
+		return 0, false
+	}
+	switch v := raw.(type) {
+	case int64:
+		return v, true
+	case int:
+		return int64(v), true
+	case float64:
+		return int64(v), true
+	default:
+		return 0, true
+	}
+}
+
+func operationMachineGeneration(op *store.Operation, machineID string) int64 {
+	gen, _ := operationMachineGenerationLookup(op, machineID)
+	return gen
+}
+
+func setOperationMachineGeneration(op *store.Operation, machineID string, gen int64) {
+	if op == nil || machineID == "" {
+		return
+	}
+	if op.Progress == nil {
+		op.Progress = map[string]any{}
+	}
+	gens, ok := op.Progress["machine_generations"].(map[string]any)
+	if !ok || gens == nil {
+		gens = map[string]any{}
+		op.Progress["machine_generations"] = gens
+	}
+	gens[machineID] = gen
+}
+
+func (e *Executor) validateMachineOwnershipAndCluster(ctx context.Context, opID, expectedClusterID string, dryRun bool, m *store.Machine) error {
+	if m == nil {
+		return errors.New("machine not found")
+	}
+	if expectedClusterID = strings.TrimSpace(expectedClusterID); expectedClusterID != "" {
+		curClusterID := ""
+		if m.ClusterID != nil {
+			curClusterID = strings.TrimSpace(*m.ClusterID)
+		}
+		if curClusterID != expectedClusterID {
+			return fmt.Errorf("machine %q cluster %q does not match operation %s cluster %q", m.Name, curClusterID, opID, expectedClusterID)
+		}
+	}
+	if dryRun {
+		return nil
+	}
+	opOwner := store.ApplyOwnerOperation(opID)
+	if m.ApplyingOwner != "" && m.ApplyingOwner != opOwner {
+		return fmt.Errorf("machine %q is actively owned by %s", m.Name, m.ApplyingOwner)
+	}
+	op, opErr := e.store.GetOperation(ctx, opID)
+	if opErr != nil {
+		if errors.Is(opErr, store.ErrNotFound) {
+			return nil
+		}
+		return opErr
+	}
+	if isTerminalOpStatus(op.Status) {
+		return fmt.Errorf("operation %s is already terminal (%s)", op.ID, op.Status)
+	}
+	if e.reporter != nil {
+		if m.SyncStatus != "applying" || m.ApplyingOwner != opOwner {
+			return fmt.Errorf("machine %q is no longer owned by operation %s (sync_status=%q owner=%q)", m.Name, op.ID, m.SyncStatus, m.ApplyingOwner)
+		}
+		expectedGen := operationMachineGeneration(op, m.ID)
+		if m.OperationGeneration != expectedGen {
+			return fmt.Errorf("machine %q generation %d does not match operation %s generation %d", m.Name, m.OperationGeneration, op.ID, expectedGen)
+		}
+	} else if expectedGen, hasGen := operationMachineGenerationLookup(op, m.ID); hasGen && m.OperationGeneration != expectedGen {
+		return fmt.Errorf("machine %q generation %d does not match operation %s generation %d", m.Name, m.OperationGeneration, op.ID, expectedGen)
+	}
+	return nil
+}
+
 func (e *Executor) runApplyConfig(ctx context.Context, req *pluginv1.StartOperationRequest) error {
 	for _, mID := range req.GetMachineIds() {
-		m, err := e.store.GetMachine(ctx, mID)
+		initialMachine, err := e.store.GetMachine(ctx, mID)
 		if err != nil {
 			return err
 		}
-		if strings.TrimSpace(m.ManagementAddress) == "" {
-			return fmt.Errorf("machine %q has no management_address", m.Name)
+		if strings.TrimSpace(initialMachine.ManagementAddress) == "" {
+			return fmt.Errorf("machine %q has no management_address", initialMachine.Name)
 		}
 
 		// Acquire exclusive ownership via RUNNING BEFORE rendering so a concurrent label edit
@@ -334,10 +426,10 @@ func (e *Executor) runApplyConfig(ctx context.Context, req *pluginv1.StartOperat
 		// cause an obsolete render to overwrite a newer desired_config_hash as in_sync.
 		if err := e.report(ctx, &ProgressUpdate{
 			OperationID: req.GetOperationId(),
-			MachineID:   m.ID,
+			MachineID:   mID,
 			Status:      "RUNNING",
 			Step:        "apply_config",
-			Message:     fmt.Sprintf("applying config to %s (%s)", m.Name, m.ManagementAddress),
+			Message:     fmt.Sprintf("applying config to %s (%s)", initialMachine.Name, initialMachine.ManagementAddress),
 		}); err != nil {
 			return err
 		}
@@ -345,7 +437,7 @@ func (e *Executor) runApplyConfig(ctx context.Context, req *pluginv1.StartOperat
 		reportFail := func(cause error) error {
 			_ = e.report(ctx, &ProgressUpdate{
 				OperationID:  req.GetOperationId(),
-				MachineID:    m.ID,
+				MachineID:    mID,
 				Status:       "FAILED",
 				Step:         "apply_config",
 				ErrorMessage: cause.Error(),
@@ -353,29 +445,50 @@ func (e *Executor) runApplyConfig(ctx context.Context, req *pluginv1.StartOperat
 			return cause
 		}
 
-		// Re-read machine after acquiring ownership so rendering and cert minting use the
-		// freshest persisted labels, cluster membership, and management address.
-		m, err = e.store.GetMachine(ctx, mID)
+		// Re-read machine after acquiring ownership and revalidate ownership, generation, and
+		// cluster membership BEFORE rendering or minting credentials so concurrent deletion or
+		// reassignment cannot panic or render/push another cluster's configuration.
+		m, err := e.store.GetMachine(ctx, mID)
 		if err != nil {
 			return reportFail(err)
 		}
-		if strings.TrimSpace(m.ManagementAddress) == "" {
+		if err := e.validateMachineOwnershipAndCluster(ctx, req.GetOperationId(), req.GetClusterId(), req.GetDryRun(), m); err != nil {
+			return reportFail(err)
+		}
+		appliedAddr := strings.TrimSpace(m.ManagementAddress)
+		if appliedAddr == "" {
 			return reportFail(fmt.Errorf("machine %q has no management_address", m.Name))
 		}
-		res, err := e.engine.RenderMachineConfig(ctx, m.ID)
+		res, err := e.engine.RenderMachineConfig(ctx, mID)
 		if err != nil {
 			return reportFail(err)
+		}
+		if reqClusterID := strings.TrimSpace(req.GetClusterId()); reqClusterID != "" && res.ClusterID != "" && res.ClusterID != reqClusterID {
+			return reportFail(fmt.Errorf("rendered configuration for machine %q belongs to cluster %q, expected %q", m.Name, res.ClusterID, reqClusterID))
 		}
 
 		var tcYAML []byte
 		if !req.GetInsecureMaintenanceMode() && m.ClusterID != nil {
-			tcYAML, err = e.mintEphemeralTalosConfig(ctx, *m.ClusterID, m.ManagementAddress)
+			tcYAML, err = e.mintEphemeralTalosConfig(ctx, *m.ClusterID, appliedAddr)
 			if err != nil {
 				return reportFail(err)
 			}
 		}
 
-		outcome, err := e.nodeClient.ApplyConfiguration(ctx, m.ManagementAddress, res.YAML, ApplyOptions{
+		// Revalidate ownership, generation, cluster membership, and management endpoint right
+		// before pushing configuration over the wire.
+		preApplyMachine, err := e.store.GetMachine(ctx, mID)
+		if err != nil {
+			return reportFail(err)
+		}
+		if err := e.validateMachineOwnershipAndCluster(ctx, req.GetOperationId(), req.GetClusterId(), req.GetDryRun(), preApplyMachine); err != nil {
+			return reportFail(err)
+		}
+		if strings.TrimSpace(preApplyMachine.ManagementAddress) != appliedAddr {
+			return reportFail(fmt.Errorf("machine %q management_address changed before apply (%q -> %q)", preApplyMachine.Name, appliedAddr, preApplyMachine.ManagementAddress))
+		}
+
+		outcome, err := e.nodeClient.ApplyConfiguration(ctx, appliedAddr, res.YAML, ApplyOptions{
 			InsecureMaintenanceMode: req.GetInsecureMaintenanceMode(),
 			DryRun:                  req.GetDryRun(),
 			Mode:                    req.GetApplyMode(),
@@ -387,21 +500,36 @@ func (e *Executor) runApplyConfig(ctx context.Context, req *pluginv1.StartOperat
 		}
 
 		if !req.GetDryRun() {
-			// Re-verify rendered inputs did not change while ApplyConfiguration was in flight
-			// so an obsolete config cannot falsely overwrite a newer desired state as in_sync.
-			if latestRes, latestErr := e.engine.RenderMachineConfig(ctx, m.ID); latestErr == nil && latestRes.DesiredConfigHash != res.DesiredConfigHash {
-				return reportFail(fmt.Errorf("machine %q configuration changed during apply (applied %s, current desired %s)", m.Name, res.DesiredConfigHash, latestRes.DesiredConfigHash))
+			// Post-apply verification: verify machine ownership, generation, cluster membership,
+			// management endpoint, and rendered configuration all remain valid and unchanged
+			// before reporting SUCCEEDED.
+			latestMachine, latestMachineErr := e.store.GetMachine(ctx, mID)
+			if latestMachineErr != nil {
+				return reportFail(fmt.Errorf("verify post-apply machine %q: %w", mID, latestMachineErr))
+			}
+			if err := e.validateMachineOwnershipAndCluster(ctx, req.GetOperationId(), req.GetClusterId(), false, latestMachine); err != nil {
+				return reportFail(err)
+			}
+			if strings.TrimSpace(latestMachine.ManagementAddress) != appliedAddr {
+				return reportFail(fmt.Errorf("machine %q management_address changed during apply (applied to %q, current %q)", latestMachine.Name, appliedAddr, latestMachine.ManagementAddress))
+			}
+			latestRes, latestErr := e.engine.RenderMachineConfig(ctx, mID)
+			if latestErr != nil {
+				return reportFail(fmt.Errorf("verify post-apply configuration for machine %q: %w", latestMachine.Name, latestErr))
+			}
+			if latestRes.DesiredConfigHash != res.DesiredConfigHash {
+				return reportFail(fmt.Errorf("machine %q configuration changed during apply (applied %s, current desired %s)", latestMachine.Name, res.DesiredConfigHash, latestRes.DesiredConfigHash))
 			}
 			var clusterVer, k8sVer string
-			if m.ClusterID != nil {
-				if c, err := e.store.GetCluster(ctx, *m.ClusterID); err == nil {
+			if latestMachine.ClusterID != nil {
+				if c, err := e.store.GetCluster(ctx, *latestMachine.ClusterID); err == nil {
 					clusterVer = c.TalosVersion
 					k8sVer = c.KubernetesVersion
 				}
 			}
 			if err := e.report(ctx, &ProgressUpdate{
 				OperationID:          req.GetOperationId(),
-				MachineID:            m.ID,
+				MachineID:            mID,
 				Status:               "SUCCEEDED",
 				Step:                 "apply_config",
 				Message:              outcome.Message,
@@ -589,18 +717,51 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 		} else {
 			if err := e.report(ctx, &ProgressUpdate{
 				OperationID: req.GetOperationId(),
-				MachineID:   m.ID,
+				MachineID:   mID,
 				Status:      "RUNNING",
 				Step:        "reset_source",
 				Message:     fmt.Sprintf("resetting %s from source cluster %s", m.Name, sourceClusterID),
 			}); err != nil {
 				return err
 			}
-			tcYAML, err := e.mintEphemeralTalosConfig(ctx, sourceClusterID, m.ManagementAddress)
+			srcMachine, err := e.store.GetMachine(ctx, mID)
 			if err != nil {
 				_ = e.report(ctx, &ProgressUpdate{
 					OperationID:  req.GetOperationId(),
-					MachineID:    m.ID,
+					MachineID:    mID,
+					Status:       "FAILED",
+					Step:         "reset_source",
+					ErrorMessage: err.Error(),
+				})
+				return err
+			}
+			if err := e.validateMachineOwnershipAndCluster(ctx, req.GetOperationId(), sourceClusterID, false, srcMachine); err != nil {
+				_ = e.report(ctx, &ProgressUpdate{
+					OperationID:  req.GetOperationId(),
+					MachineID:    mID,
+					Status:       "FAILED",
+					Step:         "reset_source",
+					ErrorMessage: err.Error(),
+				})
+				return err
+			}
+			srcAddr := strings.TrimSpace(srcMachine.ManagementAddress)
+			if srcAddr == "" {
+				err := fmt.Errorf("machine %q has no management_address", srcMachine.Name)
+				_ = e.report(ctx, &ProgressUpdate{
+					OperationID:  req.GetOperationId(),
+					MachineID:    mID,
+					Status:       "FAILED",
+					Step:         "reset_source",
+					ErrorMessage: err.Error(),
+				})
+				return err
+			}
+			tcYAML, err := e.mintEphemeralTalosConfig(ctx, sourceClusterID, srcAddr)
+			if err != nil {
+				_ = e.report(ctx, &ProgressUpdate{
+					OperationID:  req.GetOperationId(),
+					MachineID:    mID,
 					Status:       "FAILED",
 					Step:         "reset_source",
 					ErrorMessage: err.Error(),
@@ -608,49 +769,90 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 				return fmt.Errorf("mint source cluster credentials for move: %w", err)
 			}
 			if sourceRole == "controlplane" {
-				if err := e.nodeClient.EtcdLeave(ctx, m.ManagementAddress, tcYAML); err != nil {
+				if err := e.nodeClient.EtcdLeave(ctx, srcAddr, tcYAML); err != nil {
 					_ = e.report(ctx, &ProgressUpdate{
 						OperationID:  req.GetOperationId(),
-						MachineID:    m.ID,
+						MachineID:    mID,
 						Status:       "FAILED",
 						Step:         "etcd_leave",
 						ErrorMessage: err.Error(),
 					})
-					return fmt.Errorf("source etcd leave failed for %s: %w", m.Name, err)
+					return fmt.Errorf("source etcd leave failed for %s: %w", srcMachine.Name, err)
 				}
 			}
-			if err := e.nodeClient.Reset(ctx, m.ManagementAddress, tcYAML, true); err != nil {
+			if err := e.nodeClient.Reset(ctx, srcAddr, tcYAML, true); err != nil {
 				_ = e.report(ctx, &ProgressUpdate{
 					OperationID:  req.GetOperationId(),
-					MachineID:    m.ID,
+					MachineID:    mID,
 					Status:       "FAILED",
 					Step:         "reset_source",
 					ErrorMessage: err.Error(),
 				})
-				return fmt.Errorf("source reset failed for %s: %w", m.Name, err)
+				return fmt.Errorf("source reset failed for %s: %w", srcMachine.Name, err)
 			}
 			// 2. Verify node rebooted into Talos Maintenance Mode via an unauthenticated
 			// maintenance API check (configured apid requires mTLS and rejects it) before
 			// committing destination cluster membership.
-			if err := e.nodeClient.WaitMaintenanceReady(ctx, m.ManagementAddress, 5*time.Minute); err != nil {
+			if err := e.nodeClient.WaitMaintenanceReady(ctx, srcAddr, 5*time.Minute); err != nil {
 				_ = e.report(ctx, &ProgressUpdate{
 					OperationID:  req.GetOperationId(),
-					MachineID:    m.ID,
+					MachineID:    mID,
 					Status:       "FAILED",
 					Step:         "wait_maintenance",
 					ErrorMessage: err.Error(),
 				})
-				return fmt.Errorf("node %s did not enter maintenance mode after reset: %w", m.Name, err)
+				return fmt.Errorf("node %s did not enter maintenance mode after reset: %w", srcMachine.Name, err)
 			}
 		}
 
-		// 3. Transition machine membership to destination cluster ONLY after source reset & maintenance readiness succeed.
+		// 3. Transition machine membership to destination cluster ONLY after source reset & maintenance readiness succeed,
+		// synchronizing the operation's expected generation and membership_committed flag in the same transaction.
+		committedClusterID := targetClusterID
 		if len(updatedLabels) > 0 || targetClusterID != "" {
 			if err := e.store.WithTx(ctx, func(tx store.Store) error {
-				cur, err := tx.GetMachine(ctx, m.ID)
+				cur, err := tx.GetMachine(ctx, mID)
 				if err != nil {
 					return err
 				}
+				txOp, opErr := tx.GetOperationForUpdate(ctx, req.GetOperationId())
+				if opErr != nil && !errors.Is(opErr, store.ErrNotFound) {
+					return opErr
+				}
+				opOwner := store.ApplyOwnerOperation(req.GetOperationId())
+				if cur.ApplyingOwner != "" && cur.ApplyingOwner != opOwner {
+					return fmt.Errorf("machine %q is actively owned by %s", cur.Name, cur.ApplyingOwner)
+				}
+				if txOp != nil {
+					if isTerminalOpStatus(txOp.Status) {
+						return fmt.Errorf("operation %s is already terminal (%s)", txOp.ID, txOp.Status)
+					}
+					if e.reporter != nil {
+						if cur.SyncStatus != "applying" || cur.ApplyingOwner != opOwner {
+							return fmt.Errorf("machine %q is no longer owned by operation %s (sync_status=%q owner=%q)", cur.Name, txOp.ID, cur.SyncStatus, cur.ApplyingOwner)
+						}
+						expectedGen := operationMachineGeneration(txOp, mID)
+						if cur.OperationGeneration != expectedGen {
+							return fmt.Errorf("machine %q generation %d does not match operation %s generation %d", cur.Name, cur.OperationGeneration, txOp.ID, expectedGen)
+						}
+					} else if expectedGen, hasGen := operationMachineGenerationLookup(txOp, mID); hasGen && cur.OperationGeneration != expectedGen {
+						return fmt.Errorf("machine %q generation %d does not match operation %s generation %d", cur.Name, cur.OperationGeneration, txOp.ID, expectedGen)
+					}
+				}
+				var txMoveMeta map[string]any
+				if txOp != nil {
+					if txOp.Progress == nil {
+						txOp.Progress = map[string]any{}
+					}
+					txMoveMeta, _ = txOp.Progress["move"].(map[string]any)
+					if committed, _ := txMoveMeta["membership_committed"].(bool); committed {
+						if cur.ClusterID != nil {
+							committedClusterID = *cur.ClusterID
+						}
+						return nil
+					}
+				}
+
+				prevGen := cur.OperationGeneration
 				if len(updatedLabels) > 0 {
 					if cur.ManualLabels == nil {
 						cur.ManualLabels = map[string]string{}
@@ -659,17 +861,51 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 					if err := tx.UpdateMachine(ctx, cur); err != nil {
 						return err
 					}
-					return inventory.ReconcileMachineMembership(ctx, tx, cur, forceMove)
+					if err := inventory.ReconcileMachineMembership(ctx, tx, cur, forceMove); err != nil {
+						return err
+					}
+					cur, err = tx.GetMachine(ctx, mID)
+					if err != nil {
+						return err
+					}
+					if cur.OperationGeneration == prevGen {
+						cur.OperationGeneration++
+						if err := tx.UpdateMachine(ctx, cur); err != nil {
+							return err
+						}
+					}
+				} else {
+					cur.ClusterID = &targetClusterID
+					if targetRole != "" {
+						cur.Role = targetRole
+					}
+					cur.OperationGeneration++
+					if err := tx.UpdateMachine(ctx, cur); err != nil {
+						return err
+					}
 				}
-				cur.ClusterID = &targetClusterID
-				if targetRole != "" {
-					cur.Role = targetRole
+				if cur.ClusterID != nil {
+					committedClusterID = *cur.ClusterID
 				}
-				return tx.UpdateMachine(ctx, cur)
+				if txOp != nil {
+					setOperationMachineGeneration(txOp, mID, cur.OperationGeneration)
+					if txMoveMeta == nil {
+						txMoveMeta = map[string]any{}
+					}
+					txMoveMeta["membership_committed"] = true
+					txOp.Progress["move"] = txMoveMeta
+					if txOp.ClusterID == "" && committedClusterID != "" {
+						txOp.ClusterID = committedClusterID
+					}
+					if err := tx.UpdateOperation(ctx, txOp); err != nil {
+						return err
+					}
+				}
+				return nil
 			}); err != nil {
 				_ = e.report(ctx, &ProgressUpdate{
 					OperationID:  req.GetOperationId(),
-					MachineID:    m.ID,
+					MachineID:    mID,
 					Status:       "FAILED",
 					Step:         "update_membership",
 					ErrorMessage: err.Error(),
@@ -679,29 +915,63 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 		}
 
 		// 4. Push destination cluster's Stage-2 config outbound in maintenance mode.
-		res, err := e.engine.RenderMachineConfig(ctx, m.ID)
-		if err != nil {
-			return err
+		reportDestFail := func(cause error) error {
+			_ = e.report(ctx, &ProgressUpdate{
+				OperationID:  req.GetOperationId(),
+				MachineID:    mID,
+				Status:       "FAILED",
+				Step:         "apply_destination",
+				ErrorMessage: cause.Error(),
+			})
+			return cause
 		}
-		if _, err := e.nodeClient.ApplyConfiguration(ctx, m.ManagementAddress, res.YAML, ApplyOptions{
+		destMachine, err := e.store.GetMachine(ctx, mID)
+		if err != nil {
+			return reportDestFail(err)
+		}
+		if err := e.validateMachineOwnershipAndCluster(ctx, req.GetOperationId(), committedClusterID, false, destMachine); err != nil {
+			return reportDestFail(err)
+		}
+		destAddr := strings.TrimSpace(destMachine.ManagementAddress)
+		if destAddr == "" {
+			return reportDestFail(fmt.Errorf("machine %q has no management_address", destMachine.Name))
+		}
+		res, err := e.engine.RenderMachineConfig(ctx, mID)
+		if err != nil {
+			return reportDestFail(err)
+		}
+		if committedClusterID != "" && res.ClusterID != "" && res.ClusterID != committedClusterID {
+			return reportDestFail(fmt.Errorf("rendered destination configuration for machine %q belongs to cluster %q, expected %q", destMachine.Name, res.ClusterID, committedClusterID))
+		}
+		if _, err := e.nodeClient.ApplyConfiguration(ctx, destAddr, res.YAML, ApplyOptions{
 			InsecureMaintenanceMode: true,
 			Mode:                    "AUTO",
 		}); err != nil {
-			_ = e.report(ctx, &ProgressUpdate{
-				OperationID:  req.GetOperationId(),
-				MachineID:    m.ID,
-				Status:       "FAILED",
-				Step:         "apply_destination",
-				ErrorMessage: err.Error(),
-			})
-			return err
+			return reportDestFail(err)
+		}
+		latestMachine, err := e.store.GetMachine(ctx, mID)
+		if err != nil {
+			return reportDestFail(fmt.Errorf("verify post-move machine %q: %w", mID, err))
+		}
+		if err := e.validateMachineOwnershipAndCluster(ctx, req.GetOperationId(), committedClusterID, false, latestMachine); err != nil {
+			return reportDestFail(err)
+		}
+		if strings.TrimSpace(latestMachine.ManagementAddress) != destAddr {
+			return reportDestFail(fmt.Errorf("machine %q management_address changed during move apply (applied to %q, current %q)", latestMachine.Name, destAddr, latestMachine.ManagementAddress))
+		}
+		latestRes, latestErr := e.engine.RenderMachineConfig(ctx, mID)
+		if latestErr != nil {
+			return reportDestFail(fmt.Errorf("verify post-move configuration for machine %q: %w", latestMachine.Name, latestErr))
+		}
+		if latestRes.DesiredConfigHash != res.DesiredConfigHash {
+			return reportDestFail(fmt.Errorf("machine %q configuration changed during move apply (applied %s, current desired %s)", latestMachine.Name, res.DesiredConfigHash, latestRes.DesiredConfigHash))
 		}
 		if err := e.report(ctx, &ProgressUpdate{
 			OperationID:       req.GetOperationId(),
-			MachineID:         m.ID,
+			MachineID:         mID,
 			Status:            "SUCCEEDED",
 			Step:              "move_machine",
-			Message:           "moved " + m.Name + " in place via Talos Reset + ApplyConfiguration",
+			Message:           "moved " + latestMachine.Name + " in place via Talos Reset + ApplyConfiguration",
 			AppliedConfigHash: res.DesiredConfigHash,
 		}); err != nil {
 			return err

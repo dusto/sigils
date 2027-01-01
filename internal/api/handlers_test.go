@@ -3944,3 +3944,430 @@ func TestLocalExecutorAcquiresOwnershipBeforeRenderingAndRejectsMidApplyDrift(t 
 		}
 	})
 }
+
+type countingApplyNodeClient struct {
+	recordingNodeClient
+	applyCalls atomic.Int32
+	resetCalls atomic.Int32
+}
+
+func (c *countingApplyNodeClient) ApplyConfiguration(context.Context, string, []byte, local.ApplyOptions) (*local.ApplyOutcome, error) {
+	c.applyCalls.Add(1)
+	return &local.ApplyOutcome{Message: "ok"}, nil
+}
+
+func (c *countingApplyNodeClient) Reset(context.Context, string, []byte, bool) error {
+	c.resetCalls.Add(1)
+	return nil
+}
+
+func TestLocalExecutorSafetyAcrossDeletionLabelMoveReassignmentPatchAndEndpointDrift(t *testing.T) {
+	ctx := context.Background()
+
+	waitOpTerminal := func(t *testing.T, ops sigilsv1connect.OperationsServiceClient, opID string) *sigilsv1.Operation {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, err := ops.GetOperation(ctx, connect.NewRequest(&sigilsv1.GetOperationRequest{Id: opID}))
+			if err != nil {
+				t.Fatalf("GetOperation(%s): %v", opID, err)
+			}
+			st := resp.Msg.GetOperation().GetStatus()
+			if st == "SUCCEEDED" || st == "FAILED" || st == "CANCELLED" {
+				return resp.Msg.GetOperation()
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for operation %s to reach terminal state", opID)
+		return nil
+	}
+
+	reportTo := func(svcs *api.Services) local.ProgressReporter {
+		return func(rCtx context.Context, ev *local.ProgressUpdate) error {
+			_, err := svcs.Operations.ReportOperationProgress(rCtx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+				OperationId:          ev.OperationID,
+				MachineId:            ev.MachineID,
+				Status:               ev.Status,
+				Step:                 ev.Step,
+				Message:              ev.Message,
+				AppliedConfigHash:    ev.AppliedConfigHash,
+				ObservedTalosVersion: ev.ObservedTalosVersion,
+				ObservedK8SVersion:   ev.ObservedK8sVersion,
+				ObservedSchematicId:  ev.ObservedSchematicID,
+				ErrorMessage:         ev.ErrorMessage,
+			}))
+			return err
+		}
+	}
+
+	t.Run("machine deletion right after RUNNING fails cleanly without panicking", func(t *testing.T) {
+		st, km, srv, svcs := newTestControlPlane(t, nil)
+		talosEng := talos.NewEngine(st, km)
+		nodeClient := &countingApplyNodeClient{}
+
+		clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+		machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+		ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+		cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "del-after-running",
+			Endpoint:          "https://del-after-running.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"env": "del"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster: %v", err)
+		}
+		mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+			Name:              "del-w1",
+			ManagementAddress: "10.14.0.1",
+			ManualLabels:      map[string]string{"env": "del"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+		mID := mResp.Msg.GetMachine().GetId()
+
+		var deleted sync.Once
+		baseReport := reportTo(svcs)
+		localExec := local.NewExecutor(st, km, nil, talosEng, nodeClient, func(rCtx context.Context, ev *local.ProgressUpdate) error {
+			err := baseReport(rCtx, ev)
+			if err == nil && ev.MachineID == mID && ev.Status == "RUNNING" {
+				deleted.Do(func() {
+					if _, dErr := machines.DeleteMachine(rCtx, connect.NewRequest(&sigilsv1.DeleteMachineRequest{Id: mID})); dErr != nil {
+						t.Errorf("DeleteMachine: %v", dErr)
+					}
+				})
+			}
+			return err
+		})
+		svcs.Operations.SetExecutor(localExec)
+
+		opResp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+			ClusterId: cResp.Msg.GetCluster().GetId(),
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ReconcileCluster: %v", err)
+		}
+		op := waitOpTerminal(t, ops, opResp.Msg.GetOperation().GetId())
+		if op.GetStatus() != "FAILED" {
+			t.Fatalf("operation status after deletion = %q, want FAILED", op.GetStatus())
+		}
+		if got := nodeClient.applyCalls.Load(); got != 0 {
+			t.Fatalf("ApplyConfiguration called %d times for deleted machine, want 0", got)
+		}
+	})
+
+	t.Run("label-based local MoveMachine succeeds and synchronizes operation generation", func(t *testing.T) {
+		st, km, srv, svcs := newTestControlPlane(t, nil)
+		talosEng := talos.NewEngine(st, km)
+		nodeClient := &countingApplyNodeClient{}
+		localExec := local.NewExecutor(st, km, nil, talosEng, nodeClient, reportTo(svcs))
+		svcs.Operations.SetExecutor(localExec)
+
+		clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+		machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+		ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+		srcResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "move-src",
+			Endpoint:          "https://move-src.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"cluster": "src"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster src: %v", err)
+		}
+		dstResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "move-dst",
+			Endpoint:          "https://move-dst.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"cluster": "dst"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster dst: %v", err)
+		}
+		dstID := dstResp.Msg.GetCluster().GetId()
+		_ = srcResp
+
+		mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+			Name:              "move-label-w1",
+			ManagementAddress: "10.14.1.1",
+			ManualLabels:      map[string]string{"cluster": "src"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+		mID := mResp.Msg.GetMachine().GetId()
+
+		moveResp, err := ops.MoveMachine(ctx, connect.NewRequest(&sigilsv1.MoveMachineRequest{
+			MachineId:           mID,
+			UpdatedManualLabels: map[string]string{"cluster": "dst"},
+		}))
+		if err != nil {
+			t.Fatalf("MoveMachine: %v", err)
+		}
+		op := waitOpTerminal(t, ops, moveResp.Msg.GetOperation().GetId())
+		if op.GetStatus() != "SUCCEEDED" {
+			t.Fatalf("label-based local MoveMachine status = %q (err=%q), want SUCCEEDED", op.GetStatus(), op.GetErrorMessage())
+		}
+		if gotReset, gotApply := nodeClient.resetCalls.Load(), nodeClient.applyCalls.Load(); gotReset != 1 || gotApply != 1 {
+			t.Fatalf("expected 1 reset + 1 destination apply, got reset=%d apply=%d", gotReset, gotApply)
+		}
+		wantDestRes, err := talosEng.RenderMachineConfig(ctx, mID)
+		if err != nil {
+			t.Fatalf("RenderMachineConfig dst: %v", err)
+		}
+		after, err := st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if after.ClusterID == nil || *after.ClusterID != dstID {
+			t.Fatalf("machine cluster = %v, want %q", after.ClusterID, dstID)
+		}
+		if after.SyncStatus != "in_sync" || after.ApplyingOwner != "" || after.AppliedConfigHash != wantDestRes.DesiredConfigHash || after.DesiredConfigHash != wantDestRes.DesiredConfigHash {
+			t.Fatalf("moved machine state unexpected: sync=%q owner=%q applied=%q desired=%q want=%q",
+				after.SyncStatus, after.ApplyingOwner, after.AppliedConfigHash, after.DesiredConfigHash, wantDestRes.DesiredConfigHash)
+		}
+	})
+
+	t.Run("reassignment right after RUNNING aborts before ApplyConfiguration", func(t *testing.T) {
+		st, km, srv, svcs := newTestControlPlane(t, nil)
+		talosEng := talos.NewEngine(st, km)
+		nodeClient := &countingApplyNodeClient{}
+
+		clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+		machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+		ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+		srcResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "reassign-src",
+			Endpoint:          "https://reassign-src.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"pool": "src"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster src: %v", err)
+		}
+		dstResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "reassign-dst",
+			Endpoint:          "https://reassign-dst.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"pool": "dst"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster dst: %v", err)
+		}
+		srcID := srcResp.Msg.GetCluster().GetId()
+		dstID := dstResp.Msg.GetCluster().GetId()
+
+		mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+			Name:              "reassign-w1",
+			ManagementAddress: "10.14.2.1",
+			ManualLabels:      map[string]string{"pool": "src"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+		mID := mResp.Msg.GetMachine().GetId()
+
+		var reassigned sync.Once
+		baseReport := reportTo(svcs)
+		localExec := local.NewExecutor(st, km, nil, talosEng, nodeClient, func(rCtx context.Context, ev *local.ProgressUpdate) error {
+			err := baseReport(rCtx, ev)
+			if err == nil && ev.MachineID == mID && ev.Status == "RUNNING" {
+				reassigned.Do(func() {
+					if _, lErr := machines.SetMachineLabels(rCtx, connect.NewRequest(&sigilsv1.SetMachineLabelsRequest{
+						MachineId:    mID,
+						ManualLabels: map[string]string{"pool": "dst"},
+					})); lErr != nil {
+						t.Errorf("SetMachineLabels dst: %v", lErr)
+					}
+				})
+			}
+			return err
+		})
+		svcs.Operations.SetExecutor(localExec)
+
+		opResp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+			ClusterId: srcID,
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ReconcileCluster src: %v", err)
+		}
+		op := waitOpTerminal(t, ops, opResp.Msg.GetOperation().GetId())
+		if op.GetStatus() != "FAILED" {
+			t.Fatalf("source reconciliation status after reassignment = %q, want FAILED", op.GetStatus())
+		}
+		if got := nodeClient.applyCalls.Load(); got != 0 {
+			t.Fatalf("source reconciliation called ApplyConfiguration %d times after reassignment, want 0", got)
+		}
+		after, err := st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if after.ClusterID == nil || *after.ClusterID != dstID {
+			t.Fatalf("machine cluster = %v, want %q", after.ClusterID, dstID)
+		}
+		if after.SyncStatus == "in_sync" {
+			t.Fatalf("reassigned destination machine must not be marked in_sync by stale source reconciliation")
+		}
+	})
+
+	t.Run("invalid patch introduced during apply fails post-apply verification", func(t *testing.T) {
+		st, km, srv, svcs := newTestControlPlane(t, nil)
+		talosEng := talos.NewEngine(st, km)
+		barrier := &barrierApplyNodeClient{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		localExec := local.NewExecutor(st, km, nil, talosEng, barrier, reportTo(svcs))
+		svcs.Operations.SetExecutor(localExec)
+
+		clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+		machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+		patches := sigilsv1connect.NewPatchServiceClient(srv.Client(), srv.URL)
+		ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+		cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "bad-patch-during-apply",
+			Endpoint:          "https://bad-patch-during-apply.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"env": "badpatch"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster: %v", err)
+		}
+		cID := cResp.Msg.GetCluster().GetId()
+		mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+			Name:              "bp-w1",
+			ProviderType:      "container",
+			ManagementAddress: "10.14.3.1",
+			ManualLabels:      map[string]string{"env": "badpatch"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+		mID := mResp.Msg.GetMachine().GetId()
+
+		opResp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+			ClusterId: cID,
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ReconcileCluster: %v", err)
+		}
+		<-barrier.entered
+
+		// Bind a container-invalid patch while ApplyConfiguration is in flight so post-apply
+		// RenderMachineConfig fails validation.
+		pResp, err := patches.CreatePatch(ctx, connect.NewRequest(&sigilsv1.CreatePatchRequest{
+			Name:       "invalid-container-dns-forward",
+			Format:     "strategic",
+			RenderMode: "static",
+			Stage:      "all",
+			Content:    "machine:\n  features:\n    hostDNS:\n      enabled: true\n      forwardKubeDNSToHost: false\n",
+		}))
+		if err != nil {
+			t.Fatalf("CreatePatch: %v", err)
+		}
+		if _, err := patches.CreatePatchBinding(ctx, connect.NewRequest(&sigilsv1.CreatePatchBindingRequest{
+			PatchId:    pResp.Msg.GetPatch().GetId(),
+			ScopeKind:  "cluster",
+			ClusterId:  cID,
+			TargetRole: "all",
+			Priority:   10,
+		})); err != nil {
+			t.Fatalf("CreatePatchBinding: %v", err)
+		}
+
+		close(barrier.release)
+		op := waitOpTerminal(t, ops, opResp.Msg.GetOperation().GetId())
+		if op.GetStatus() != "FAILED" {
+			t.Fatalf("operation status after invalid mid-apply patch = %q, want FAILED", op.GetStatus())
+		}
+		after, err := st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if after.SyncStatus == "in_sync" || after.ApplyingOwner != "" {
+			t.Fatalf("invalid post-apply render must not mark machine in_sync or leave owner: sync=%q owner=%q", after.SyncStatus, after.ApplyingOwner)
+		}
+	})
+
+	t.Run("management_address drift during apply fails post-apply verification", func(t *testing.T) {
+		st, km, srv, svcs := newTestControlPlane(t, nil)
+		talosEng := talos.NewEngine(st, km)
+		barrier := &barrierApplyNodeClient{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		localExec := local.NewExecutor(st, km, nil, talosEng, barrier, reportTo(svcs))
+		svcs.Operations.SetExecutor(localExec)
+
+		clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+		machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+		ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+		cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "addr-drift-apply",
+			Endpoint:          "https://addr-drift-apply.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"env": "addrdrift"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster: %v", err)
+		}
+		mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+			Name:              "ad-w1",
+			ManagementAddress: "10.14.4.1",
+			ManualLabels:      map[string]string{"env": "addrdrift"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+		mID := mResp.Msg.GetMachine().GetId()
+
+		opResp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+			ClusterId: cResp.Msg.GetCluster().GetId(),
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ReconcileCluster: %v", err)
+		}
+		<-barrier.entered
+
+		// Change management_address WHILE ApplyConfiguration(10.14.4.1) is in flight.
+		if _, err := machines.UpdateMachine(ctx, connect.NewRequest(&sigilsv1.UpdateMachineRequest{
+			Id:                mID,
+			ManagementAddress: "10.14.4.99",
+		})); err != nil {
+			t.Fatalf("UpdateMachine management_address: %v", err)
+		}
+
+		close(barrier.release)
+		op := waitOpTerminal(t, ops, opResp.Msg.GetOperation().GetId())
+		if op.GetStatus() != "FAILED" {
+			t.Fatalf("operation status after management_address drift = %q, want FAILED", op.GetStatus())
+		}
+		after, err := st.GetMachine(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		if after.ManagementAddress != "10.14.4.99" {
+			t.Fatalf("management_address = %q, want 10.14.4.99", after.ManagementAddress)
+		}
+		if after.SyncStatus == "in_sync" || after.ApplyingOwner != "" {
+			t.Fatalf("new management endpoint must not be marked in_sync or left owned: sync=%q owner=%q", after.SyncStatus, after.ApplyingOwner)
+		}
+	})
+}

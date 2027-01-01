@@ -281,3 +281,226 @@ func TestBootHTTPDoesNotRollbackGenerationOrEraseActiveOwnership(t *testing.T) {
 			after.SyncStatus, after.ApplyingOwner, after.OperationGeneration)
 	}
 }
+
+type hookAfterGetMachineStore struct {
+	store.Store
+	targetID string
+	afterGet func(ctx context.Context, call int)
+	mu       sync.Mutex
+	calls    int
+}
+
+func (s *hookAfterGetMachineStore) GetMachine(ctx context.Context, id string) (*store.Machine, error) {
+	m, err := s.Store.GetMachine(ctx, id)
+	if err == nil && id == s.targetID && s.afterGet != nil {
+		s.mu.Lock()
+		s.calls++
+		call := s.calls
+		s.mu.Unlock()
+		s.afterGet(ctx, call)
+	}
+	return m, err
+}
+
+func TestBootHTTPRerendersOrAbortsOnConcurrentMembershipChange(t *testing.T) {
+	ctx := context.Background()
+
+	seedTwoClusters := func(t *testing.T) (*sqlite.Store, sigilscrypto.KeyManager, *store.Cluster, *store.Cluster, *store.Machine) {
+		t.Helper()
+		rawSt, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "boothttp-reassign.db"))
+		if err != nil {
+			t.Fatalf("sqlite.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = rawSt.Close() })
+		km, err := sigilscrypto.NewEphemeralKeyManager()
+		if err != nil {
+			t.Fatalf("NewEphemeralKeyManager: %v", err)
+		}
+		mkCluster := func(name string) *store.Cluster {
+			b, bErr := talos.GenerateSecretsBundle("v1.14.9")
+			if bErr != nil {
+				t.Fatalf("GenerateSecretsBundle: %v", bErr)
+			}
+			enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, b)
+			c := &store.Cluster{
+				Name:              name,
+				Endpoint:          "https://" + name + ".k8s.internal:6443",
+				TalosVersion:      "v1.14.9",
+				KubernetesVersion: "v1.33.0",
+				SecretsBundleEnc:  enc,
+				SecretsNonce:      nonce,
+				SecretsKeyID:      keyID,
+			}
+			if err := rawSt.CreateCluster(ctx, c); err != nil {
+				t.Fatalf("CreateCluster %s: %v", name, err)
+			}
+			return c
+		}
+		cA := mkCluster("cluster-a")
+		cB := mkCluster("cluster-b")
+		m := &store.Machine{
+			Name:              "boot-move-01",
+			ClusterID:         &cA.ID,
+			Role:              "worker",
+			ProvisioningState: "enriched",
+			SyncStatus:        "pending_bootstrap",
+			Identifiers:       []store.MachineIdentifier{{Kind: "mac", Value: "aa:bb:cc:dd:ee:77"}},
+		}
+		if err := rawSt.CreateMachine(ctx, m); err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+		return rawSt, km, cA, cB, m
+	}
+
+	t.Run("rerenders destination cluster config instead of serving obsolete source YAML", func(t *testing.T) {
+		rawSt, km, cA, cB, m := seedTwoClusters(t)
+		plainEng := talos.NewEngine(rawSt, km)
+		resA, err := plainEng.RenderMachineConfig(ctx, m.ID)
+		if err != nil {
+			t.Fatalf("RenderMachineConfig cluster-a: %v", err)
+		}
+
+		hookedSt := &hookAfterGetMachineStore{
+			Store:    rawSt,
+			targetID: m.ID,
+			afterGet: func(hookCtx context.Context, call int) {
+				if call != 1 {
+					return
+				}
+				// Reassign machine from cluster-a to cluster-b AFTER RenderMachineConfig read cluster-a
+				// so the first render produces cluster-a YAML and the confirm tx detects the reassignment.
+				cur, gErr := rawSt.GetMachine(hookCtx, m.ID)
+				if gErr != nil {
+					t.Errorf("hook GetMachine: %v", gErr)
+					return
+				}
+				cur.ClusterID = &cB.ID
+				cur.OperationGeneration++
+				if uErr := rawSt.UpdateMachine(hookCtx, cur); uErr != nil {
+					t.Errorf("hook UpdateMachine: %v", uErr)
+				}
+			},
+		}
+		h, err := NewHandler(hookedSt, talos.NewEngine(hookedSt, km), Options{
+			Enabled:       true,
+			CIDRAllowlist: []string{"10.0.0.0/8"},
+		})
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/machineconfig?mac=aa:bb:cc:dd:ee:77", nil)
+		req.RemoteAddr = "10.0.0.5:12345"
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+
+		resB, err := plainEng.RenderMachineConfig(ctx, m.ID)
+		if err != nil {
+			t.Fatalf("RenderMachineConfig cluster-b: %v", err)
+		}
+		if resA.DesiredConfigHash == resB.DesiredConfigHash {
+			t.Fatalf("expected distinct hashes for cluster-a and cluster-b")
+		}
+		gotHash := rec.Header().Get("X-Sigils-Config-Hash")
+		if gotHash != resB.DesiredConfigHash {
+			t.Fatalf("X-Sigils-Config-Hash = %q, want cluster-b hash %q (cluster-a was %q)", gotHash, resB.DesiredConfigHash, resA.DesiredConfigHash)
+		}
+		if strings.Contains(rec.Body.String(), cA.Endpoint) || !strings.Contains(rec.Body.String(), cB.Endpoint) {
+			t.Fatalf("expected response YAML for %s, not %s", cB.Endpoint, cA.Endpoint)
+		}
+		after, err := rawSt.GetMachine(ctx, m.ID)
+		if err != nil {
+			t.Fatalf("GetMachine after: %v", err)
+		}
+		if after.SyncStatus != "bootstrap_applied" || after.DesiredConfigHash != resB.DesiredConfigHash {
+			t.Fatalf("machine after = (sync=%q desired=%q), want (bootstrap_applied, %q)", after.SyncStatus, after.DesiredConfigHash, resB.DesiredConfigHash)
+		}
+	})
+
+	t.Run("aborts with 503 when machine is unassigned mid-render", func(t *testing.T) {
+		rawSt, km, cA, _, m := seedTwoClusters(t)
+		hookedSt := &hookAfterGetMachineStore{
+			Store:    rawSt,
+			targetID: m.ID,
+			afterGet: func(hookCtx context.Context, call int) {
+				if call != 1 {
+					return
+				}
+				cur, gErr := rawSt.GetMachine(hookCtx, m.ID)
+				if gErr != nil {
+					t.Errorf("hook GetMachine: %v", gErr)
+					return
+				}
+				cur.ClusterID = nil
+				cur.Role = ""
+				cur.OperationGeneration++
+				if uErr := rawSt.UpdateMachine(hookCtx, cur); uErr != nil {
+					t.Errorf("hook UpdateMachine: %v", uErr)
+				}
+			},
+		}
+		h, err := NewHandler(hookedSt, talos.NewEngine(hookedSt, km), Options{
+			Enabled:       true,
+			CIDRAllowlist: []string{"10.0.0.0/8"},
+		})
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/machineconfig?mac=aa:bb:cc:dd:ee:77", nil)
+		req.RemoteAddr = "10.0.0.5:12345"
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), cA.Endpoint) {
+			t.Fatalf("boothttp leaked obsolete cluster-a YAML on 503")
+		}
+	})
+
+	t.Run("aborts with 503 when membership keeps changing across all retry attempts", func(t *testing.T) {
+		rawSt, km, cA, cB, m := seedTwoClusters(t)
+		hookedSt := &hookAfterGetMachineStore{
+			Store:    rawSt,
+			targetID: m.ID,
+			afterGet: func(hookCtx context.Context, call int) {
+				cur, gErr := rawSt.GetMachine(hookCtx, m.ID)
+				if gErr != nil {
+					t.Errorf("hook GetMachine: %v", gErr)
+					return
+				}
+				if call%2 == 1 {
+					cur.ClusterID = &cB.ID
+				} else {
+					cur.ClusterID = &cA.ID
+				}
+				cur.OperationGeneration++
+				if uErr := rawSt.UpdateMachine(hookCtx, cur); uErr != nil {
+					t.Errorf("hook UpdateMachine: %v", uErr)
+				}
+			},
+		}
+		h, err := NewHandler(hookedSt, talos.NewEngine(hookedSt, km), Options{
+			Enabled:       true,
+			CIDRAllowlist: []string{"10.0.0.0/8"},
+		})
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/machineconfig?mac=aa:bb:cc:dd:ee:77", nil)
+		req.RemoteAddr = "10.0.0.5:12345"
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Retry-After") != "1" {
+			t.Fatalf("Retry-After = %q, want 1", rec.Header().Get("Retry-After"))
+		}
+	})
+}

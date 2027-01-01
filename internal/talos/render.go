@@ -49,6 +49,8 @@ type ProvenanceEntry struct {
 type RenderResult struct {
 	YAML              []byte
 	DesiredConfigHash string
+	ClusterID         string
+	Role              string
 	EffectiveLabels   map[string]string
 	K8sLabels         map[string]string
 	SchematicID       string
@@ -559,6 +561,8 @@ func (e *Engine) render(ctx context.Context, cluster *store.Cluster, m *store.Ma
 	return &RenderResult{
 		YAML:              yamlBytes,
 		DesiredConfigHash: sigilscrypto.SHA384Hex(yamlBytes),
+		ClusterID:         cluster.ID,
+		Role:              m.Role,
 		EffectiveLabels:   effectiveLabels,
 		K8sLabels:         k8sLabels,
 		SchematicID:       resolvedSchematic.SchematicID,
