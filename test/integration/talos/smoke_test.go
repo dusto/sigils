@@ -24,6 +24,7 @@ import (
 	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/plugin"
 	"github.com/dusto/sigils/internal/store"
+	"github.com/dusto/sigils/internal/versions"
 )
 
 // TestSingleNodeMaintenanceBootstrapAndDay2 is Suite 1: one fresh Talos container booted into
@@ -65,8 +66,6 @@ func TestSingleNodeMaintenanceBootstrapAndDay2(t *testing.T) {
 	createReq := &sigilsv1.CreateClusterRequest{
 		Name:                 "it-smoke-" + env.RunID,
 		Endpoint:             ClusterEndpoint(cp),
-		TalosVersion:         "v1.14.9",
-		KubernetesVersion:    "v" + talosconstants.DefaultKubernetesVersion,
 		ControlplaneSelector: map[string]string{"it-cluster": "smoke", "it-role": "cp"},
 		AutoHostnameConfig:   true,
 		K8SLabelSync:         &sigilsv1.K8SLabelSyncConfig{Enabled: true},
@@ -79,7 +78,11 @@ func TestSingleNodeMaintenanceBootstrapAndDay2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
-	clusterID := cResp.Msg.GetCluster().GetId()
+	cluster := cResp.Msg.GetCluster()
+	if cluster.GetTalosVersion() != versions.SDKVersion() || cluster.GetKubernetesVersion() != "v"+talosconstants.DefaultKubernetesVersion {
+		t.Fatalf("unexpected seeded versions: Talos %s Kubernetes %s", cluster.GetTalosVersion(), cluster.GetKubernetesVersion())
+	}
+	clusterID := cluster.GetId()
 
 	// 4. Register + enrich the machine.
 	uResp, err := sig.Machines.UpsertMachine(ctx, connect.NewRequest(&sigilsv1.UpsertMachineRequest{
@@ -144,6 +147,9 @@ func TestSingleNodeMaintenanceBootstrapAndDay2(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.LogStats(ctx, "node-ready")
+	if got := nodes[0].KubeletVersion; got != cluster.GetKubernetesVersion() {
+		t.Fatalf("kubelet version = %q, want default %q", got, cluster.GetKubernetesVersion())
+	}
 	if nodes[0].Name != cp.Name {
 		t.Fatalf("kubernetes node name = %q, want %q from auto HostnameConfig (%s)", nodes[0].Name, cp.Name, cp.FQDN)
 	}
@@ -185,8 +191,8 @@ func TestSingleNodeMaintenanceBootstrapAndDay2(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Version: %v", err)
 		}
-		if got := ver.GetMessages()[0].GetVersion().GetTag(); got != "v1.14.9" {
-			t.Fatalf("talos version = %q, want v1.14.9", got)
+		if got := ver.GetMessages()[0].GetVersion().GetTag(); got != cluster.GetTalosVersion() {
+			t.Fatalf("talos version = %q, want %q", got, cluster.GetTalosVersion())
 		}
 		svcs, err := cli.ServiceList(ctx)
 		if err != nil {

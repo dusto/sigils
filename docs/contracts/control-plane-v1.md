@@ -45,6 +45,7 @@
 ### `ClusterService`
 - `CreateCluster`, `ImportCluster`, `GetCluster`, `ListClusters`, `UpdateCluster`, `DeleteCluster` (clusters may define `kubeconfig_auth` options — OIDC / `exec` plugin command, args, env, scopes, server URL override, and default namespace — overriding server-level defaults)
 - `CreateCluster` / `ImportCluster`: omitted `talos_version` / `kubernetes_version` resolve from the global default (or the newest known release compatible with the one given); the resulting pair, and any pair produced by `UpdateCluster`, must pass the SDK compatibility check before anything is persisted. Versions are stored as `vMAJOR.MINOR.PATCH` (`S-0014 R1`, `S-0014 R3`, `S-0014 R4`)
+- `UpdateCluster` enforces upgrade paths for version edits when machines are assigned, including edits to both components in one request (`S-0014 R2`).
 - `ListClusterMachines`, `PreviewSelectorMatches`
 - Selector changes re-evaluate affected machines transactionally and fail with `CodeFailedPrecondition` on overlap or unforced locked/IaC eviction (`S-0005 R2`, `S-0005 R3`)
 
@@ -57,6 +58,7 @@
 - `CreateSchematicRule`, `ListSchematicRules`, `UpdateSchematicRule`, `DeleteSchematicRule`, `ResolveMachineSchematic`
 
 ### `ConfigService`
+- Rendering a cluster above the SDK ceiling fails with `CodeFailedPrecondition`, including after a state import (`S-0014 R3`).
 - `RenderBootstrapConfig`: Stage-1 render from cluster + role + coarse topology/labels (excludes `post_enrich` patches — `S-0006 R3`)
 - `RenderMachineConfig`: Stage-2 full 7-stage multi-doc YAML + SHA-384/512 `desired_config_hash` + effective labels + K8s labels + resolved schematic + applied patch provenance trace + warnings (`S-0006 R1`, `S-0006 R4`)
 - `DiffMachineConfig`: diff between desired and last applied/observed configuration
@@ -73,6 +75,7 @@
 - `ListAuditEvents` (`S-0009 R3`)
 
 ### `StateService` *(Day-0 State Migration & DR — `S-0001 R4`, `S-0007 R3`)*
+- Snapshots carry manually added releases and any pinned default. Import reports conflicting pins and rechecks the imported default against the target SDK (`S-0014 R4`).
 - `ExportState`: versioned, SHA-384/512 checksummed logical snapshot of clusters (+ envelope-encrypted `secrets.Bundle`), topology, machines, pools, patches, bindings, rules, schematics, and policies; supports optional ML-DSA-87 signature (`S-0002 R2`, `S-0002 R3`)
 - `ImportState`: transactional import re-encrypting every `secrets.Bundle` under the target server's `KeyManager`, with `dry_run` conflict report (`S-0007 R3`)
 - `RotateMasterKey`: zero-downtime re-wrapping of stored cluster DEKs (`S-0002 R2`)

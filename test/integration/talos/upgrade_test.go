@@ -61,7 +61,6 @@ func TestKubernetesUpgradeLive(t *testing.T) {
 	cResp, err := sig.Clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
 		Name:                 "it-k8s-upgrade-" + env.RunID,
 		Endpoint:             ClusterEndpoint(cp),
-		TalosVersion:         "v1.14.9",
 		KubernetesVersion:    from,
 		ControlplaneSelector: map[string]string{"it-cluster": "upgrade"},
 		AutoHostnameConfig:   true,
@@ -106,10 +105,21 @@ func TestKubernetesUpgradeLive(t *testing.T) {
 		t.Fatalf("control plane not discoverable for upgrade-k8s: %v", err)
 	}
 
+	check, err := sig.Versions.CheckVersions(ctx, connect.NewRequest(&sigilsv1.CheckVersionsRequest{
+		CurrentTalosVersion:      cResp.Msg.GetCluster().GetTalosVersion(),
+		CurrentKubernetesVersion: from,
+		KubernetesVersion:        strings.TrimPrefix(to, "v"),
+	}))
+	if err != nil {
+		t.Fatalf("CheckVersions: %v", err)
+	}
+	if results := check.Msg.GetResults(); !check.Msg.GetOk() || len(results) != 1 || results[0].GetCheck() != "k8s_upgrade" || !results[0].GetOk() {
+		t.Fatalf("expected a successful Kubernetes upgrade check, got %v", check.Msg)
+	}
 	start := time.Now()
 	uResp, err := sig.Operations.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{
 		ClusterId:        clusterID,
-		TargetK8SVersion: to,
+		TargetK8SVersion: strings.TrimPrefix(to, "v"),
 	}))
 	if err != nil {
 		t.Fatalf("UpgradeKubernetes: %v", err)
@@ -128,7 +138,7 @@ func TestKubernetesUpgradeLive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCluster: %v", err)
 	}
-	if got := strings.TrimPrefix(gc.Msg.GetCluster().GetKubernetesVersion(), "v"); got != strings.TrimPrefix(to, "v") {
+	if got := gc.Msg.GetCluster().GetKubernetesVersion(); got != to {
 		t.Fatalf("cluster.kubernetes_version = %q after upgrade, want %s", got, to)
 	}
 	// Sigils' re-rendered config (new version) converges with the upgraded node without a reboot.

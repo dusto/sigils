@@ -90,7 +90,8 @@ versions:
 ```
 
 Changes to `versions:` need a restart (hot-reload validates them and logs a warning). Upstream requests
-use TLS 1.3 with hybrid PQC key exchange (`S-0002 R1`); plain `http` is accepted only for loopback hosts.
+use TLS 1.3 with hybrid PQC key exchange (`S-0002 R1`). Plain HTTP requires `--bootstrap` and the
+literal address `127.0.0.1`. Registry pagination must stay on the same origin.
 
 ```sh
 sigils versions sync --dry-run   # what would be added
@@ -98,8 +99,11 @@ sigils versions sync             # run now (admin; audited)
 sigils versions sync status      # last run per source, last success, next scheduled run
 ```
 
-- Only one replica runs each sync (PostgreSQL advisory lock). The others record
-  `result="skipped_locked"` and re-read the stored results.
+- Only one replica runs each scheduled sync. Others record `skipped_locked` while the PostgreSQL
+  advisory lock is held or `skipped_recent` if the sync already ran in this interval. Manual
+  syncs still take the lock and can run between scheduled attempts.
+- Allow for an extra PostgreSQL session per concurrent sync attempt. The lock session stays
+  outside the connection pool so readiness probes can run even with a pool size of one.
 - Sync failures never affect `/readyz` (`S-0013 R1`); they show up only in metrics and `sync status`.
 - In `latest` mode the default moves forward automatically after a sync. The change is audited with
   principal `system:version-sync` (`S-0009 R3`). A pinned default never moves.
@@ -137,7 +141,7 @@ contract. Labels are low-cardinality; version strings appear only on the two `_i
 | `sigils_version_default_invalid` | gauge (0/1) | — |
 | `sigils_version_default_changes_total` | counter | `mode`, `cause` (`sync`, `api`, `seed`) |
 | `sigils_version_sync_enabled` | gauge (0/1) | — |
-| `sigils_version_sync_runs_total` | counter | `source`, `trigger` (`schedule`, `manual`), `result` (`success`, `partial`, `failed`, `skipped_locked`) |
+| `sigils_version_sync_runs_total` | counter | `source`, `trigger` (`schedule`, `manual`), `result` (`success`, `partial`, `failed`, `skipped_locked`, `skipped_recent`) |
 | `sigils_version_sync_duration_seconds` | histogram | `source` |
 | `sigils_version_sync_last_success_timestamp_seconds` | gauge | `source` |
 | `sigils_version_sync_last_attempt_timestamp_seconds` | gauge | `source` |

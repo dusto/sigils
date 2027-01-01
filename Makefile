@@ -10,7 +10,7 @@ LDFLAGS := -s -w \
 	-X 'github.com/dusto/sigils/internal/version.GIT_BUILD=$(GIT_BUILD)'
 
 .PHONY: build build-linux build-darwin generate test check build-docker test-integration-smoke test-integration-multi test-integration-ha \
-	test-integration-scenarios test-integration-k8s-upgrade test-integration-bench
+	test-integration-scenarios test-integration-versions test-integration-k8s-upgrade test-integration-bench
 
 build: build-linux
 
@@ -46,6 +46,10 @@ test-integration-ha:
 # Topology/pool/label precedence, multi-cluster isolation + state migration, USERDATA + Boot HTTP.
 test-integration-scenarios:
 	$(INTEGRATION_GO_TEST) -run 'TestTopologyPatchMatrix|TestMultiClusterIsolation|TestStagedUserData' ./test/integration/talos/
+
+# Version policy, restore, and mirror sync through the control plane.
+test-integration-versions:
+	$(INTEGRATION_GO_TEST) -run '^TestVersionMatrix' ./test/integration/talos/
 
 # Opt-in live UpgradeKubernetes (pulls two Kubernetes releases; bridge network mode only).
 test-integration-k8s-upgrade:

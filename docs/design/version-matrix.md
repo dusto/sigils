@@ -82,13 +82,17 @@ them so operators can check which extensions and overlays a target release offer
   per source are kept.
 - Trigger: periodic `versions.sync_interval` (default `6h`; `0` disables; disabled by default in `--bootstrap`),
   plus manual `SyncVersions(dry_run)`. Config changes need a restart.
-- Leadership: `Store.TryVersionSyncLock` uses `pg_try_advisory_lock` on a dedicated connection for PostgreSQL
-  (same pattern as `S-0013 R4`) and an in-process mutex on SQLite. A replica that cannot take the lock records
+- `Store.TryVersionSyncLock` uses `pg_try_advisory_lock` on a dedicated PostgreSQL session outside the
+  pool so readiness and inventory queries can still use the pool (`S-0013 R1`, `S-0013 R4`).
+  SQLite uses an in-process mutex. A replica that cannot take the lock records
   `result="skipped_locked"` in metrics only.
-- A replica that loses the lock re-reads the latest persisted runs so its timestamp gauges match
+- Under the lock, the scheduler checks the last scheduled attempt for the first primary source.
+  A recent attempt produces `skipped_recent` even if that replica has already released the lock.
+  Manual sync bypasses the interval check. The scheduler adds up to 10% positive jitter.
+- A replica that skips the sync re-reads the latest persisted runs so its timestamp gauges match
   the leader's; alerts still aggregate with `max()` across replicas.
 - Outbound HTTPS uses `crypto.NewClientTLSConfig` (TLS 1.3, hybrid PQC preferred, strict with
-  `--tls-pqc-only`) per `S-0002 R1`; plain `http` is accepted only for loopback hosts. `versions.ca_file`
+  `--tls-pqc-only`) per `S-0002 R1`. Plain HTTP requires `--bootstrap` and `127.0.0.1`. `versions.ca_file`
   replaces the system roots for a private mirror.
 - Default changes caused by sync are audited with principal `system:version-sync` (`S-0009 R3`).
 - Sync never affects `/readyz` (`S-0013 R1`).

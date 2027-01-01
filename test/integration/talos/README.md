@@ -13,18 +13,25 @@ make test-integration-smoke      # 1 control plane: Maintenance Mode -> enrich -
 make test-integration-multi      # 1 CP + 2 workers: webhook -> static enricher chain, selectors, ReconcileCluster
 make test-integration-ha         # 3 CP + 1 worker: multi + etcd quorum guard (pause / unpause / EtcdLeave)
 make test-integration-scenarios  # topology/pool/label precedence, multi-cluster isolation + state migrate, USERDATA + Boot HTTP
+make test-integration-versions   # version policy, migration, local mirror and upgrade checks
 make test-integration-k8s-upgrade  # opt-in live UpgradeKubernetes (v1.37.0 -> v1.37.1 by default; bridge mode)
 make test-integration-bench      # smoke + multi + HA + scenarios, recording SIGILS_IT_BENCH results
 ```
 
 | Test | Nodes | Covers |
 |------|-------|--------|
-| `TestSingleNodeMaintenanceBootstrapAndDay2` | 1 CP | Maintenance Mode, enrich + CEL, apply, bootstrap, minted credentials + RBAC, Day-2 `auto_no_reboot`, CLI |
+| `TestSingleNodeMaintenanceBootstrapAndDay2` | 1 CP | SDK defaults verified against live Talos and kubelet, Maintenance Mode, enrich + CEL, apply, bootstrap, minted credentials + RBAC, Day-2 `auto_no_reboot`, CLI |
 | `TestMultiNodeEnrichmentChainAndReconcile` | `CP_COUNT` + `WORKER_COUNT` | webhook → static enricher chain, selectors, `ReconcileCluster` + `WatchOperation`, etcd quorum guard (≥ 3 CP) |
 | `TestTopologyPatchMatrixAndLabelPrecedence` | 1 CP + 2 W | `site / cab-pair / cabinet`, `include_descendants`, templates, Stage 4 < 6a < 6b, 5-tier labels, secondary links |
-| `TestMultiClusterIsolationAndStateMigration` | 2 × 1 CP | isolated bundles, Stage 5 selector scoping, overlap rejection, `state migrate` with zero drift |
+| `TestMultiClusterIsolationAndStateMigration` | 2 × 1 CP | isolated bundles, Stage 5 selector scoping, overlap rejection, manual release and pin migration with zero drift |
 | `TestStagedUserDataAndBootHTTPProvisioning` | 1 CP + 2 W | Stage-1 `USERDATA` + `auto_post_bootstrap`, Boot HTTP `503 Retry-After` → `200` |
-| `TestKubernetesUpgradeLive` (opt-in) | 1 CP | `UpgradeKubernetes` end to end, convergence without reboot |
+| `TestKubernetesUpgradeLive` (opt-in) | 1 CP | `CheckVersions`, bare target normalized by `UpgradeKubernetes`, convergence without reboot |
+| `TestVersionMatrix*` | 0 | Authenticated control plane, stale pins, SDK ceiling on restore, minor skips, mirror sync, rate limiting and staggered PostgreSQL replicas |
+
+The version tests use an in-process control plane and a loopback HTTPS mirror with a temporary CA.
+They run without a Talos container or access to public release sources.
+For the two-replica case, set `SIGILS_IT_STORE=postgres` and `SIGILS_TEST_POSTGRES_DSN` to a dedicated
+test database. The harness truncates its tables, including version history and defaults.
 
 `SIGILS_IT_CP_COUNT` / `SIGILS_IT_WORKER_COUNT` resize `TestMultiNode*` directly (HA checks run whenever there are
 at least 3 control planes).

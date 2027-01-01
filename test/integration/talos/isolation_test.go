@@ -182,6 +182,22 @@ func TestMultiClusterIsolationAndStateMigration(t *testing.T) {
 		t.Logf("cluster a credentials against b-cp-1: %v", err)
 	})
 
+	// Migrate a manual release and a pin distinct from both running clusters. The
+	// target must adopt the pin without changing either existing cluster's render.
+	const pin = "v1.14.7"
+	added, err := sig.Versions.AddRelease(ctx, connect.NewRequest(&sigilsv1.AddReleaseRequest{
+		Kind: sigilsv1.ReleaseKind_RELEASE_KIND_TALOS, Version: pin,
+	}))
+	if err != nil || !added.Msg.GetAdded() {
+		t.Fatalf("add manual release %s: %v (err %v)", pin, added, err)
+	}
+	const pinned = sigilsv1.VersionDefaultMode_VERSION_DEFAULT_MODE_PINNED
+	if _, err := sig.Versions.SetDefaultVersions(ctx, connect.NewRequest(&sigilsv1.SetDefaultVersionsRequest{
+		Mode: pinned, TalosVersion: pin, KubernetesVersion: "v" + talosconstants.DefaultKubernetesVersion,
+	})); err != nil {
+		t.Fatalf("pin versions: %v", err)
+	}
+
 	// Live state migration to a second server with a different KeyManager and store.
 	targetStore, targetDSN := "sqlite", ""
 	if cfg.Store == "sqlite" && cfg.PostgresDSN != "" {
@@ -200,6 +216,17 @@ func TestMultiClusterIsolationAndStateMigration(t *testing.T) {
 	}
 	t.Logf("migrated to %s: clusters=%d machines=%d topology=%d patches=%d", targetStore,
 		res.GetClustersImported(), res.GetMachinesImported(), res.GetTopologyNodesImported(), res.GetPatchesImported())
+	release, err := target.Versions.GetTalosRelease(ctx, connect.NewRequest(&sigilsv1.GetTalosReleaseRequest{Version: pin}))
+	if err != nil || release.Msg.GetRelease().GetSource() != "manual" {
+		t.Fatalf("migrated manual release: %v (err %v)", release, err)
+	}
+	policy, err := target.Versions.GetDefaultVersions(ctx, connect.NewRequest(&sigilsv1.GetDefaultVersionsRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := policy.Msg.GetDefaults(); !d.GetValid() || d.GetMode() != pinned || d.GetTalosVersion() != pin || d.GetKubernetesVersion() != "v"+talosconstants.DefaultKubernetesVersion {
+		t.Fatalf("migrated default = %v", d)
+	}
 
 	for key, n := range map[string]*Node{"a": aNode, "b": bNode} {
 		// Re-encrypted bundle on the target still authenticates to the live node.
