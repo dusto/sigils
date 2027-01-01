@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"connectrpc.com/connect"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/siderolabs/talos/pkg/machinery/constants"
@@ -150,6 +151,7 @@ func TestResolveClusterVersions(t *testing.T) {
 		want     Pair
 		wantErr  versions.Reason
 		errMsg   string
+		wantCode connect.Code
 	}{
 		{name: "both given and normalized", releases: synced, talos: "1.14.2", k8s: "1.36.2", want: Pair{"v1.14.2", "v1.36.2"}},
 		{name: "both empty uses latest default", releases: synced, want: Pair{"v1.14.9", "v1.37.1"}},
@@ -162,6 +164,7 @@ func TestResolveClusterVersions(t *testing.T) {
 			name: "both empty with stale pin fails", releases: synced,
 			defaults: &store.VersionDefaults{Mode: store.VersionDefaultModePinned, TalosVersion: "v1.13.5", KubernetesVersion: "v1.37.1"},
 			wantErr:  versions.ReasonK8sOutOfRange, errMsg: "default version pair (pinned mode) is not usable",
+			wantCode: connect.CodeFailedPrecondition, // server policy, not caller input
 		},
 		{name: "only talos picks newest compatible k8s", releases: synced, talos: "v1.13.5", want: Pair{"v1.13.5", "v1.36.2"}},
 		{name: "only k8s picks newest talos supporting it", releases: synced, k8s: "v1.37.1", want: Pair{"v1.14.9", "v1.37.1"}},
@@ -212,6 +215,10 @@ func TestResolveClusterVersions(t *testing.T) {
 			got, err := New(s, versions.NewChecker(vm), nil).ResolveClusterVersions(ctx, tt.talos, tt.k8s)
 			if tt.wantErr != "" {
 				wantReason(t, err, tt.wantErr, tt.errMsg)
+				var ce *versions.CheckError
+				if errors.As(err, &ce) && tt.wantCode != 0 && ce.Code() != tt.wantCode {
+					t.Errorf("code = %v, want %v", ce.Code(), tt.wantCode)
+				}
 				if n := testutil.CollectAndCount(reg, "sigils_version_check_rejections_total"); n != 1 {
 					t.Errorf("rejection series = %d, want 1", n)
 				}
@@ -224,6 +231,30 @@ func TestResolveClusterVersions(t *testing.T) {
 				t.Fatalf("pair = %+v, want %+v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestResolveClusterVersionsRaisesDefaultInvalid(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	seedReleases(t, s, talosRel("v1.13.5", "sync"), k8sRel("v1.37.1", "sync"))
+	m := NewMetrics(prometheus.NewRegistry())
+	c := New(s, versions.NewChecker(nil), m)
+	if _, err := c.Refresh(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	// The pin goes stale after startup (e.g. written by another replica); the next
+	// defaulted create must fail and flip the gauge on this replica too.
+	if err := s.SetVersionDefaults(ctx, &store.VersionDefaults{
+		Mode: store.VersionDefaultModePinned, TalosVersion: "v1.13.5", KubernetesVersion: "v1.37.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ResolveClusterVersions(ctx, "", ""); err == nil {
+		t.Fatal("ResolveClusterVersions with a stale pin succeeded")
+	}
+	if got := testutil.ToFloat64(m.defaultInvalid); got != 1 {
+		t.Errorf("default_invalid = %v, want 1", got)
 	}
 }
 

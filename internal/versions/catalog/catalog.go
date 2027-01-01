@@ -200,7 +200,13 @@ func (c *Catalog) Refresh(ctx context.Context, cause string) (*ResolvedDefaults,
 	if err != nil {
 		return nil, err
 	}
-	c.publish(res, cause, false)
+	// ImportState can be rolled back by the outer audit transaction.
+	if !store.RegisterTxHooks(ctx, func() error {
+		c.publish(res, cause, false)
+		return nil
+	}, nil) {
+		c.publish(res, cause, false)
+	}
 	return res, nil
 }
 
@@ -304,14 +310,14 @@ func (c *Catalog) ResolveClusterVersions(ctx context.Context, talos, k8s string)
 
 	switch {
 	case pair.Talos == "" && pair.Kubernetes == "":
-		res, err := c.ResolveDefault(ctx)
+		res, err := c.Refresh(ctx, "")
 		if err != nil {
 			return Pair{}, err
 		}
 		if res.Err != nil {
 			var ce *versions.CheckError
 			if errors.As(res.Err, &ce) {
-				return Pair{}, &versions.CheckError{Check: ce.Check, Reason: ce.Reason,
+				return Pair{}, &versions.CheckError{Check: ce.Check, Reason: ce.Reason, InvalidDefault: true,
 					Message: fmt.Sprintf("default version pair (%s mode) is not usable", res.Stored.Mode), Err: res.Err}
 			}
 			return Pair{}, res.Err
