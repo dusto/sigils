@@ -547,15 +547,20 @@ func (h *OperationsHandler) ReconcileCluster(ctx context.Context, req *connect.R
 		return nil, toConnectErr(err)
 	}
 	ids := make([]string, 0, len(ms))
+	baselineHashes := make(map[string]any, len(ms))
 	for _, m := range ms {
 		ids = append(ids, m.ID)
+		baselineHashes[m.ID] = m.DesiredConfigHash
 	}
+	progress := initOpProgress(ids, req.Msg.GetDryRun())
+	progress["baseline_desired_hashes"] = baselineHashes
 	op := &store.Operation{
 		Kind:       "APPLY_CONFIG",
 		ClusterID:  req.Msg.GetClusterId(),
 		MachineIDs: ids,
 		ApplyMode:  req.Msg.GetApplyMode(),
 		Status:     "PENDING",
+		Progress:   progress,
 	}
 	op, err = h.dispatch(ctx, op, &pluginv1.StartOperationRequest{
 		Kind:       "APPLY_CONFIG",
@@ -720,6 +725,7 @@ func (h *OperationsHandler) MoveMachine(ctx context.Context, req *connect.Reques
 
 	progress := initOpProgress([]string{m.ID}, false)
 	progress["move"] = moveMeta
+	progress["baseline_desired_hashes"] = map[string]any{m.ID: m.DesiredConfigHash}
 
 	op := &store.Operation{
 		Kind:       "MOVE_MACHINE",
@@ -965,25 +971,16 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 			return nil
 		}
 
-		if req.Msg.GetErrorMessage() != "" {
-			op.ErrorMessage = req.Msg.GetErrorMessage()
-		}
-
 		if machineID != "" {
-			op.Progress[machineID] = map[string]any{
-				"status":  reportedStatus,
-				"step":    req.Msg.GetStep(),
-				"message": req.Msg.GetMessage(),
-			}
 			states := machineStatesMap(op)
-			if reportedStatus != "" {
-				states[machineID] = reportedStatus
+			prevMachineState, _ := states[machineID].(string)
+			if isTerminalStatus(prevMachineState) {
+				if reportedStatus != "" && reportedStatus != prevMachineState {
+					return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %s in operation %s is already terminal (%s)", machineID, op.ID, prevMachineState))
+				}
+				idempotentNoop = true
+				return nil
 			}
-			op.Progress["machine_states"] = states
-
-			// Compute aggregate parent operation status from all tracked machines instead of
-			// letting a single machine's completion mark a multi-machine operation SUCCEEDED.
-			op.Status = computeAggregateOpStatus(op.MachineIDs, states, op.Status)
 
 			// Never persist applied state or observed versions on dry runs.
 			if !dryRun {
@@ -999,21 +996,30 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 					return mErr
 				}
 				if mErr == nil {
-					if req.Msg.GetAppliedConfigHash() != "" {
-						m.AppliedConfigHash = req.Msg.GetAppliedConfigHash()
-					}
-					if req.Msg.GetObservedTalosVersion() != "" {
-						m.ObservedTalosVersion = req.Msg.GetObservedTalosVersion()
-					}
-					if req.Msg.GetObservedK8SVersion() != "" {
-						m.ObservedK8sVersion = req.Msg.GetObservedK8SVersion()
-					}
-					if req.Msg.GetObservedSchematicId() != "" {
-						m.ObservedSchematicID = req.Msg.GetObservedSchematicId()
-					}
 					opOwner := store.ApplyOwnerOperation(op.ID)
 					otherOwnerActive := m.SyncStatus == "applying" && m.ApplyingOwner != "" && m.ApplyingOwner != opOwner
+					appliedHash := req.Msg.GetAppliedConfigHash()
+					if otherOwnerActive && (reportedStatus == "SUCCEEDED" || appliedHash != "") {
+						return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %s is actively owned by %s", machineID, m.ApplyingOwner))
+					}
+					if reportedStatus == "SUCCEEDED" && appliedHash != "" && m.DesiredConfigHash != "" && m.DesiredConfigHash != appliedHash {
+						if baseline, ok := baselineDesiredHash(op, machineID); ok && m.DesiredConfigHash != baseline {
+							return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("stale progress report for machine %s: applied_config_hash %q does not match newer desired_config_hash %q", machineID, appliedHash, m.DesiredConfigHash))
+						}
+					}
 					if !otherOwnerActive {
+						if appliedHash != "" {
+							m.AppliedConfigHash = appliedHash
+						}
+						if req.Msg.GetObservedTalosVersion() != "" {
+							m.ObservedTalosVersion = req.Msg.GetObservedTalosVersion()
+						}
+						if req.Msg.GetObservedK8SVersion() != "" {
+							m.ObservedK8sVersion = req.Msg.GetObservedK8SVersion()
+						}
+						if req.Msg.GetObservedSchematicId() != "" {
+							m.ObservedSchematicID = req.Msg.GetObservedSchematicId()
+						}
 						switch reportedStatus {
 						case "SUCCEEDED":
 							m.SyncStatus = "in_sync"
@@ -1021,8 +1027,8 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 							// The executor rendered and applied this hash from current state, so it is
 							// the desired hash; otherwise in_sync would pair with a stale desired hash
 							// (e.g. after label edits) until the next reconcile sweep.
-							if h := req.Msg.GetAppliedConfigHash(); h != "" {
-								m.DesiredConfigHash = h
+							if appliedHash != "" {
+								m.DesiredConfigHash = appliedHash
 							}
 						case "FAILED":
 							m.SyncStatus = "apply_failed"
@@ -1035,26 +1041,51 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 						case "RUNNING":
 							if m.SyncStatus != "applying" {
 								recordPreviousSyncStatus(op, machineID, m.SyncStatus)
+								if op.DesiredConfigHash == "" {
+									setBaselineDesiredHash(op, machineID, m.DesiredConfigHash)
+								}
 							}
 							m.SyncStatus = "applying"
 							m.ApplyingOwner = opOwner
 						}
-					}
-					if err := tx.UpdateMachine(ctx, m); err != nil {
-						return err
+						if err := tx.UpdateMachine(ctx, m); err != nil {
+							return err
+						}
 					}
 				}
 			}
-		} else if reportedStatus != "" {
-			// Operation-level status transition: never overwrite a failed/cancelled machine
-			// with SUCCEEDED, and for multi-machine ops that track per-machine states, do not
-			// promote to SUCCEEDED while any machine is still incomplete unless it is a
-			// cluster-level operation (e.g. UPGRADE_KUBERNETES) with no per-machine reports.
-			states := machineStatesMap(op)
-			if reportedStatus == "SUCCEEDED" && hasIncompleteTrackedMachines(op, states) {
-				op.Status = computeAggregateOpStatus(op.MachineIDs, states, op.Status)
-			} else {
-				op.Status = reportedStatus
+
+			if req.Msg.GetErrorMessage() != "" {
+				op.ErrorMessage = req.Msg.GetErrorMessage()
+			}
+			op.Progress[machineID] = map[string]any{
+				"status":  reportedStatus,
+				"step":    req.Msg.GetStep(),
+				"message": req.Msg.GetMessage(),
+			}
+			if reportedStatus != "" {
+				states[machineID] = reportedStatus
+			}
+			op.Progress["machine_states"] = states
+
+			// Compute aggregate parent operation status from all tracked machines instead of
+			// letting a single machine's completion mark a multi-machine operation SUCCEEDED.
+			op.Status = computeAggregateOpStatus(op.MachineIDs, states, op.Status)
+		} else {
+			if req.Msg.GetErrorMessage() != "" {
+				op.ErrorMessage = req.Msg.GetErrorMessage()
+			}
+			if reportedStatus != "" {
+				// Operation-level status transition: never overwrite a failed/cancelled machine
+				// with SUCCEEDED, and for multi-machine ops that track per-machine states, do not
+				// promote to SUCCEEDED while any machine is still incomplete unless it is a
+				// cluster-level operation (e.g. UPGRADE_KUBERNETES) with no per-machine reports.
+				states := machineStatesMap(op)
+				if reportedStatus == "SUCCEEDED" && hasIncompleteTrackedMachines(op, states) {
+					op.Status = computeAggregateOpStatus(op.MachineIDs, states, op.Status)
+				} else {
+					op.Status = reportedStatus
+				}
 			}
 		}
 
@@ -1558,6 +1589,43 @@ func (h *OperationsHandler) WatchOperation(ctx context.Context, req *connect.Req
 			}
 		}
 	}
+}
+
+func setBaselineDesiredHash(op *store.Operation, machineID, desiredHash string) {
+	if op == nil || machineID == "" {
+		return
+	}
+	if op.Progress == nil {
+		op.Progress = map[string]any{}
+	}
+	m, ok := op.Progress["baseline_desired_hashes"].(map[string]any)
+	if !ok || m == nil {
+		m = map[string]any{}
+		op.Progress["baseline_desired_hashes"] = m
+	}
+	m[machineID] = desiredHash
+}
+
+func baselineDesiredHash(op *store.Operation, machineID string) (string, bool) {
+	if op == nil || machineID == "" {
+		return "", false
+	}
+	if op.DesiredConfigHash != "" {
+		return op.DesiredConfigHash, true
+	}
+	if op.Progress == nil {
+		return "", false
+	}
+	m, ok := op.Progress["baseline_desired_hashes"].(map[string]any)
+	if !ok || m == nil {
+		return "", false
+	}
+	raw, exists := m[machineID]
+	if !exists {
+		return "", false
+	}
+	s, _ := raw.(string)
+	return s, true
 }
 
 func setPreviousSyncStatus(op *store.Operation, machineID, prevStatus string) {

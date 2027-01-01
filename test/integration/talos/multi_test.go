@@ -291,7 +291,7 @@ func TestMultiNodeEnrichmentChainAndReconcile(t *testing.T) {
 	waitEtcdVoters(ctx, t, adminTC, cp1, cps, 10*time.Minute)
 	waitQuorumVerdict(ctx, t, "full strength", 5*time.Minute, func() error {
 		return nc.VerifyEtcdQuorumForDisruption(ctx, cp1.MgmtAddr, adminTC, cpAddrs)
-	}, true)
+	}, "")
 
 	victim := cps[len(cps)-1]
 	if err := env.RT.Pause(ctx, victim.Container); err != nil {
@@ -306,7 +306,7 @@ func TestMultiNodeEnrichmentChainAndReconcile(t *testing.T) {
 	if len(cps) == 3 {
 		waitQuorumVerdict(ctx, t, victim.Name+" paused", 2*time.Minute, func() error {
 			return nc.VerifyEtcdQuorumForDisruption(ctx, cp1.MgmtAddr, adminTC, cpAddrs)
-		}, false)
+		}, "insufficient etcd quorum margin")
 	}
 	if _, err := kube.ListNodes(ctx); err != nil {
 		t.Fatalf("kube-apiserver unavailable with one of %d control planes paused: %v", len(cps), err)
@@ -317,7 +317,7 @@ func TestMultiNodeEnrichmentChainAndReconcile(t *testing.T) {
 	paused = false
 	waitQuorumVerdict(ctx, t, victim.Name+" resumed", 5*time.Minute, func() error {
 		return nc.VerifyEtcdQuorumForDisruption(ctx, cp1.MgmtAddr, adminTC, cpAddrs)
-	}, true)
+	}, "")
 
 	if err := nc.EtcdLeave(ctx, victim.MgmtAddr, adminTC); err != nil {
 		t.Fatalf("EtcdLeave %s: %v", victim.Name, err)
@@ -333,7 +333,7 @@ func TestMultiNodeEnrichmentChainAndReconcile(t *testing.T) {
 			t.Fatalf("2-voter disruption check = %v, want insufficient etcd quorum margin", err)
 		}
 	} else {
-		waitQuorumVerdict(ctx, t, "after EtcdLeave", 2*time.Minute, verify, true)
+		waitQuorumVerdict(ctx, t, "after EtcdLeave", 2*time.Minute, verify, "")
 	}
 	env.LogStats(ctx, "done")
 }
@@ -397,15 +397,20 @@ func waitEtcdVoters(ctx context.Context, t testing.TB, tc []byte, via *Node, wan
 	t.Fatalf("etcd members never became exactly %v voters: %s", sortedKeys(wantNames), last)
 }
 
-// waitQuorumVerdict polls check until it passes (wantOK) or rejects (!wantOK).
-func waitQuorumVerdict(ctx context.Context, t testing.TB, phase string, timeout time.Duration, check func() error, wantOK bool) {
+// waitQuorumVerdict polls check until it passes (wantErrSub == "") or returns an error
+// containing wantErrSub so unrelated timeouts or connection errors never satisfy a negative check.
+func waitQuorumVerdict(ctx context.Context, t testing.TB, phase string, timeout time.Duration, check func() error, wantErrSub string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	var err error
 	for {
 		err = check()
-		if (err == nil) == wantOK {
-			t.Logf("etcd disruption guard (%s): ok=%v %v", phase, err == nil, err)
+		if wantErrSub == "" && err == nil {
+			t.Logf("etcd disruption guard (%s): ok=true", phase)
+			return
+		}
+		if wantErrSub != "" && err != nil && strings.Contains(err.Error(), wantErrSub) {
+			t.Logf("etcd disruption guard (%s): rejected as expected: %v", phase, err)
 			return
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
@@ -413,7 +418,10 @@ func waitQuorumVerdict(ctx context.Context, t testing.TB, phase string, timeout 
 		}
 		time.Sleep(3 * time.Second)
 	}
-	t.Fatalf("etcd disruption guard (%s): got err=%v, want ok=%v", phase, err, wantOK)
+	if wantErrSub == "" {
+		t.Fatalf("etcd disruption guard (%s): got err=%v, want nil", phase, err)
+	}
+	t.Fatalf("etcd disruption guard (%s): got err=%v, want error containing %q", phase, err, wantErrSub)
 }
 
 func sameKeys(a, b map[string]bool) bool {
