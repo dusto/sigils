@@ -69,7 +69,7 @@ func NewEngine(s store.Store, km sigilscrypto.KeyManager) *Engine {
 }
 
 // RenderBootstrapConfig executes Stage-1 rendering (excluding post_enrich patches) (S-0006 R3).
-func (e *Engine) RenderBootstrapConfig(ctx context.Context, clusterID, role string, coarseLabels map[string]string, topologyNodeID string) (*RenderResult, error) {
+func (e *Engine) RenderBootstrapConfig(ctx context.Context, clusterID, role string, coarseLabels map[string]string, topologyNodeID, providerType string) (*RenderResult, error) {
 	cluster, err := e.store.GetCluster(ctx, clusterID)
 	if err != nil {
 		return nil, err
@@ -77,6 +77,7 @@ func (e *Engine) RenderBootstrapConfig(ctx context.Context, clusterID, role stri
 	synthetic := &store.Machine{
 		Name:         "bootstrap-" + role,
 		Role:         role,
+		ProviderType: providerType,
 		ClusterID:    &cluster.ID,
 		ManualLabels: coarseLabels,
 		Facts:        map[string]any{},
@@ -541,7 +542,7 @@ func (e *Engine) render(ctx context.Context, cluster *store.Cluster, m *store.Ma
 	// Validate rendered configuration with Talos machinery validator (S-0006 R2).
 	valWarnings, err := finalCfg.ValidateAsClient(runtimeModeForProvider(m.ProviderType))
 	if err != nil {
-		return nil, fmt.Errorf("validate rendered talos config: %w", err)
+		return nil, fmt.Errorf("%w: validate rendered talos config: %w", store.ErrInvalidArgument, err)
 	}
 	warnings = append(warnings, valWarnings...)
 

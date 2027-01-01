@@ -669,6 +669,7 @@ func (h *ConfigHandler) RenderBootstrapConfig(ctx context.Context, req *connect.
 	clusterID := req.Msg.GetClusterId()
 	role := req.Msg.GetRole()
 	topologyNodeID := req.Msg.GetTopologyNodeId()
+	providerType := ""
 
 	var targetMachine *store.Machine
 	if req.Msg.GetMachineId() != "" {
@@ -677,6 +678,7 @@ func (h *ConfigHandler) RenderBootstrapConfig(ctx context.Context, req *connect.
 			return nil, toConnectErr(err)
 		}
 		targetMachine = m
+		providerType = m.ProviderType
 		if m.ClusterID != nil && *m.ClusterID != "" {
 			if clusterID == "" {
 				clusterID = *m.ClusterID
@@ -704,7 +706,7 @@ func (h *ConfigHandler) RenderBootstrapConfig(ctx context.Context, req *connect.
 		}
 	}
 
-	res, err := h.engine.RenderBootstrapConfig(ctx, clusterID, role, req.Msg.GetCoarseLabels(), topologyNodeID)
+	res, err := h.engine.RenderBootstrapConfig(ctx, clusterID, role, req.Msg.GetCoarseLabels(), topologyNodeID, providerType)
 	if err != nil {
 		return nil, toConnectErr(err)
 	}
@@ -714,8 +716,8 @@ func (h *ConfigHandler) RenderBootstrapConfig(ctx context.Context, req *connect.
 	}
 	// Only transition pending_bootstrap -> bootstrap_applied when the caller explicitly
 	// confirms bootstrap config application (mark_bootstrap_applied=true), revalidating
-	// cluster and role inside the transaction so concurrent reassignment cannot confirm
-	// a mismatched config.
+	// cluster, role, and provider_type inside the transaction so concurrent reassignment
+	// cannot confirm a mismatched config.
 	if req.Msg.GetMarkBootstrapApplied() && targetMachine != nil {
 		if err := h.store.WithTx(ctx, func(tx store.Store) error {
 			cur, gErr := tx.GetMachine(ctx, targetMachine.ID)
@@ -733,6 +735,9 @@ func (h *ConfigHandler) RenderBootstrapConfig(ctx context.Context, req *connect.
 			}
 			if cur.Role != role {
 				return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("machine %q role changed concurrently to %q, which does not match rendered bootstrap role %q", cur.Name, cur.Role, role))
+			}
+			if !strings.EqualFold(strings.TrimSpace(cur.ProviderType), strings.TrimSpace(providerType)) {
+				return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("machine %q provider_type changed concurrently to %q, which does not match rendered provider_type %q", cur.Name, cur.ProviderType, providerType))
 			}
 			if cur.SyncStatus == "" || cur.SyncStatus == "pending_bootstrap" {
 				cur.SyncStatus = "bootstrap_applied"

@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	sigilscrypto "github.com/dusto/sigils/internal/crypto"
 )
 
 // KubeClient is a deliberately tiny Kubernetes REST client built from a Sigils-minted kubeconfig.
@@ -75,9 +77,10 @@ func NewKubeClient(kubeconfigYAML []byte) (*KubeClient, error) {
 		http: &http.Client{
 			Timeout: 15 * time.Second,
 			Transport: &http.Transport{TLSClientConfig: &tls.Config{
-				RootCAs:      pool,
-				Certificates: []tls.Certificate{pair},
-				MinVersion:   tls.VersionTLS12, // kube-apiserver negotiates TLS 1.3 when available
+				RootCAs:          pool,
+				Certificates:     []tls.Certificate{pair},
+				MinVersion:       tls.VersionTLS13, // S-0002 R1
+				CurvePreferences: sigilscrypto.DefaultPQCCurves,
 			}},
 		},
 	}, nil

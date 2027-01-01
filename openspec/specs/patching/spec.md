@@ -60,15 +60,15 @@ image tags (`ghcr.io/siderolabs/kubelet:v1.37.1`).
 - **THEN** Stage 1 synthesizes a Talos `HostnameConfig` document using `machine.fqdn`
 
 ### Requirement: Provider-aware render validation
-The system SHALL validate every rendered config with a Talos client-side runtime mode that
+The system SHALL validate every rendered config (both `RenderMachineConfig` and `RenderBootstrapConfig` when `machine_id` is supplied) with a Talos client-side runtime mode that
 never requires an install disk, and that enforces Talos in-container requirements
 (`hostDNS.enabled` and `hostDNS.forwardKubeDNSToHost`) when the machine's `provider_type`
-is `container`, `docker`, or `podman` (case-insensitive).
+is `container`, `docker`, or `podman` (case-insensitive). Validation failures SHALL map to `CodeInvalidArgument`.
 (Constrained by: `S-0006 R2`)
 
 #### Scenario: Container machine rejects disabled kube DNS forwarding
 - **WHEN** a patch sets `ResolverConfig.hostDNS.forwardKubeDNSToHost: false` on a machine with `provider_type = "container"`
-- **THEN** rendering fails with a validation error instead of producing a config that fails on the node
+- **THEN** both `RenderMachineConfig` and `RenderBootstrapConfig` (with `machine_id`) fail with `CodeInvalidArgument` instead of producing a config that fails on the node or marking the machine `bootstrap_applied`
 
 #### Scenario: Metal machine keeps permissive validation
 - **WHEN** the same patch is bound to a machine with `provider_type = "baremetal"`

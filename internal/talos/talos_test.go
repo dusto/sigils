@@ -3,6 +3,7 @@ package talos
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -183,7 +184,7 @@ func TestSevenStagePipelineTemplatesProvenanceAndLabels(t *testing.T) {
 	})
 
 	t.Run("stage-1 bootstrap render includes bootstrap_only and excludes post_enrich", func(t *testing.T) {
-		bootRes, err := eng.RenderBootstrapConfig(ctx, cluster.ID, "worker", map[string]string{"env": "prod"}, siteID)
+		bootRes, err := eng.RenderBootstrapConfig(ctx, cluster.ID, "worker", map[string]string{"env": "prod"}, siteID, "")
 		if err != nil {
 			t.Fatalf("RenderBootstrapConfig: %v", err)
 		}
@@ -465,13 +466,17 @@ func TestRenderValidatesContainerHostDNSByProviderType(t *testing.T) {
 
 	tests := []struct {
 		name         string
+		bootstrap    bool
 		providerType string
 		patch        string
 		wantErrSub   string
 	}{
-		{name: "container renders with default hostDNS forwarding", providerType: "container"},
-		{name: "metal accepts disabled kube DNS forwarding", providerType: "baremetal", patch: disableForwardPatch},
-		{name: "container rejects disabled kube DNS forwarding", providerType: "container", patch: disableForwardPatch, wantErrSub: "forwardKubeDNSToHost must be enabled in container mode"},
+		{name: "full container renders with default hostDNS forwarding", providerType: "container"},
+		{name: "full metal accepts disabled kube DNS forwarding", providerType: "baremetal", patch: disableForwardPatch},
+		{name: "full container rejects disabled kube DNS forwarding", providerType: "container", patch: disableForwardPatch, wantErrSub: "forwardKubeDNSToHost must be enabled in container mode"},
+		{name: "bootstrap container renders with default hostDNS forwarding", bootstrap: true, providerType: "container"},
+		{name: "bootstrap metal accepts disabled kube DNS forwarding", bootstrap: true, providerType: "baremetal", patch: disableForwardPatch},
+		{name: "bootstrap container rejects disabled kube DNS forwarding", bootstrap: true, providerType: "container", patch: disableForwardPatch, wantErrSub: "forwardKubeDNSToHost must be enabled in container mode"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -490,20 +495,25 @@ func TestRenderValidatesContainerHostDNSByProviderType(t *testing.T) {
 				if err := s.CreatePatch(ctx, p); err != nil {
 					t.Fatalf("CreatePatch: %v", err)
 				}
-				if err := s.CreatePatchBinding(ctx, &store.PatchBinding{PatchID: p.ID, ScopeKind: "machine", MachineID: &m.ID, Priority: 10}); err != nil {
+				if err := s.CreatePatchBinding(ctx, &store.PatchBinding{PatchID: p.ID, ScopeKind: "cluster", ClusterID: &cluster.ID, TargetRole: "all", Priority: 10}); err != nil {
 					t.Fatalf("CreatePatchBinding: %v", err)
 				}
 			}
 
-			_, err := eng.RenderMachineConfig(ctx, m.ID)
+			var err error
+			if tc.bootstrap {
+				_, err = eng.RenderBootstrapConfig(ctx, cluster.ID, m.Role, nil, "", m.ProviderType)
+			} else {
+				_, err = eng.RenderMachineConfig(ctx, m.ID)
+			}
 			if tc.wantErrSub == "" {
 				if err != nil {
-					t.Fatalf("RenderMachineConfig: unexpected error: %v", err)
+					t.Fatalf("unexpected render error: %v", err)
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
-				t.Fatalf("RenderMachineConfig error = %v, want substring %q", err, tc.wantErrSub)
+			if err == nil || !errors.Is(err, store.ErrInvalidArgument) || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("render error = %v, want store.ErrInvalidArgument containing %q", err, tc.wantErrSub)
 			}
 		})
 	}
