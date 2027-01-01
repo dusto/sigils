@@ -66,6 +66,10 @@ type NodeSpec struct {
 	// UserData optionally injects a Stage-1 machine config via USERDATA (S-0006 R3); when empty the
 	// node boots into Talos Maintenance Mode (S-0007 R1, R2).
 	UserData []byte
+	// Hostname overrides the boot hostname (default: the container name, so a short node name
+	// proves Sigils' HostnameConfig applied). Coarse Stage-1 configs carry no per-machine
+	// hostname, so USERDATA nodes model a cloud instance whose hostname comes from metadata.
+	Hostname string
 }
 
 // NewEnv detects the container runtime, runs preflight checks, creates the per-run network,
@@ -135,10 +139,13 @@ func (e *Env) launchOne(ctx context.Context, spec NodeSpec) (*Node, error) {
 		Role:      spec.Role,
 		Container: "sigils-it-" + e.RunID + "-" + spec.Name,
 	}
+	hostname := spec.Hostname
+	if hostname == "" {
+		hostname = n.Container
+	}
 	cs := ContainerSpec{
-		Name: n.Container,
-		// Boot with the container name as hostname so a "cp-1" node name proves Sigils' HostnameConfig applied.
-		Hostname: n.Container,
+		Name:     n.Container,
+		Hostname: hostname,
 		Network:  e.Network,
 		Image:    e.Cfg.Image,
 		RunID:    e.RunID,

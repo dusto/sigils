@@ -9,7 +9,8 @@ LDFLAGS := -s -w \
 	-X 'github.com/dusto/sigils/internal/version.GIT_BRANCH=$(GIT_REF)' \
 	-X 'github.com/dusto/sigils/internal/version.GIT_BUILD=$(GIT_BUILD)'
 
-.PHONY: build build-linux build-darwin generate test check build-docker test-integration-smoke test-integration-multi test-integration-ha
+.PHONY: build build-linux build-darwin generate test check build-docker test-integration-smoke test-integration-multi test-integration-ha \
+	test-integration-scenarios test-integration-k8s-upgrade
 
 build: build-linux
 
@@ -41,6 +42,14 @@ test-integration-multi:
 # 3 control planes + 1 worker: adds the etcd quorum guard, pause, and EtcdLeave checks.
 test-integration-ha:
 	SIGILS_IT_CP_COUNT=3 SIGILS_IT_WORKER_COUNT=1 $(INTEGRATION_GO_TEST) -run 'TestMultiNode' ./test/integration/talos/
+
+# Topology/pool/label precedence, multi-cluster isolation + state migration, USERDATA + Boot HTTP.
+test-integration-scenarios:
+	$(INTEGRATION_GO_TEST) -run 'TestTopologyPatchMatrix|TestMultiClusterIsolation|TestStagedUserData' ./test/integration/talos/
+
+# Opt-in live UpgradeKubernetes (pulls two Kubernetes releases; bridge network mode only).
+test-integration-k8s-upgrade:
+	SIGILS_IT_INCLUDE_K8S_UPGRADE=1 $(INTEGRATION_GO_TEST) -run 'TestKubernetesUpgradeLive' ./test/integration/talos/
 
 check:
 	scripts/gen-adr-index.sh docs/adr --check

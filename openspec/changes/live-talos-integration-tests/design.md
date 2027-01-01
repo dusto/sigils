@@ -75,8 +75,11 @@ kind: KubeletConfig
 config:
   failSwapOn: false          # hosts with swap: Linux laptops, WSL2, Docker Desktop VMs
 # portmap mode only:
-# machine.certSANs: [127.0.0.1]  +  KubeAPIServerConfig.certExtraSANs: [127.0.0.1]
+# machine.certSANs: [127.0.0.1]
 ```
+
+In portmap mode a second binding with `target_role: controlplane` adds `KubeAPIServerConfig.certExtraSANs: [127.0.0.1]`.
+Talos rejects `KubeAPIServerConfig` on workers, so it can't share the all-nodes patch.
 
 Findings while implementing Slice 1 (Talos v1.14 multi-doc Kubernetes config):
 
@@ -96,13 +99,36 @@ Findings while implementing Slice 1 (Talos v1.14 multi-doc Kubernetes config):
 - **`KubeNodeConfig` replaced instead of merged.** On Talos v1.14+, Stage 1 dropped the Talos-generated `KubeNodeConfig`
   and kept only its labels, which silently removed the control-plane `NoSchedule` taint (and `nodeIP` settings) from
   every machine with projected labels. Labels are now merged into a deep copy of the generated document.
-
 - **`auto_no_reboot` never applied.** `TalosNodeClient.ApplyConfiguration` flagged any response mentioning "reboot" as
   reboot-required, but Talos v1.14 always answers NO_REBOOT dry runs with "Applied configuration without a reboot
   (skipped in dry-run)". Every live-applicable change was therefore left `out_of_sync`. Only `STAGED`/`REBOOT` modes or
   details that explicitly require a reboot now gate the apply.
 
 None of these bugs was visible to fake-`NodeClient` tests, which never boot the rendered config.
+
+## Core bug found by the multi-node suite (fixed in Slice 2)
+
+- **`in_sync` with a stale desired hash.** `ReconcileCluster` dispatches `APPLY_CONFIG` without re-rendering each
+  machine, and a per-machine `SUCCEEDED` report only recorded `applied_config_hash`. After label edits, machines read
+  `in_sync` while `desired_config_hash` still held the pre-change render, until the next controller sweep. A non-dry-run
+  `SUCCEEDED` report now records the applied hash as desired too.
+
+## Observing patches on live nodes (Slices 2–3)
+
+Patch precedence is asserted on the node, not only in the rendered YAML: each binding writes a distinct
+`KubeNodeConfig.annotations` key (strategic merge into the generated document), which Talos projects onto `v1.Node`.
+Stage 1 owns `labels`; patches only add `annotations`, so they never fight label projection. Notes from writing the
+suites:
+
+- Stage 3 orders topology bindings root → leaf (`depth ASC`) before `priority`, so a site binding precedes a cab-pair
+  binding even with a higher `priority`.
+- `RenderBootstrapConfig` is a coarse per-role config (synthetic machine, no FQDN), so it carries no `HostnameConfig`.
+  A `USERDATA` node keeps the hostname its platform gives it, modelled by booting the container with the machine
+  name as hostname, and the later Stage-2 `HostnameConfig` matches it.
+- Live applies complete in well under a second, so `WatchOperation` usually subscribes after the operation is terminal and
+  sends a single snapshot. Per-machine results are asserted from `progress_json.machine_states`.
+- `UpgradeKubernetes` (Talos `upgrade-k8s` SDK) dials the in-network cluster endpoint from the Sigils host, so the live
+  upgrade suite needs `bridge` mode.
 
 ## Sigils wiring
 
