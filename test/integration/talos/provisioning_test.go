@@ -4,6 +4,7 @@ package talos
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	"github.com/dusto/sigils/internal/plugin"
 	"github.com/dusto/sigils/internal/reconcile/local"
 	"github.com/dusto/sigils/internal/store"
+	talosengine "github.com/dusto/sigils/internal/talos"
 )
 
 // TestStagedUserDataAndBootHTTPProvisioning is Suite 3c: the two cluster-agnostic boot paths of
@@ -155,7 +157,7 @@ func TestStagedUserDataAndBootHTTPProvisioning(t *testing.T) {
 	}
 	stage1YAML := string(stage1.Msg.GetYaml())
 	if !strings.Contains(stage1YAML, "it.sigils.dev/phase: bootstrap") || strings.Contains(stage1YAML, "it.sigils.dev/rack") {
-		t.Fatalf("Stage-1 config must include bootstrap_only and exclude post_enrich patches:\n%s", stage1YAML)
+		t.Fatalf("Stage-1 config must include bootstrap_only and exclude post_enrich patches:\n%s", redactConfigForLog(stage1.Msg.GetYaml()))
 	}
 	if got := getMachine(ctx, t, sig, w1ID).GetSyncStatus(); got != "bootstrap_applied" {
 		t.Fatalf("w-1 sync_status after mark_bootstrap_applied = %q, want bootstrap_applied", got)
@@ -205,7 +207,7 @@ func TestStagedUserDataAndBootHTTPProvisioning(t *testing.T) {
 	}
 	status, hdr, body := httpGet(ctx, t, bootURL)
 	if status != http.StatusOK || !strings.HasPrefix(hdr.Get("Content-Type"), "application/yaml") {
-		t.Fatalf("Boot HTTP after enrichment: %d %q: %s", status, hdr.Get("Content-Type"), body)
+		t.Fatalf("Boot HTTP after enrichment: %d %q: %s", status, hdr.Get("Content-Type"), redactConfigForLog(body))
 	}
 	rr, err := sig.Config.RenderMachineConfig(ctx, connect.NewRequest(&sigilsv1.RenderMachineConfigRequest{MachineId: w2ID}))
 	if err != nil {
@@ -265,4 +267,17 @@ func httpGet(ctx context.Context, t testing.TB, u string) (int, http.Header, []b
 		t.Fatalf("read %s: %v", u, err)
 	}
 	return resp.StatusCode, resp.Header, body
+}
+
+// redactConfigForLog strips CA private keys, cluster tokens, and encryption secrets before
+// printing rendered machine config or Boot HTTP payloads in failure diagnostics (S-0008 R3).
+func redactConfigForLog(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	redacted, err := talosengine.RedactSensitiveConfigYAML(raw)
+	if err != nil || talosengine.ContainsIssuingPrivateKeys(redacted) {
+		return fmt.Sprintf("<redacted unparseable config payload (%d bytes)>", len(raw))
+	}
+	return string(redacted)
 }

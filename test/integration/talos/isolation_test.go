@@ -5,12 +5,17 @@ package talos
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
 	talosconstants "github.com/siderolabs/talos/pkg/machinery/constants"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/dusto/sigils/cmd"
 	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
@@ -171,6 +176,9 @@ func TestMultiClusterIsolationAndStateMigration(t *testing.T) {
 		if err == nil {
 			t.Fatal("cluster a talosconfig authenticated against cluster b's node")
 		}
+		if !isCredentialRejectionErr(err) {
+			t.Fatalf("expected TLS/credential rejection for cluster a talosconfig against b-cp-1, got unrelated error: %v", err)
+		}
 		t.Logf("cluster a credentials against b-cp-1: %v", err)
 	})
 
@@ -221,4 +229,38 @@ func TestMultiClusterIsolationAndStateMigration(t *testing.T) {
 	}
 
 	env.LogStats(ctx, "done")
+}
+
+// isCredentialRejectionErr returns true only when err reflects an mTLS/TLS certificate or
+// gRPC authentication/authorization rejection, excluding timeouts and unrelated dial errors.
+func isCredentialRejectionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.DeadlineExceeded, codes.Canceled:
+		return false
+	case codes.Unauthenticated, codes.PermissionDenied:
+		return true
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"certificate signed by unknown authority",
+		"failed to verify certificate",
+		"bad certificate",
+		"unknown certificate authority",
+		"authentication handshake failed",
+		"certificate is not valid",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
