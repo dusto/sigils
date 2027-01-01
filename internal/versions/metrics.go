@@ -62,7 +62,9 @@ func (c *Checker) Metrics() *Metrics {
 	return c.metrics
 }
 
-func (c *Checker) observe(err error) error {
+// Observe records err when it is a rejection and returns it unchanged, so callers can write
+// `return c.Observe(err)`. Safe on a nil receiver.
+func (c *Checker) Observe(err error) error {
 	if c != nil {
 		c.metrics.ObserveRejection(err)
 	}
@@ -70,20 +72,17 @@ func (c *Checker) observe(err error) error {
 }
 
 // CheckPair runs CheckPair and records any rejection.
-func (c *Checker) CheckPair(talos, k8s string) error { return c.observe(CheckPair(talos, k8s)) }
+func (c *Checker) CheckPair(talos, k8s string) error { return c.Observe(CheckPair(talos, k8s)) }
 
 // CheckTalosUpgrade runs CheckTalosUpgrade and records any rejection.
 func (c *Checker) CheckTalosUpgrade(current, target, clusterK8s string) error {
-	return c.observe(CheckTalosUpgrade(current, target, clusterK8s))
+	return c.Observe(CheckTalosUpgrade(current, target, clusterK8s))
 }
 
 // CheckKubernetesUpgrade runs CheckKubernetesUpgrade and records any rejection.
 func (c *Checker) CheckKubernetesUpgrade(clusterTalos, current, target string) error {
-	return c.observe(CheckKubernetesUpgrade(clusterTalos, current, target))
+	return c.Observe(CheckKubernetesUpgrade(clusterTalos, current, target))
 }
-
-// Observe records an externally produced rejection (e.g. catalog unknown_release).
-func (c *Checker) Observe(err error) error { return c.observe(err) }
 
 // RegisterOrReuse registers c on reg, returning the already-registered collector of the same
 // type when one exists (so repeated construction in tests or reloads does not panic).
