@@ -107,6 +107,7 @@ func (f *fakeUpstream) set(key string, status int, body string) {
 
 func (f *fakeUpstream) config() SyncConfig {
 	return SyncConfig{
+		Bootstrap:          true,
 		ImageFactoryURL:    f.srv.URL + "/factory",
 		GitHubAPIURL:       f.srv.URL + "/github",
 		KubeletRegistryURL: f.srv.URL + "/ghcr",
@@ -440,7 +441,7 @@ func TestSyncMirrorReplacesSources(t *testing.T) {
 	}
 	b, _ := json.Marshal(doc)
 	fx.up.set("/mirror/versions.json", 0, string(b))
-	fx.syncer = NewSyncer(fx.cat, SyncConfig{MirrorURL: fx.up.srv.URL + "/mirror/versions.json", HTTPClient: fx.up.srv.Client()}, fx.metrics, nil, nil)
+	fx.syncer = NewSyncer(fx.cat, SyncConfig{Bootstrap: true, MirrorURL: fx.up.srv.URL + "/mirror/versions.json", HTTPClient: fx.up.srv.Client()}, fx.metrics, nil, nil)
 
 	res, err := fx.syncer.Sync(ctx, TriggerManual, false)
 	if err != nil {
@@ -535,7 +536,8 @@ func TestSyncConfigValidate(t *testing.T) {
 	}{
 		{name: "defaults", cfg: SyncConfig{}},
 		{name: "https mirror", cfg: SyncConfig{MirrorURL: "https://mirror.internal/versions.json"}},
-		{name: "loopback http allowed", cfg: SyncConfig{ImageFactoryURL: "http://127.0.0.1:8080"}},
+		{name: "bootstrap loopback http allowed", cfg: SyncConfig{Bootstrap: true, ImageFactoryURL: "http://127.0.0.1:8080"}},
+		{name: "bootstrap remote http rejected", cfg: SyncConfig{Bootstrap: true, MirrorURL: "http://mirror.internal/v.json"}, wantErr: "must use https"},
 		{name: "plain http off-host rejected", cfg: SyncConfig{MirrorURL: "http://mirror.internal/v.json"}, wantErr: "must use https"},
 		{name: "relative URL rejected", cfg: SyncConfig{GitHubAPIURL: "api.github.com"}, wantErr: "not an absolute URL"},
 		{name: "unsupported scheme", cfg: SyncConfig{DLK8sURL: "ftp://dl.k8s.io"}, wantErr: "unsupported scheme"},
@@ -589,5 +591,112 @@ func TestRunSchedulesAndStops(t *testing.T) {
 	disabled := NewSyncer(fx.cat, SyncConfig{}, nil, nil, nil)
 	if err := disabled.Run(context.Background()); err != nil || disabled.Enabled() {
 		t.Fatalf("disabled Run = %v, enabled=%v", err, disabled.Enabled())
+	}
+}
+
+func TestScheduledSyncInterval(t *testing.T) {
+	for _, tc := range []struct {
+		name, previous, trigger string
+		elapsed                 time.Duration
+		wantSkip                bool
+	}{
+		{"second scheduled tick", TriggerSchedule, TriggerSchedule, time.Minute, true},
+		{"next interval", TriggerSchedule, TriggerSchedule, time.Hour, false},
+		{"manual run after scheduled", TriggerSchedule, TriggerManual, time.Minute, false},
+		{"manual run before scheduled", TriggerManual, TriggerSchedule, time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newSyncFixture(t, func(c *SyncConfig) { c.Interval = time.Hour })
+			now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+			fx.syncer.now = func() time.Time { return now }
+			if _, err := fx.syncer.Sync(t.Context(), tc.previous, false); err != nil {
+				t.Fatal(err)
+			}
+			now = now.Add(tc.elapsed)
+			res, err := fx.syncer.Sync(t.Context(), tc.trigger, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Skipped != tc.wantSkip || tc.wantSkip && res.SkippedReason != "skipped_recent" {
+				t.Fatalf("skip = %v (%s), want %v", res.Skipped, res.SkippedReason, tc.wantSkip)
+			}
+			want := 2
+			if tc.wantSkip {
+				want = 1
+			}
+			if got := fx.up.requests["/factory/versions"]; got != want {
+				t.Errorf("factory requests = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestSyncRedirectPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, from, to string
+		bearer, reject bool
+	}{
+		{"download CDN", "https://origin", "https://cdn", false, false},
+		{"HTTPS downgrade", "https://origin", "http://origin", false, true},
+		{"bootstrap leaves loopback", "http://127.0.0.1", "http://origin", false, true},
+		{"registry same host", "https://origin", "https://origin/tags", true, false},
+		{"registry changes port", "https://origin", "https://origin:8443/tags", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := httptest.NewRequest(http.MethodGet, tc.from, nil)
+			if tc.bearer {
+				first.Header.Set("Authorization", "Bearer anon")
+			}
+			next := httptest.NewRequest(http.MethodGet, tc.to, nil)
+			err := checkSyncRedirect(next, []*http.Request{first})
+			if tc.reject {
+				if err == nil || !strings.Contains(err.Error(), "origin policy") {
+					t.Fatalf("wanted redirect policy rejection, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("allowed redirect: %v", err)
+			}
+		})
+	}
+}
+
+func TestRegistryPaginationOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name, link string
+		reject     bool
+	}{
+		{"relative query keeps tags path", "?page=2", false},
+		{"foreign origin", "https://other.invalid/tags", true},
+		{"scheme relative origin", "//other.invalid/tags", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/token":
+					_, _ = fmt.Fprint(w, `{"token":"anon"}`)
+				case "/v2/siderolabs/kubelet/tags/list":
+					if r.URL.Query().Get("page") == "2" {
+						_, _ = fmt.Fprint(w, `{"tags":["v1.36.2"]}`)
+						return
+					}
+					w.Header().Set("Link", "<"+tc.link+">; rel=next")
+					_, _ = fmt.Fprint(w, `{"tags":["v1.36.1"]}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			f := fetcher{client: srv.Client(), timeout: time.Second}
+			rels, err := f.kubeletRegistryK8s(t.Context(), srv.URL)
+			if tc.reject {
+				if err == nil || errReason(err) != ErrReasonParse || !strings.Contains(err.Error(), "changed origin") {
+					t.Fatalf("expected registry origin rejection, got %v", err)
+				}
+				return
+			}
+			if err != nil || len(rels) != 2 || rels[1].version != "v1.36.2" {
+				t.Fatalf("paginated tags = %v, err %v", rels, err)
+			}
+		})
 	}
 }

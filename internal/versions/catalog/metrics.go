@@ -53,7 +53,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		syncRuns: versions.RegisterOrReuse(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "sigils",
 			Name:      "version_sync_runs_total",
-			Help:      "Version sync runs by source, trigger (schedule, manual), and result (success, partial, failed, skipped_locked).",
+			Help:      "Version sync runs by source, trigger (schedule, manual), and result (success, partial, failed, skipped_locked, skipped_recent).",
 		}, []string{"source", "trigger", "result"})),
 		syncDuration: versions.RegisterOrReuse(reg, prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: "sigils",
@@ -143,7 +143,7 @@ func (m *Metrics) observeRun(source, trigger, result string, started time.Time, 
 		return
 	}
 	m.syncRuns.WithLabelValues(source, trigger, result).Inc()
-	if result == syncResultSkippedLocked {
+	if result == syncResultSkippedLocked || result == syncResultSkippedRecent {
 		return
 	}
 	m.syncDuration.WithLabelValues(source).Observe(dur.Seconds())

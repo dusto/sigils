@@ -235,7 +235,7 @@ func TestPostgresVersionSyncLockAcrossReplicas(t *testing.T) {
 	}
 	ctx := context.Background()
 	open := func() *postgres.Store {
-		s, err := postgres.Open(ctx, postgres.OpenOptions{DSN: dsn, AllowInsecurePlaintext: strings.Contains(dsn, "sslmode=disable")})
+		s, err := postgres.Open(ctx, postgres.OpenOptions{DSN: dsn, MaxConns: 1, AllowInsecurePlaintext: strings.Contains(dsn, "sslmode=disable")})
 		if err != nil {
 			t.Fatalf("postgres.Open: %v", err)
 		}
@@ -246,6 +246,14 @@ func TestPostgresVersionSyncLockAcrossReplicas(t *testing.T) {
 	releaseA, ok, err := a.TryVersionSyncLock(ctx)
 	if err != nil || !ok {
 		t.Fatalf("replica A TryVersionSyncLock = %v, %v", ok, err)
+	}
+	defer releaseA()
+	// Readiness and inventory queries must keep working while upstream I/O
+	// holds the advisory lock, even with a single pooled connection (S-0013 R1).
+	probe, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := a.Ping(probe); err != nil {
+		t.Fatalf("replica A readiness during sync: %v", err)
 	}
 	if _, ok, err := b.TryVersionSyncLock(ctx); err != nil || ok {
 		t.Fatalf("replica B acquired the lock while A holds it (ok=%v, err=%v)", ok, err)

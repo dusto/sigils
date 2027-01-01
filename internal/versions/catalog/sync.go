@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
-	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -23,8 +22,11 @@ const (
 	TriggerManual   = "manual"
 )
 
-// syncResultSkippedLocked is a metrics-only result for a replica that lost the sync lock.
-const syncResultSkippedLocked = "skipped_locked"
+// Skips are counted in metrics without recording a new upstream attempt.
+const (
+	syncResultSkippedLocked = "skipped_locked"
+	syncResultSkippedRecent = "skipped_recent"
+)
 
 // SyncPrincipal is the audit principal for default changes caused by sync (S-0009 R3).
 const SyncPrincipal = "system:version-sync"
@@ -41,6 +43,8 @@ const (
 
 // SyncConfig configures upstream release discovery (S-0008 R1: stdlib HTTP only).
 type SyncConfig struct {
+	// Bootstrap permits plaintext sync only on 127.0.0.1 (S-0002 R1).
+	Bootstrap bool
 	// Interval between scheduled syncs; 0 disables the periodic job (manual SyncVersions still works).
 	Interval time.Duration
 	// InitialDelay before the first scheduled sync (default: 30s plus up to 30s jitter).
@@ -78,13 +82,10 @@ func (c SyncConfig) withDefaults() SyncConfig {
 	if c.MaxArtifactReleases <= 0 {
 		c.MaxArtifactReleases = DefaultMaxArtifactReleases
 	}
-	if c.HTTPClient == nil {
-		c.HTTPClient = http.DefaultClient
-	}
 	return c
 }
 
-// Validate rejects upstream URLs that would send requests in plaintext off-host (S-0002 R1).
+// Validate checks upstream URLs and the schedule before server startup or reload.
 func (c SyncConfig) Validate() error {
 	for name, raw := range map[string]string{
 		"image_factory_url": c.ImageFactoryURL, "github_api_url": c.GitHubAPIURL,
@@ -100,8 +101,8 @@ func (c SyncConfig) Validate() error {
 		switch u.Scheme {
 		case "https":
 		case "http":
-			if !isLoopbackHost(u.Hostname()) {
-				return fmt.Errorf("versions.%s must use https (plain http is only allowed for loopback hosts)", name)
+			if !c.Bootstrap || u.Hostname() != "127.0.0.1" {
+				return fmt.Errorf("versions.%s must use https (plain http requires --bootstrap and 127.0.0.1)", name)
 			}
 		default:
 			return fmt.Errorf("versions.%s has unsupported scheme %q", name, u.Scheme)
@@ -113,27 +114,20 @@ func (c SyncConfig) Validate() error {
 	return nil
 }
 
-func isLoopbackHost(h string) bool {
-	if h == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
-}
-
 // AuditFunc records an audit event (e.g. auth.AuditLogger.Record).
 type AuditFunc func(ctx context.Context, ev *store.AuditEvent) error
 
 // Syncer discovers releases upstream and records them in the inventory. It never changes what
 // the SDK supports (S-0014 R1); under mode=latest the default simply follows the new inventory.
 type Syncer struct {
-	cat     *Catalog
-	cfg     SyncConfig
-	metrics *Metrics
-	logger  *slog.Logger
-	audit   AuditFunc
-	fetch   *fetcher
-	now     func() time.Time
+	cat       *Catalog
+	cfg       SyncConfig
+	configErr error
+	metrics   *Metrics
+	logger    *slog.Logger
+	audit     AuditFunc
+	fetch     *fetcher
+	now       func() time.Time
 
 	mu      sync.Mutex
 	nextRun time.Time
@@ -142,12 +136,16 @@ type Syncer struct {
 // NewSyncer constructs a Syncer. metrics, logger, and audit may be nil.
 func NewSyncer(cat *Catalog, cfg SyncConfig, metrics *Metrics, logger *slog.Logger, audit AuditFunc) *Syncer {
 	cfg = cfg.withDefaults()
+	configErr := cfg.Validate()
+	if configErr == nil && cfg.HTTPClient == nil {
+		cfg.HTTPClient, configErr = NewSyncHTTPClient(false, "")
+	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
 	metrics.setSyncEnabled(cfg.Interval > 0)
 	return &Syncer{
-		cat: cat, cfg: cfg, metrics: metrics, logger: logger, audit: audit,
+		cat: cat, cfg: cfg, configErr: configErr, metrics: metrics, logger: logger, audit: audit,
 		fetch: &fetcher{client: cfg.HTTPClient, timeout: cfg.RequestTimeout, metrics: metrics},
 		now:   time.Now,
 	}
@@ -190,7 +188,7 @@ type SyncResult struct {
 	DefaultChanged bool
 }
 
-// plannedSources lists the primary sources a sync uses, for skipped_locked accounting.
+// plannedSources lists the primary sources a sync uses, for skipped run accounting.
 func (s *Syncer) plannedSources() []string {
 	if s.cfg.MirrorURL != "" {
 		return []string{SourceMirror}
@@ -198,30 +196,53 @@ func (s *Syncer) plannedSources() []string {
 	return []string{SourceImageFactory, SourceKubeletRegistry}
 }
 
-// Sync runs one sync. Failures are reported per source in the result (and metrics), never as a
-// Go error unless the store itself is unusable; sync never affects readiness (S-0013 R1).
+func (s *Syncer) skipped(ctx context.Context, trigger, reason string, dryRun bool) (*SyncResult, error) {
+	for _, src := range s.plannedSources() {
+		s.metrics.observeRun(src, trigger, reason, time.Time{}, 0)
+	}
+	s.logger.Info("version sync skipped", "trigger", trigger, "reason", reason)
+	// Refresh local gauges without counting the leader's changes twice.
+	if _, err := s.cat.Refresh(ctx, ""); err != nil {
+		return nil, err
+	}
+	if err := s.RestoreMetrics(ctx); err != nil {
+		return nil, err
+	}
+	return &SyncResult{Skipped: true, SkippedReason: reason, DryRun: dryRun}, nil
+}
+
+// Sync runs one sync. Upstream failures are reported per source in the result.
 func (s *Syncer) Sync(ctx context.Context, trigger string, dryRun bool) (*SyncResult, error) {
+	if s.configErr != nil {
+		return nil, s.configErr
+	}
 	st := s.cat.Store()
 	release, ok, err := st.TryVersionSyncLock(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("version sync lock: %w", err)
 	}
 	if !ok {
-		for _, src := range s.plannedSources() {
-			s.metrics.observeRun(src, trigger, syncResultSkippedLocked, time.Time{}, 0)
-		}
-		s.logger.Info("version sync skipped: another replica holds the sync lock", "trigger", trigger)
-		// Keep this replica's default gauges current without counting a change twice.
-		if _, err := s.cat.Refresh(ctx, ""); err != nil {
-			return nil, err
-		}
-		// Pick up the leader's results so every replica reports current sync gauges.
-		if err := s.RestoreMetrics(ctx); err != nil {
-			return nil, err
-		}
-		return &SyncResult{Skipped: true, SkippedReason: syncResultSkippedLocked, DryRun: dryRun}, nil
+		return s.skipped(ctx, trigger, syncResultSkippedLocked, dryRun)
 	}
 	defer release()
+
+	// Jitter can put a second replica just after the leader released the
+	// lock. Check the first source's scheduled attempts while holding it.
+	if trigger == TriggerSchedule && s.Enabled() {
+		runs, err := st.ListVersionSyncRuns(ctx, s.plannedSources()[0], syncRunsRetainedPerSource)
+		if err != nil {
+			return nil, fmt.Errorf("last scheduled version sync: %w", err)
+		}
+		for _, run := range runs {
+			if run.Trigger != TriggerSchedule {
+				continue
+			}
+			if s.now().Before(run.StartedAt.Add(s.cfg.Interval)) {
+				return s.skipped(ctx, trigger, syncResultSkippedRecent, dryRun)
+			}
+			break
+		}
+	}
 
 	before, err := s.cat.ResolveDefault(ctx)
 	if err != nil {
@@ -617,22 +638,13 @@ func (s *Syncer) RefreshInventoryMetrics(ctx context.Context) error {
 // RestoreMetrics rebuilds the last-attempt / last-success gauges and inventory gauges from the
 // store after a restart.
 func (s *Syncer) RestoreMetrics(ctx context.Context) error {
-	st := s.cat.Store()
-	latest, err := st.ListLatestVersionSyncRuns(ctx, "")
+	status, err := s.Status(ctx)
 	if err != nil {
 		return err
 	}
-	for _, r := range latest {
-		s.metrics.restoreRun(r, false)
-	}
-	for _, result := range []string{store.SyncResultSuccess, store.SyncResultPartial} {
-		ok, err := st.ListLatestVersionSyncRuns(ctx, result)
-		if err != nil {
-			return err
-		}
-		for _, r := range ok {
-			s.metrics.restoreRun(r, true)
-		}
+	for _, source := range status.Sources {
+		s.metrics.restoreRun(source.LastRun, false)
+		s.metrics.restoreRun(source.LastSuccess, true)
 	}
 	return s.RefreshInventoryMetrics(ctx)
 }
@@ -658,8 +670,8 @@ func (s *Syncer) Run(ctx context.Context) error {
 		if _, err := s.Sync(ctx, TriggerSchedule, false); err != nil && ctx.Err() == nil {
 			s.logger.Warn("scheduled version sync failed", "error", err)
 		}
-		// ±10% jitter keeps replicas from ticking in lockstep.
-		jitter := time.Duration(rand.Int64N(int64(s.cfg.Interval)/5+1)) - s.cfg.Interval/10 //nolint:gosec // jitter only
+		// Jitter only forward so the leader never skips its own next interval.
+		jitter := time.Duration(rand.Int64N(int64(s.cfg.Interval)/10 + 1)) //nolint:gosec // jitter only
 		delay = s.cfg.Interval + jitter
 	}
 }

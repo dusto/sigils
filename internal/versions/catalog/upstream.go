@@ -272,14 +272,23 @@ func (f *fetcher) kubeletRegistryK8s(ctx context.Context, base string) ([]discov
 		for _, t := range list.Tags {
 			out = append(out, discovered{version: t})
 		}
-		next = ""
-		if m := linkNextRe.FindStringSubmatch(respHeader.Get("Link")); m != nil {
-			ref, err := url.Parse(m[1])
-			if err != nil {
-				return nil, parseErr("parse registry Link header: %w", err)
-			}
-			next = baseURL.ResolveReference(ref).String()
+		m := linkNextRe.FindStringSubmatch(respHeader.Get("Link"))
+		if m == nil {
+			break
 		}
+		ref, err := url.Parse(m[1])
+		if err != nil {
+			return nil, parseErr("parse registry Link header: %w", err)
+		}
+		pageURL, err := url.Parse(next)
+		if err != nil {
+			return nil, parseErr("parse registry page URL: %w", err)
+		}
+		link := pageURL.ResolveReference(ref)
+		if !sameOrigin(baseURL, link) {
+			return nil, parseErr("registry pagination link changed origin")
+		}
+		next = link.String()
 	}
 	return out, nil
 }
@@ -357,5 +366,22 @@ func NewSyncHTTPClient(pqcOnly bool, caFile string) (*http.Client, error) {
 	tr := base.Clone()
 	tr.TLSClientConfig = tlsCfg
 	tr.ForceAttemptHTTP2 = true
-	return &http.Client{Transport: tr}, nil
+	return &http.Client{Transport: tr, CheckRedirect: checkSyncRedirect}, nil
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return a.Scheme == b.Scheme && strings.EqualFold(a.Host, b.Host) && b.User == nil
+}
+
+func checkSyncRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	first := via[0]
+	// Public release downloads can redirect to HTTPS CDNs. Keep registry
+	// credentials and the bootstrap plaintext exception on the original origin.
+	if !sameOrigin(first.URL, req.URL) && (req.URL.Scheme != "https" || first.Header.Get("Authorization") != "") {
+		return errors.New("version sync redirect violates transport or origin policy")
+	}
+	return nil
 }

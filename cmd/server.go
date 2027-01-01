@@ -739,6 +739,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 					InitialConfigRaw:    fileCfgRaw,
 					InitialWatchedFiles: initialWatchedFiles,
 					BootstrapTokens:     bootstrapTokens,
+					Bootstrap:           bootstrapMode,
 					Overrides:           overrides,
 					ActiveExecutorMode:  mode,
 					BootEnabled:         bootEnabled,
@@ -905,6 +906,7 @@ func firstNonEmpty(values ...string) string {
 // defaults to catalog.DefaultSyncInterval, or to disabled in --bootstrap mode.
 func resolveVersionSyncConfig(fc VersionsConfigFile, bootstrap, pqcOnly bool) (catalog.SyncConfig, error) {
 	cfg := catalog.SyncConfig{
+		Bootstrap:          bootstrap,
 		Interval:           catalog.DefaultSyncInterval,
 		MirrorURL:          strings.TrimSpace(fc.MirrorURL),
 		ImageFactoryURL:    strings.TrimSpace(fc.ImageFactoryURL),

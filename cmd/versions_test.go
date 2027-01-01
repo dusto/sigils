@@ -91,6 +91,8 @@ func TestResolveVersionSyncConfig(t *testing.T) {
 	}{
 		{name: "server default", wantInterval: catalog.DefaultSyncInterval},
 		{name: "bootstrap default is off", bootstrap: true, wantInterval: 0},
+		{name: "bootstrap loopback mirror", bootstrap: true, fc: VersionsConfigFile{MirrorURL: "http://127.0.0.1/v.json"}},
+		{name: "loopback mirror outside bootstrap", fc: VersionsConfigFile{MirrorURL: "http://127.0.0.1/v.json"}, wantErr: "must use https"},
 		{name: "bootstrap explicit interval", bootstrap: true, fc: VersionsConfigFile{SyncInterval: "12h"}, wantInterval: 12 * time.Hour},
 		{name: "explicit zero disables", fc: VersionsConfigFile{SyncInterval: "0"}, wantInterval: 0},
 		{name: "below minimum", fc: VersionsConfigFile{SyncInterval: "10s"}, wantErr: "below the 1m minimum"},
