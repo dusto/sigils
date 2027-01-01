@@ -259,8 +259,19 @@ func TestMultiNodeEnrichmentChainAndReconcile(t *testing.T) {
 	}
 	for _, n := range nodes {
 		m := getMachine(ctx, t, sig, machineIDs[n.Name])
-		if m.GetSyncStatus() != "in_sync" || m.GetAppliedConfigHash() != m.GetDesiredConfigHash() {
-			t.Fatalf("%s after ReconcileCluster: sync=%q applied=%q desired=%q", n.Name, m.GetSyncStatus(), m.GetAppliedConfigHash(), m.GetDesiredConfigHash())
+		// Equality alone passes when both hashes are missing: require non-empty hashes that match
+		// a fresh render of the machine's current inputs.
+		rendered, err := sig.Config.RenderMachineConfig(ctx, connect.NewRequest(&sigilsv1.RenderMachineConfigRequest{MachineId: machineIDs[n.Name]}))
+		if err != nil {
+			t.Fatalf("RenderMachineConfig %s: %v", n.Name, err)
+		}
+		freshHash := rendered.Msg.GetDesiredConfigHash()
+		if freshHash == "" {
+			t.Fatalf("%s: fresh render returned an empty desired_config_hash", n.Name)
+		}
+		if m.GetSyncStatus() != "in_sync" || m.GetAppliedConfigHash() != freshHash || m.GetDesiredConfigHash() != freshHash {
+			t.Fatalf("%s after ReconcileCluster: sync=%q applied=%q desired=%q, want in_sync with both hashes = fresh render %q",
+				n.Name, m.GetSyncStatus(), m.GetAppliedConfigHash(), m.GetDesiredConfigHash(), freshHash)
 		}
 		wantLabels[n.Name]["it-wave"] = "2"
 	}
