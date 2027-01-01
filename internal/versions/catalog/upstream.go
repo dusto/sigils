@@ -106,11 +106,12 @@ type fetcher struct {
 // get performs one GET, records sigils_version_sync_upstream_http_requests_total, and returns the
 // (bounded) body for 2xx responses. notFoundOK turns a 404 into (nil, false, nil).
 func (f *fetcher) get(ctx context.Context, source, rawURL string, header http.Header, notFoundOK bool) ([]byte, http.Header, error) {
+	shown := RedactURL(rawURL)
 	reqCtx, cancel := context.WithTimeout(ctx, f.timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, nil, parseErr("build request for %s: %w", rawURL, err)
+		return nil, nil, parseErr("build request for %s: %w", shown, redactURLError(err))
 	}
 	for k, vs := range header {
 		for _, v := range vs {
@@ -121,7 +122,7 @@ func (f *fetcher) get(ctx context.Context, source, rawURL string, header http.He
 	resp, err := f.client.Do(req)
 	if err != nil {
 		f.metrics.observeHTTP(source, "error")
-		return nil, nil, classifyTransportErr(fmt.Errorf("GET %s: %w", rawURL, err))
+		return nil, nil, classifyTransportErr(fmt.Errorf("GET %s: %w", shown, redactURLError(err)))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	f.metrics.observeHTTP(source, strconv.Itoa(resp.StatusCode))
@@ -130,14 +131,14 @@ func (f *fetcher) get(ctx context.Context, source, rawURL string, header http.He
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		return nil, resp.Header, &syncError{reason: ErrReasonHTTPStatus, err: fmt.Errorf("GET %s: HTTP %d", rawURL, resp.StatusCode)}
+		return nil, resp.Header, &syncError{reason: ErrReasonHTTPStatus, err: fmt.Errorf("GET %s: HTTP %d", shown, resp.StatusCode)}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamBody+1))
 	if err != nil {
-		return nil, resp.Header, classifyTransportErr(fmt.Errorf("read %s: %w", rawURL, err))
+		return nil, resp.Header, classifyTransportErr(fmt.Errorf("read %s: %w", shown, redactURLError(err)))
 	}
 	if len(body) > maxUpstreamBody {
-		return nil, resp.Header, parseErr("GET %s: response exceeds %d bytes", rawURL, maxUpstreamBody)
+		return nil, resp.Header, parseErr("GET %s: response exceeds %d bytes", shown, maxUpstreamBody)
 	}
 	return body, resp.Header, nil
 }
@@ -148,9 +149,34 @@ func (f *fetcher) getJSON(ctx context.Context, source, rawURL string, header htt
 		return h, err
 	}
 	if err := json.Unmarshal(body, out); err != nil {
-		return h, parseErr("decode %s: %w", rawURL, err)
+		return h, parseErr("decode %s: %w", RedactURL(rawURL), err)
 	}
 	return h, nil
+}
+
+// RedactURL drops userinfo, the query, and the fragment from rawURL. Configured URLs may carry
+// credentials or signed query parameters; only the redacted form may reach API responses,
+// logs, metrics, or stored sync errors.
+func RedactURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "<unparseable URL>"
+	}
+	hadQuery := u.RawQuery != "" || u.ForceQuery
+	u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
+	if hadQuery {
+		return u.String() + "?<redacted>"
+	}
+	return u.String()
+}
+
+// redactURLError rewrites the URL inside net/http and net/url errors, which otherwise repeat
+// the full request or redirect URL.
+func redactURLError(err error) error {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		ue.URL = RedactURL(ue.URL)
+	}
+	return err
 }
 
 func joinURL(base string, elems ...string) string {
@@ -338,7 +364,7 @@ func (f *fetcher) mirror(ctx context.Context, rawURL string) (*MirrorDocument, e
 		return nil, err
 	}
 	if len(doc.Talos) == 0 && len(doc.Kubernetes) == 0 {
-		return nil, parseErr("mirror document %s lists no releases", rawURL)
+		return nil, parseErr("mirror document %s lists no releases", RedactURL(rawURL))
 	}
 	return &doc, nil
 }

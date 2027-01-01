@@ -96,7 +96,7 @@ func (c SyncConfig) Validate() error {
 		}
 		u, err := url.Parse(raw)
 		if err != nil || u.Host == "" {
-			return fmt.Errorf("versions.%s %q is not an absolute URL", name, raw)
+			return fmt.Errorf("versions.%s %q is not an absolute URL", name, RedactURL(raw))
 		}
 		switch u.Scheme {
 		case "https":
@@ -465,7 +465,7 @@ func (s *Syncer) syncTalos(ctx context.Context, trigger string, dryRun bool) []S
 			return f, added, "", err
 		}
 		result := store.SyncResultSuccess
-		if !dryRun && !s.syncArtifacts(ctx, SourceImageFactory, func(v string) ([]store.ReleaseArtifact, error) {
+		if !dryRun && !s.syncArtifacts(ctx, SourceImageFactory, s.cfg.MaxArtifactReleases, func(v string) ([]store.ReleaseArtifact, error) {
 			return s.fetch.imageFactoryArtifacts(ctx, s.cfg.ImageFactoryURL, v)
 		}) {
 			result = store.SyncResultPartial
@@ -548,7 +548,7 @@ func (s *Syncer) syncMirror(ctx context.Context, trigger string, dryRun bool) []
 			s.metrics.observeDiscovered(MetricKindKubernetes, SourceMirror, nK8s)
 		}
 		result := store.SyncResultSuccess
-		if !dryRun && !s.syncArtifacts(ctx, SourceMirror, func(v string) ([]store.ReleaseArtifact, error) {
+		if !dryRun && !s.syncArtifacts(ctx, SourceMirror, 0, func(v string) ([]store.ReleaseArtifact, error) {
 			a, ok := doc.TalosArtifacts[v]
 			if !ok {
 				return nil, nil
@@ -562,9 +562,11 @@ func (s *Syncer) syncMirror(ctx context.Context, trigger string, dryRun bool) []
 }
 
 // syncArtifacts fills Image Factory data for supported Talos releases that have none yet
-// (releases are immutable, so each is fetched once), newest first, bounded per run. It reports
-// false when any fetch or store write failed.
-func (s *Syncer) syncArtifacts(ctx context.Context, source string, fetch func(version string) ([]store.ReleaseArtifact, error)) bool {
+// (releases are immutable, so each is fetched once), newest first. limit bounds the upstream
+// fetches per run; 0 means no bound, for data already in memory (the mirror document), where a
+// sparse document must not use up a budget and starve older entries. It reports false when
+// any fetch or store write failed.
+func (s *Syncer) syncArtifacts(ctx context.Context, source string, limit int, fetch func(version string) ([]store.ReleaseArtifact, error)) bool {
 	st := s.cat.Store()
 	have, err := st.ListTalosVersionsWithArtifacts(ctx)
 	if err != nil {
@@ -578,7 +580,7 @@ func (s *Syncer) syncArtifacts(ctx context.Context, source string, fetch func(ve
 	}
 	ok, fetched := true, 0
 	for _, r := range rels {
-		if fetched >= s.cfg.MaxArtifactReleases {
+		if limit > 0 && fetched >= limit {
 			break
 		}
 		if versions.AboveCeiling(r.v) || !trackedTalosMinor(versions.MinorOf(r.v)) || slices.Contains(have, r.rel.Version) {
@@ -720,7 +722,7 @@ func (s *Syncer) Status(ctx context.Context) (*SyncStatus, error) {
 			}
 		}
 	}
-	out := &SyncStatus{Enabled: s.Enabled(), Interval: s.cfg.Interval, MirrorURL: s.cfg.MirrorURL}
+	out := &SyncStatus{Enabled: s.Enabled(), Interval: s.cfg.Interval, MirrorURL: RedactURL(s.cfg.MirrorURL)}
 	if out.Enabled {
 		out.NextRun = s.NextRun()
 	}

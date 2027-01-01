@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -696,6 +697,92 @@ func TestRegistryPaginationOrigin(t *testing.T) {
 			}
 			if err != nil || len(rels) != 2 || rels[1].version != "v1.36.2" {
 				t.Fatalf("paginated tags = %v, err %v", rels, err)
+			}
+		})
+	}
+}
+
+// TestSyncMirrorSparseArtifacts: a mirror document that has artifacts only for its oldest
+// release must not spend a fetch budget on the newer entries and starve it.
+func TestSyncMirrorSparseArtifacts(t *testing.T) {
+	ctx := context.Background()
+	fx := newSyncFixture(t, nil)
+	doc := MirrorDocument{
+		Kubernetes: []mirrorRelease{{Version: "v1.37.5"}},
+		TalosArtifacts: map[string]mirrorArtifacts{
+			"v1.14.0": {Extensions: []factoryArtifact{{Name: "siderolabs/gvisor", Ref: "ghcr.io/siderolabs/gvisor:v1"}}},
+		},
+	}
+	for p := range DefaultMaxArtifactReleases + 1 {
+		doc.Talos = append(doc.Talos, mirrorRelease{Version: fmt.Sprintf("v1.14.%d", p)})
+	}
+	b, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.up.set("/mirror/versions.json", 0, string(b))
+	fx.syncer = NewSyncer(fx.cat, SyncConfig{Bootstrap: true, MirrorURL: fx.up.srv.URL + "/mirror/versions.json", HTTPClient: fx.up.srv.Client()}, fx.metrics, nil, nil)
+
+	if _, err := fx.syncer.Sync(ctx, TriggerManual, false); err != nil {
+		t.Fatal(err)
+	}
+	if arts, err := fx.st.ListTalosReleaseArtifacts(ctx, "v1.14.0"); err != nil || len(arts) != 1 {
+		t.Fatalf("artifacts for the oldest mirror release = %+v, %v; want 1", arts, err)
+	}
+}
+
+// TestSyncRedactsConfiguredURLs: credentials and signed query parameters in configured URLs
+// must not reach GetSyncStatus, stored sync errors, or logs.
+func TestSyncRedactsConfiguredURLs(t *testing.T) {
+	ctx := context.Background()
+	const secret = "s3cr3t"
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+
+	tests := []struct {
+		name   string
+		mirror func(fx *syncFixture) string
+	}{
+		{name: "HTTP error", mirror: func(fx *syncFixture) string {
+			fx.up.set("/mirror/versions.json", http.StatusForbidden, "")
+			return strings.Replace(fx.up.srv.URL, "http://", "http://user:"+secret+"@", 1) + "/mirror/versions.json?X-Signature=" + secret
+		}},
+		{name: "transport error", mirror: func(*syncFixture) string {
+			return strings.Replace(closed.URL, "http://", "http://user:"+secret+"@", 1) + "/versions.json?X-Signature=" + secret
+		}},
+		{name: "decode error", mirror: func(fx *syncFixture) string {
+			fx.up.set("/mirror/versions.json", 0, "not json")
+			return fx.up.srv.URL + "/mirror/versions.json?token=" + secret
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := newSyncFixture(t, nil)
+			var logs strings.Builder
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			fx.syncer = NewSyncer(fx.cat, SyncConfig{Bootstrap: true, MirrorURL: tt.mirror(fx), HTTPClient: fx.up.srv.Client(), RequestTimeout: 2 * time.Second}, fx.metrics, logger, nil)
+
+			res, err := fx.syncer.Sync(ctx, TriggerManual, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err := fx.syncer.Status(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Runs) != 1 || res.Runs[0].Error == "" {
+				t.Fatalf("runs = %+v, want one failed mirror run", res.Runs)
+			}
+			for name, got := range map[string]string{
+				"run error": res.Runs[0].Error, "status mirror_url": st.MirrorURL,
+				"status last run": st.Sources[0].LastRun.Error, "logs": logs.String(),
+			} {
+				if strings.Contains(got, secret) {
+					t.Errorf("%s leaks the secret: %s", name, got)
+				}
+			}
+			if !strings.Contains(st.MirrorURL, "/versions.json") {
+				t.Errorf("status mirror_url = %q, want the redacted path", st.MirrorURL)
 			}
 		})
 	}
