@@ -1323,3 +1323,69 @@ func TestMapDescribeWorkflowErrorDistinguishesNotFoundFromTransientErrors(t *tes
 		})
 	}
 }
+
+func TestTemporalMoveMachinePinsVerifiedEndpointAcrossDestinationApply(t *testing.T) {
+	currentCluster := "source-cluster"
+	machineSvc := &mockMachineSvc{
+		machines: map[string]*sigilsv1.Machine{
+			"m-pin": {Id: "m-pin", Name: "pin-worker", ClusterId: "source-cluster", Role: "worker", ManagementAddress: "10.9.2.1"},
+		},
+	}
+	cfgSvc := &mockConfigSvc{
+		yamlFn: func(_ string) *sigilsv1.RenderMachineConfigResponse {
+			return &sigilsv1.RenderMachineConfigResponse{
+				Yaml:              []byte("cluster: " + currentCluster + "\n"),
+				DesiredConfigHash: "sha384:dest-hash",
+				SchematicId:       "base-schem",
+			}
+		},
+	}
+	credSvc := &mockCredSvc{
+		enforceGrants: true,
+		allowedRoles: map[string][]string{
+			"source-cluster": {"os:admin"},
+		},
+	}
+	opsSvc := &mockOpsSvc{
+		ops: map[string]*sigilsv1.Operation{
+			"op-move-pin": {
+				Id:           "op-move-pin",
+				Kind:         "MOVE_MACHINE",
+				ProgressJson: `{"move":{"source_cluster_id":"source-cluster","source_role":"worker","target_cluster_id":"dest-cluster","target_role":"worker","management_address":"10.9.2.1"}}`,
+			},
+		},
+		onMaintReady: func(_ string) {
+			currentCluster = "dest-cluster"
+			machineSvc.mu.Lock()
+			machineSvc.machines["m-pin"].ClusterId = "dest-cluster"
+			machineSvc.machines["m-pin"].ManagementAddress = "10.9.2.11"
+			machineSvc.mu.Unlock()
+		},
+	}
+	mux := http.NewServeMux()
+	mux.Handle(sigilsv1connect.NewMachineServiceHandler(machineSvc))
+	mux.Handle(sigilsv1connect.NewConfigServiceHandler(cfgSvc))
+	mux.Handle(sigilsv1connect.NewCredentialServiceHandler(credSvc))
+	mux.Handle(sigilsv1connect.NewOperationsServiceHandler(opsSvc))
+	sigilsSrv := httptest.NewServer(mux)
+	defer sigilsSrv.Close()
+
+	var ts testsuite.WorkflowTestSuite
+	env := ts.NewTestWorkflowEnvironment()
+	runner := &recordingRunner{}
+	acts := &Activities{SigilsEndpoint: sigilsSrv.URL, ServiceToken: "tok", HTTPClient: sigilsSrv.Client(), Runner: runner}
+	env.RegisterWorkflow(SigilsOperationWorkflow)
+	env.RegisterActivity(acts)
+	env.ExecuteWorkflow(SigilsOperationWorkflow, OperationWorkflowInput{
+		OperationID: "op-move-pin",
+		Kind:        "MOVE_MACHINE",
+		ClusterID:   "dest-cluster",
+		MachineIDs:  []string{"m-pin"},
+	})
+	if env.GetWorkflowError() == nil {
+		t.Fatalf("expected MOVE_MACHINE workflow to fail when management_address drifted from 10.9.2.1 to 10.9.2.11")
+	}
+	if len(runner.appliedConfigs) != 0 {
+		t.Fatalf("destination config MUST NOT be pushed to drifted address 10.9.2.11 (got %d apply calls)", len(runner.appliedConfigs))
+	}
+}

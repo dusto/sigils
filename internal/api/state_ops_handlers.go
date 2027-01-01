@@ -633,9 +633,19 @@ func (h *OperationsHandler) DecommissionMachine(ctx context.Context, req *connec
 			}
 			op.ClusterID = *fresh.ClusterID
 			execReq.ClusterId = *fresh.ClusterID
+			if op.Progress == nil {
+				op.Progress = initOpProgress(op.MachineIDs, false)
+			}
+			op.Progress["force"] = req.Msg.GetForce()
+			op.Progress["management_address"] = strings.TrimSpace(fresh.ManagementAddress)
 			setPreviousSyncStatus(op, fresh.ID, fresh.SyncStatus)
 			fresh.SyncStatus = "applying"
 			fresh.ApplyingOwner = store.ApplyOwnerOperation(op.ID)
+		} else {
+			if op.Progress == nil {
+				op.Progress = initOpProgress(op.MachineIDs, false)
+			}
+			op.Progress["force"] = req.Msg.GetForce()
 		}
 		fresh.OperationGeneration++
 		setMachineOperationGeneration(op, fresh.ID, fresh.OperationGeneration)
@@ -765,8 +775,15 @@ func (h *OperationsHandler) MoveMachine(ctx context.Context, req *connect.Reques
 		if gErr != nil {
 			return gErr
 		}
+		if !req.Msg.GetForce() && (cur.ClusterLocked || (cur.ManagedBy != "" && cur.ManagedBy != "sigils")) {
+			return connect.NewError(connect.CodeFailedPrecondition, store.ErrOwnershipLocked)
+		}
 		if cur.SyncStatus == "applying" {
 			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %q is already applying", cur.Name))
+		}
+		if pinnedAddr := strings.TrimSpace(cur.ManagementAddress); pinnedAddr != "" {
+			moveMeta["management_address"] = pinnedAddr
+			op.Progress["move"] = moveMeta
 		}
 		cur.OperationGeneration++
 		setMachineOperationGeneration(op, cur.ID, cur.OperationGeneration)
@@ -782,7 +799,18 @@ func (h *OperationsHandler) MoveMachine(ctx context.Context, req *connect.Reques
 				if err := inventory.ReconcileMachineMembership(ctx, tx, cur, req.Msg.GetForce()); err != nil {
 					return err
 				}
-				setMachineOperationGeneration(op, cur.ID, cur.OperationGeneration)
+				reconciled, rErr := tx.GetMachine(ctx, cur.ID)
+				if rErr != nil {
+					return rErr
+				}
+				resolvedCluster := derefStr(reconciled.ClusterID)
+				if targetClusterID != "" && resolvedCluster != targetClusterID {
+					return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("updated_manual_labels resolved to cluster %q, expected destination cluster %q", resolvedCluster, targetClusterID))
+				}
+				if targetRole != "" && reconciled.Role != targetRole {
+					return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("updated_manual_labels resolved to role %q, expected destination role %q", reconciled.Role, targetRole))
+				}
+				setMachineOperationGeneration(op, reconciled.ID, reconciled.OperationGeneration)
 			} else if targetClusterID != "" {
 				cur.ClusterID = &targetClusterID
 				if targetRole != "" {
@@ -1877,7 +1905,26 @@ func commitMoveMembership(ctx context.Context, tx store.Store, op *store.Operati
 		return err
 	}
 	forceMove, _ := moveMeta["force"].(bool)
+	// Re-enforce S-0005 R3 ownership restrictions inside the membership commit transaction so
+	// concurrent cluster_locked / managed_by changes cannot be bypassed by unforced moves.
+	if !forceMove && (cur.ClusterLocked || (cur.ManagedBy != "" && cur.ManagedBy != "sigils")) {
+		return connect.NewError(connect.CodeFailedPrecondition, store.ErrOwnershipLocked)
+	}
+	if expectedAddr, _ := moveMeta["management_address"].(string); strings.TrimSpace(expectedAddr) != "" {
+		if strings.TrimSpace(cur.ManagementAddress) != strings.TrimSpace(expectedAddr) {
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %q management_address changed during move (%q -> %q)", cur.Name, expectedAddr, cur.ManagementAddress))
+		}
+	}
+	expectedTargetCluster, _ := moveMeta["target_cluster_id"].(string)
+	expectedTargetCluster = strings.TrimSpace(expectedTargetCluster)
+	if expectedTargetCluster == "" {
+		expectedTargetCluster = strings.TrimSpace(op.ClusterID)
+	}
+	expectedTargetRole, _ := moveMeta["target_role"].(string)
+	expectedTargetRole = strings.TrimSpace(expectedTargetRole)
+
 	if rawLabels, ok := moveMeta["updated_manual_labels"].(map[string]any); ok && len(rawLabels) > 0 {
+		prevGen := cur.OperationGeneration
 		if cur.ManualLabels == nil {
 			cur.ManualLabels = map[string]string{}
 		}
@@ -1892,20 +1939,40 @@ func commitMoveMembership(ctx context.Context, tx store.Store, op *store.Operati
 		if err := inventory.ReconcileMachineMembership(ctx, tx, cur, forceMove); err != nil {
 			return err
 		}
-		if updated, gErr := tx.GetMachine(ctx, machineID); gErr == nil && updated.ClusterID != nil && *updated.ClusterID != "" && opAccess != nil {
-			if err := opAccess(ctx, tx, &store.Operation{ID: op.ID, Kind: op.Kind, ClusterID: *updated.ClusterID, Progress: op.Progress}, "report:maintenance_ready"); err != nil {
+		updated, gErr := tx.GetMachine(ctx, machineID)
+		if gErr != nil {
+			return gErr
+		}
+		resolvedCluster := derefStr(updated.ClusterID)
+		if resolvedCluster == "" {
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("updated_manual_labels for machine %q no longer match any destination cluster", updated.Name))
+		}
+		if expectedTargetCluster != "" && resolvedCluster != expectedTargetCluster {
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("updated_manual_labels for machine %q resolved to cluster %q, expected destination cluster %q", updated.Name, resolvedCluster, expectedTargetCluster))
+		}
+		if expectedTargetRole != "" && updated.Role != expectedTargetRole {
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("updated_manual_labels for machine %q resolved to role %q, expected destination role %q", updated.Name, updated.Role, expectedTargetRole))
+		}
+		if updated.OperationGeneration == prevGen {
+			updated.OperationGeneration++
+			if err := tx.UpdateMachine(ctx, updated); err != nil {
 				return err
 			}
 		}
-	} else if targetClusterID, _ := moveMeta["target_cluster_id"].(string); targetClusterID != "" {
 		if opAccess != nil {
-			if err := opAccess(ctx, tx, &store.Operation{ID: op.ID, Kind: op.Kind, ClusterID: targetClusterID, Progress: op.Progress}, "report:maintenance_ready"); err != nil {
+			if err := opAccess(ctx, tx, &store.Operation{ID: op.ID, Kind: op.Kind, ClusterID: resolvedCluster, Progress: op.Progress}, "report:maintenance_ready"); err != nil {
 				return err
 			}
 		}
-		cur.ClusterID = &targetClusterID
-		if targetRole, _ := moveMeta["target_role"].(string); targetRole != "" {
-			cur.Role = targetRole
+	} else if expectedTargetCluster != "" {
+		if opAccess != nil {
+			if err := opAccess(ctx, tx, &store.Operation{ID: op.ID, Kind: op.Kind, ClusterID: expectedTargetCluster, Progress: op.Progress}, "report:maintenance_ready"); err != nil {
+				return err
+			}
+		}
+		cur.ClusterID = &expectedTargetCluster
+		if expectedTargetRole != "" {
+			cur.Role = expectedTargetRole
 		}
 		cur.OperationGeneration++
 		if err := tx.UpdateMachine(ctx, cur); err != nil {
