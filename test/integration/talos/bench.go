@@ -55,6 +55,11 @@ type benchSampler struct {
 }
 
 func (e *Env) startBench() {
+	if path := benchFilePath(); path != "" {
+		if err := checkBenchFileWritable(path); err != nil {
+			e.T.Fatalf("bench: %v", err)
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &benchSampler{peakNode: map[string]float64{}, phases: map[string]float64{}, stop: cancel, done: make(chan struct{})}
 	e.bench = b
@@ -197,23 +202,59 @@ func (e *Env) finishBench(ctx context.Context) {
 		res.DiskMiB = round1(res.DiskMiB)
 	}
 
+	path := benchFilePath()
 	raw, err := json.Marshal(res)
 	if err != nil {
-		e.T.Logf("bench: marshal: %v", err)
+		if path != "" {
+			e.T.Errorf("bench: marshal result for requested SIGILS_IT_BENCH_FILE %s: %v", path, err)
+		} else {
+			e.T.Logf("bench: marshal: %v", err)
+		}
 		return
 	}
 	e.T.Logf("SIGILS_IT_BENCH %s", raw)
-	if path := strings.TrimSpace(os.Getenv("SIGILS_IT_BENCH_FILE")); path != "" {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644) //nolint:gosec // operator-chosen local results file
-		if err != nil {
-			e.T.Logf("bench: open %s: %v", path, err)
-			return
-		}
-		defer func() { _ = f.Close() }()
-		if _, err := fmt.Fprintf(f, "%s\n", raw); err != nil {
-			e.T.Logf("bench: write %s: %v", path, err)
+	if path != "" {
+		// An explicitly requested results file is an artifact of the run: failing to produce it
+		// fails the test rather than silently dropping the measurement.
+		if err := appendBenchLine(path, raw); err != nil {
+			e.T.Errorf("bench: %v", err)
 		}
 	}
+}
+
+// benchFilePath returns the operator-requested SIGILS_IT_BENCH_FILE, or "" when unset.
+func benchFilePath() string {
+	return strings.TrimSpace(os.Getenv("SIGILS_IT_BENCH_FILE"))
+}
+
+// appendBenchLine appends raw plus a newline to path, reporting open, write, and close failures.
+func appendBenchLine(path string, raw []byte) (err error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644) //nolint:gosec // operator-chosen local results file
+	if err != nil {
+		return fmt.Errorf("open SIGILS_IT_BENCH_FILE %s: %w", path, err)
+	}
+	defer func() {
+		if cErr := f.Close(); cErr != nil && err == nil {
+			err = fmt.Errorf("close SIGILS_IT_BENCH_FILE %s: %w", path, cErr)
+		}
+	}()
+	if _, err := fmt.Fprintf(f, "%s\n", raw); err != nil {
+		return fmt.Errorf("write SIGILS_IT_BENCH_FILE %s: %w", path, err)
+	}
+	return nil
+}
+
+// checkBenchFileWritable verifies up front that path can be opened for appending, so an
+// unwritable results file fails before a long live run instead of after it.
+func checkBenchFileWritable(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644) //nolint:gosec // operator-chosen local results file
+	if err != nil {
+		return fmt.Errorf("open SIGILS_IT_BENCH_FILE %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close SIGILS_IT_BENCH_FILE %s: %w", path, err)
+	}
+	return nil
 }
 
 func round1(v float64) float64 { return float64(int64(v*10+0.5)) / 10 }

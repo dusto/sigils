@@ -124,7 +124,7 @@ The suites stay local-only for now. If they are wired into CI later, a standard 
 | `SIGILS_IT_KEEP_ON_FAIL` | unset | `1` keeps containers and the network after a failure for debugging |
 | `SIGILS_IT_INCLUDE_K8S_UPGRADE` | unset | `1` enables the slow live `UpgradeKubernetes` test |
 | `SIGILS_IT_K8S_UPGRADE_FROM` / `_TO` | `1.37.0` / Talos default (`1.37.1`) | Kubernetes versions for the upgrade test |
-| `SIGILS_IT_BENCH_FILE` | unset (`./sigils-it-bench.jsonl` via `make test-integration-bench`) | Append one JSON benchmark line per test |
+| `SIGILS_IT_BENCH_FILE` | unset (`./sigils-it-bench.jsonl` via `make test-integration-bench`) | Append one JSON benchmark line per test; the test fails if the file cannot be written |
 | `SIGILS_TEST_POSTGRES_DSN` (with `SIGILS_IT_STORE=sqlite`) | unset | Migration test imports into this PostgreSQL database (truncated) instead of a second SQLite |
 
 ## Debugging

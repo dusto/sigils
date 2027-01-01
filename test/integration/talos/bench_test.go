@@ -151,3 +151,32 @@ func TestFinishBenchSkipsSkippedTests(t *testing.T) {
 		})
 	}
 }
+
+func TestBenchFileWriteFailuresAreReported(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist", "bench.jsonl")
+	if err := checkBenchFileWritable(missingDir); err == nil {
+		t.Fatalf("checkBenchFileWritable(%s) succeeded, want error for nonexistent directory", missingDir)
+	}
+	if err := appendBenchLine(missingDir, []byte(`{"test":"x"}`)); err == nil {
+		t.Fatalf("appendBenchLine(%s) succeeded, want error for nonexistent directory", missingDir)
+	}
+
+	ok := filepath.Join(t.TempDir(), "bench.jsonl")
+	if err := checkBenchFileWritable(ok); err != nil {
+		t.Fatalf("checkBenchFileWritable: %v", err)
+	}
+	if err := appendBenchLine(ok, []byte(`{"test":"a"}`)); err != nil {
+		t.Fatalf("appendBenchLine a: %v", err)
+	}
+	if err := appendBenchLine(ok, []byte(`{"test":"b"}`)); err != nil {
+		t.Fatalf("appendBenchLine b: %v", err)
+	}
+	data, err := os.ReadFile(ok)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	// The preflight must not leave blank lines in the JSONL results.
+	if got, want := string(data), "{\"test\":\"a\"}\n{\"test\":\"b\"}\n"; got != want {
+		t.Fatalf("bench file = %q, want %q", got, want)
+	}
+}
