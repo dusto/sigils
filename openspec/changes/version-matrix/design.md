@@ -19,8 +19,11 @@ cmd                        `sigils versions …`, server wiring, `versions:` con
 - **Supported ranges.** `SupportedRange(talosMinor)` probes `SupportedWith` across Kubernetes minors, so no
   hand-maintained table exists. The range is used only for messages and listing; `CheckPair` always calls the SDK
   directly with the full patch version.
-- **One-minor rule (`S-0014 R2`).** Talos: `|target.minor − current.minor| ≤ 1` and same major, then
-  `TalosVersion.UpgradeableFrom(current)`. Kubernetes: `target.minor ∈ {current.minor, current.minor+1}`;
+- **One-minor rule (`S-0014 R2`).** Talos: `|target.minor − current.minor| ≤ 1` and same major; any patch of
+  the target minor is allowed, so `v1.13.0 → v1.14.9` is a single step. `TalosVersion.UpgradeableFrom(current)`
+  then runs only as an extra guard (denied host versions, downgrade bounds). Its `MinimumHostUpgradeVersion`
+  (e.g. 1.12 for Talos 1.14) describes which older nodes still work alongside a newer Talos during a rolling
+  upgrade and never permits skipping a minor. Kubernetes: `target.minor ∈ {current.minor, current.minor+1}`;
   patch downgrades within a minor are allowed.
 - **Cross-checks.** A Talos upgrade also runs `CheckPair(target, clusterK8s)`; if Kubernetes is too old the error
   says to upgrade Kubernetes first. A Kubernetes upgrade runs `CheckPair(clusterTalos, target)`; if the target is
