@@ -1212,7 +1212,7 @@ func TestGetOperationRecoversCrashedLocalExecutorUnknownStatus(t *testing.T) {
 		exec.startErr = connect.NewError(connect.CodeUnavailable, context.DeadlineExceeded)
 		if _, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 			ClusterId:          cID,
-			TargetTalosVersion: "v1.15.0",
+			TargetTalosVersion: "v1.14.10",
 		})); err == nil {
 			t.Fatalf("expected UpgradeTalos to fail when StartOperation errors")
 		}
@@ -1678,7 +1678,7 @@ func TestParallelOperationFailureOrCancellationReleasesSiblingMachines(t *testin
 
 			upg, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 				ClusterId:          cID,
-				TargetTalosVersion: "v1.15.0",
+				TargetTalosVersion: "v1.14.10",
 			}))
 			if err != nil {
 				t.Fatalf("UpgradeTalos: %v", err)
@@ -1877,7 +1877,7 @@ func TestUpgradeTalosGroupsIdenticallyNamedFailureDomainsAcrossSitesSeparately(t
 
 	upgResp, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 		ClusterId:          cResp.Msg.GetCluster().GetId(),
-		TargetTalosVersion: "v1.15.0",
+		TargetTalosVersion: "v1.14.10",
 		FailureDomainKind:  "cab-pair",
 	}))
 	if err != nil {

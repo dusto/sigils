@@ -15,29 +15,37 @@ import (
 	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
+	"github.com/dusto/sigils/internal/versions/catalog"
 )
 
 // ClusterHandler implements sigilsv1connect.ClusterServiceHandler.
 type ClusterHandler struct {
-	store store.Store
-	km    sigilscrypto.KeyManager
+	store    store.Store
+	km       sigilscrypto.KeyManager
+	versions *catalog.Catalog
 }
 
 // NewClusterHandler constructs or executes NewClusterHandler.
 func NewClusterHandler(s store.Store, km sigilscrypto.KeyManager) *ClusterHandler {
-	return &ClusterHandler{store: s, km: km}
+	return &ClusterHandler{store: s, km: km, versions: catalog.New(s, nil, nil)}
+}
+
+// SetVersionCatalog sets the catalog used to resolve and check cluster versions (S-0014).
+func (h *ClusterHandler) SetVersionCatalog(c *catalog.Catalog) {
+	if c != nil {
+		h.versions = c
+	}
 }
 
 // CreateCluster handles the CreateCluster ConnectRPC method.
 func (h *ClusterHandler) CreateCluster(ctx context.Context, req *connect.Request[sigilsv1.CreateClusterRequest]) (*connect.Response[sigilsv1.CreateClusterResponse], error) {
-	talosVer := req.Msg.GetTalosVersion()
-	if talosVer == "" {
-		talosVer = "v1.14.9"
+	// Missing versions come from the resolved default (or the newest release compatible with the
+	// one given); the pair must pass the SDK check before anything is generated (S-0014 R1, R3, R4).
+	pair, err := h.versions.ResolveClusterVersions(ctx, req.Msg.GetTalosVersion(), req.Msg.GetKubernetesVersion())
+	if err != nil {
+		return nil, toConnectErr(err)
 	}
-	k8sVer := req.Msg.GetKubernetesVersion()
-	if k8sVer == "" {
-		k8sVer = "v1.33.0"
-	}
+	talosVer, k8sVer := pair.Talos, pair.Kubernetes
 	bundle, err := talos.GenerateSecretsBundle(talosVer)
 	if err != nil {
 		return nil, toConnectErr(err)
@@ -90,6 +98,10 @@ func (h *ClusterHandler) ImportCluster(ctx context.Context, req *connect.Request
 	if len(req.Msg.GetSecretsBundleJson()) == 0 {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("secrets_bundle_json is required"))
 	}
+	pair, err := h.versions.ResolveClusterVersions(ctx, req.Msg.GetTalosVersion(), req.Msg.GetKubernetesVersion())
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
 	var bundle secrets.Bundle
 	if err := json.Unmarshal(req.Msg.GetSecretsBundleJson(), &bundle); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid secrets_bundle_json: %w", err))
@@ -107,8 +119,8 @@ func (h *ClusterHandler) ImportCluster(ctx context.Context, req *connect.Request
 	c := &store.Cluster{
 		Name:                 req.Msg.GetName(),
 		Endpoint:             req.Msg.GetEndpoint(),
-		TalosVersion:         req.Msg.GetTalosVersion(),
-		KubernetesVersion:    req.Msg.GetKubernetesVersion(),
+		TalosVersion:         pair.Talos,
+		KubernetesVersion:    pair.Kubernetes,
 		InstallerRegistry:    req.Msg.GetInstallerRegistry(),
 		DefaultSchematicID:   req.Msg.GetDefaultSchematicId(),
 		KubeconfigAuth:       kcAuth,
@@ -210,6 +222,15 @@ func (h *ClusterHandler) UpdateCluster(ctx context.Context, req *connect.Request
 		}
 		if req.Msg.GetReconcilePolicy() != "" {
 			c.ReconcilePolicy = req.Msg.GetReconcilePolicy()
+		}
+		if req.Msg.GetTalosVersion() != "" || req.Msg.GetKubernetesVersion() != "" {
+			// Version edits must leave a supported pair; moving versions normally goes through
+			// UpgradeTalos / UpgradeKubernetes, which also enforce the upgrade path (S-0014 R1).
+			pair, err := h.versions.ResolveClusterVersions(store.WithTxStore(ctx, tx), c.TalosVersion, c.KubernetesVersion)
+			if err != nil {
+				return err
+			}
+			c.TalosVersion, c.KubernetesVersion = pair.Talos, pair.Kubernetes
 		}
 		if err := tx.UpdateCluster(ctx, c); err != nil {
 			return err

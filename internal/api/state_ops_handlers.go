@@ -24,6 +24,7 @@ import (
 	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
+	"github.com/dusto/sigils/internal/versions/catalog"
 )
 
 // StateHandler implements sigilsv1connect.StateServiceHandler.
@@ -252,6 +253,7 @@ type OperationsHandler struct {
 	callbackEndpoint    string
 	opAccess            OpAccessFunc
 	localOpLeaseTimeout time.Duration
+	versions            *catalog.Catalog
 }
 
 // NewOperationsHandler constructs or executes NewOperationsHandler.
@@ -266,6 +268,14 @@ func NewOperationsHandler(s store.Store, engine *talos.Engine, exec plugin.Execu
 		broker:              broker,
 		callbackEndpoint:    callbackEndpoint,
 		localOpLeaseTimeout: defaultLocalOpLeaseTimeout,
+		versions:            catalog.New(s, nil, nil),
+	}
+}
+
+// SetVersionCatalog sets the catalog used to validate upgrade targets (S-0014).
+func (h *OperationsHandler) SetVersionCatalog(c *catalog.Catalog) {
+	if c != nil {
+		h.versions = c
 	}
 }
 
@@ -848,6 +858,11 @@ func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Reque
 	if req.Msg.GetTargetTalosVersion() == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("target_talos_version is required"))
 	}
+	// Reject unsupported or minor-skipping targets before planning any wave (S-0014 R1, R2, R3).
+	targetVersion, err := h.versions.CheckTalosUpgrade(ctx, c, req.Msg.GetTargetTalosVersion())
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
 	ms, err := h.store.ListMachines(ctx, store.MachineFilter{ClusterID: c.ID})
 	if err != nil {
 		return nil, toConnectErr(err)
@@ -937,7 +952,7 @@ func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Reque
 	for _, m := range ordered {
 		ids = append(ids, m.ID)
 		machineGens[m.ID] = m.OperationGeneration
-		resolved, rErr := h.engine.ResolveMachineUpgradeTarget(ctx, m.ID, req.Msg.GetTargetTalosVersion())
+		resolved, rErr := h.engine.ResolveMachineUpgradeTarget(ctx, m.ID, targetVersion)
 		if rErr != nil {
 			return nil, toConnectErr(rErr)
 		}
@@ -948,7 +963,7 @@ func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Reque
 		upgradeTargets[m.ID] = map[string]any{
 			"installer_image":   resolved.InstallerImage,
 			"schematic_id":      resolved.SchematicID,
-			"target_version":    req.Msg.GetTargetTalosVersion(),
+			"target_version":    targetVersion,
 			"role":              m.Role,
 			"name":              m.Name,
 			"failure_domain":    dom.label,
@@ -964,7 +979,7 @@ func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Reque
 		Kind:              "UPGRADE_TALOS",
 		ClusterID:         c.ID,
 		MachineIDs:        ids,
-		TargetVersion:     req.Msg.GetTargetTalosVersion(),
+		TargetVersion:     targetVersion,
 		FailureDomainKind: req.Msg.GetFailureDomainKind(),
 		Status:            "PENDING",
 		Progress:          progress,
@@ -973,7 +988,7 @@ func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Reque
 		Kind:                    "UPGRADE_TALOS",
 		ClusterId:               c.ID,
 		MachineIds:              ids,
-		TargetVersion:           req.Msg.GetTargetTalosVersion(),
+		TargetVersion:           targetVersion,
 		FailureDomainKind:       req.Msg.GetFailureDomainKind(),
 		MaxConcurrencyPerDomain: req.Msg.GetMaxConcurrencyPerDomain(),
 		DryRun:                  req.Msg.GetDryRun(),
@@ -993,6 +1008,12 @@ func (h *OperationsHandler) UpgradeKubernetes(ctx context.Context, req *connect.
 	if req.Msg.GetTargetK8SVersion() == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("target_k8s_version is required"))
 	}
+	// Reject minor skips, cross-minor downgrades, and targets the cluster's Talos cannot run
+	// before dispatching (S-0014 R1, R2).
+	targetVersion, err := h.versions.CheckKubernetesUpgrade(ctx, c, req.Msg.GetTargetK8SVersion())
+	if err != nil {
+		return nil, toConnectErr(err)
+	}
 	ms, err := h.store.ListMachines(ctx, store.MachineFilter{ClusterID: c.ID})
 	if err != nil {
 		return nil, toConnectErr(err)
@@ -1010,7 +1031,7 @@ func (h *OperationsHandler) UpgradeKubernetes(ctx context.Context, req *connect.
 		Kind:          "UPGRADE_KUBERNETES",
 		ClusterID:     c.ID,
 		MachineIDs:    ids,
-		TargetVersion: req.Msg.GetTargetK8SVersion(),
+		TargetVersion: targetVersion,
 		Status:        "PENDING",
 		Progress:      progress,
 	}
@@ -1018,7 +1039,7 @@ func (h *OperationsHandler) UpgradeKubernetes(ctx context.Context, req *connect.
 		Kind:          "UPGRADE_KUBERNETES",
 		ClusterId:     c.ID,
 		MachineIds:    ids,
-		TargetVersion: req.Msg.GetTargetK8SVersion(),
+		TargetVersion: targetVersion,
 		DryRun:        req.Msg.GetDryRun(),
 	})
 	if err != nil {

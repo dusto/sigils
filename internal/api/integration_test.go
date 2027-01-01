@@ -499,50 +499,50 @@ func TestMultiMachineOperationProgressWatchAndMembershipValidation(t *testing.T)
 
 	upgB, err := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 		ClusterId:          cID,
-		TargetTalosVersion: "v1.15.0",
+		TargetTalosVersion: "v1.14.11",
 	}))
 	if err != nil {
 		t.Fatalf("UpgradeTalos B: %v", err)
 	}
 	for _, id := range []string{m1ID, m2ID} {
 		if _, err := opsCli.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-			OperationId: upgB.Msg.GetOperation().GetId(), MachineId: id, Status: "SUCCEEDED", ObservedTalosVersion: "v1.15.0",
+			OperationId: upgB.Msg.GetOperation().GetId(), MachineId: id, Status: "SUCCEEDED", ObservedTalosVersion: "v1.14.11",
 		})); err != nil {
 			t.Fatalf("ReportOperationProgress B (%s): %v", id, err)
 		}
 	}
 	gotC, _ = clusterCli.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: cID}))
-	if gotC.Msg.GetCluster().GetTalosVersion() != "v1.15.0" {
-		t.Fatalf("expected cluster TalosVersion v1.15.0 after upgrade B, got %q", gotC.Msg.GetCluster().GetTalosVersion())
+	if gotC.Msg.GetCluster().GetTalosVersion() != "v1.14.11" {
+		t.Fatalf("expected cluster TalosVersion v1.14.11 after upgrade B, got %q", gotC.Msg.GetCluster().GetTalosVersion())
 	}
 
-	// Retry upgrade A's terminal SUCCEEDED callback: MUST be idempotent and MUST NOT roll back v1.15.0 -> v1.14.10!
+	// Retry upgrade A's terminal SUCCEEDED callback: MUST be idempotent and MUST NOT roll back v1.14.11 -> v1.14.10!
 	if _, err := opsCli.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
 		OperationId: upgA.Msg.GetOperation().GetId(), MachineId: m2ID, Status: "SUCCEEDED", ObservedTalosVersion: "v1.14.10",
 	})); err != nil {
 		t.Fatalf("expected idempotent retry of terminal callback to succeed, got %v", err)
 	}
 	gotC, _ = clusterCli.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: cID}))
-	if gotC.Msg.GetCluster().GetTalosVersion() != "v1.15.0" {
+	if gotC.Msg.GetCluster().GetTalosVersion() != "v1.14.11" {
 		t.Fatalf("retried terminal callback rolled back cluster TalosVersion to %q", gotC.Msg.GetCluster().GetTalosVersion())
 	}
 
-	// Overlapping upgrades C (v1.15.0 -> v1.15.1) and D (v1.15.0 -> v1.16.0): D completes first, then C completes.
-	// C MUST NOT roll back v1.16.0 to v1.15.1 because C no longer owns the v1.15.0 transition.
-	upgC, _ := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: cID, TargetTalosVersion: "v1.15.1"}))
-	upgD, _ := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: cID, TargetTalosVersion: "v1.16.0"}))
+	// Overlapping upgrades C (v1.14.11 -> v1.14.12) and D (v1.14.11 -> v1.14.13): D completes first, then C completes.
+	// C MUST NOT roll back v1.14.13 to v1.14.12 because C no longer owns the v1.14.11 transition.
+	upgC, _ := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: cID, TargetTalosVersion: "v1.14.12"}))
+	upgD, _ := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: cID, TargetTalosVersion: "v1.14.13"}))
 	for _, id := range []string{m1ID, m2ID} {
 		_, _ = opsCli.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-			OperationId: upgD.Msg.GetOperation().GetId(), MachineId: id, Status: "SUCCEEDED", ObservedTalosVersion: "v1.16.0",
+			OperationId: upgD.Msg.GetOperation().GetId(), MachineId: id, Status: "SUCCEEDED", ObservedTalosVersion: "v1.14.13",
 		}))
 	}
 	for _, id := range []string{m1ID, m2ID} {
 		_, _ = opsCli.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-			OperationId: upgC.Msg.GetOperation().GetId(), MachineId: id, Status: "SUCCEEDED", ObservedTalosVersion: "v1.15.1",
+			OperationId: upgC.Msg.GetOperation().GetId(), MachineId: id, Status: "SUCCEEDED", ObservedTalosVersion: "v1.14.12",
 		}))
 	}
 	gotC, _ = clusterCli.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: cID}))
-	if gotC.Msg.GetCluster().GetTalosVersion() != "v1.16.0" {
+	if gotC.Msg.GetCluster().GetTalosVersion() != "v1.14.13" {
 		t.Fatalf("overlapping stale upgrade rolled back cluster TalosVersion to %q", gotC.Msg.GetCluster().GetTalosVersion())
 	}
 

@@ -81,12 +81,15 @@ func NewServices(deps Dependencies) *Services {
 	opsHandler := NewOperationsHandler(deps.Store, deps.TalosEngine, deps.Executor, NewOperationBroker(), deps.CallbackEndpoint)
 	opsHandler.SetOpAccess(deps.OpAccess)
 	opsHandler.SetExecutorIdentity(deps.ExecutorIssuer, deps.ExecutorSubject)
+	opsHandler.SetVersionCatalog(deps.VersionCatalog)
+	clusterHandler := NewClusterHandler(deps.Store, deps.KeyManager)
+	clusterHandler.SetVersionCatalog(deps.VersionCatalog)
 	return &Services{
 		Topology:   NewTopologyHandler(deps.Store),
 		Machine:    NewMachineHandler(deps.Store, deps.EnricherRouter),
 		Pool:       poolHandler,
 		LabelRule:  NewLabelRuleHandler(deps.Store, deps.CELEngine),
-		Cluster:    NewClusterHandler(deps.Store, deps.KeyManager),
+		Cluster:    clusterHandler,
 		Patch:      NewPatchHandler(deps.Store),
 		Schematic:  NewSchematicHandler(deps.Store),
 		Config:     cfgHandler,

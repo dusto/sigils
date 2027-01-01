@@ -8,7 +8,7 @@
 3. [x] `VersionService` proto, `rpc_auth`, handlers, and `sigils versions` CLI. Add
    `sigils_version_default_info`, `sigils_version_default_invalid`, and `sigils_version_default_changes_total`
    (`S-0003 R3`, `S-0012 R1`, `S-0014 R4`).
-4. [ ] Wire checks into `CreateCluster`, `ImportCluster`, `UpdateCluster`, `UpgradeTalos`, and
+4. [x] Wire checks into `CreateCluster`, `ImportCluster`, `UpdateCluster`, `UpgradeTalos`, and
    `UpgradeKubernetes`; drop the hardcoded literals.
 5. [ ] Phase 2 sync: releases and Image Factory data, `SyncVersions`, `GetSyncStatus`, `GetTalosRelease`,
    advisory-lock leadership, all sync metrics, example `PrometheusRule`. Tests use `httptest` upstreams (success,

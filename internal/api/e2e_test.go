@@ -388,7 +388,7 @@ func TestRemoteMoveCommitsMembershipOnlyOnMaintenanceReady(t *testing.T) {
 	// Verify UpgradeTalos populates secret-free target-version upgrade_targets (NOT cluster's old version).
 	upgResp, err := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 		ClusterId:          dstID,
-		TargetTalosVersion: "v1.15.0",
+		TargetTalosVersion: "v1.14.10",
 	}))
 	if err != nil {
 		t.Fatalf("UpgradeTalos: %v", err)
@@ -400,8 +400,8 @@ func TestRemoteMoveCommitsMembershipOnlyOnMaintenanceReady(t *testing.T) {
 	targets, _ := prog["upgrade_targets"].(map[string]any)
 	entry, _ := targets[mID].(map[string]any)
 	img, _ := entry["installer_image"].(string)
-	if !strings.HasSuffix(img, ":v1.15.0") {
-		t.Fatalf("expected secret-free upgrade_targets installer_image to use target v1.15.0 (not cluster v1.14.9), got %q", img)
+	if !strings.HasSuffix(img, ":v1.14.10") {
+		t.Fatalf("expected secret-free upgrade_targets installer_image to use target v1.14.10 (not cluster v1.14.9), got %q", img)
 	}
 
 	// Verify an executor-worker scoped only to srcID cannot commit a move from dstID -> srcID,
