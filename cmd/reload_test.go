@@ -2471,9 +2471,6 @@ func TestRunBoundedDebounceAppliesReloadUnderContinuousUnrelatedWrites(t *testin
 	case <-time.After(2 * time.Second):
 		t.Fatalf("continuous unrelated writes starved config reload beyond max debounce bound")
 	}
-	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got < 1 {
-		t.Fatalf("expected config reload success >= 1, got %v", got)
-	}
 
 	stopNoise()
 	<-noiseDone
@@ -2485,6 +2482,9 @@ func TestRunBoundedDebounceAppliesReloadUnderContinuousUnrelatedWrites(t *testin
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("Run did not exit on cancel")
+	}
+	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got < 1 {
+		t.Fatalf("expected config reload success >= 1, got %v", got)
 	}
 }
 
