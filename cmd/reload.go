@@ -447,12 +447,8 @@ func (rc *reloadController) ReloadTLS() (bool, error) {
 	return reloaded, nil
 }
 
-// ReloadConfig validates and atomically swaps changed server configuration components,
+// reloadConfig validates and atomically swaps changed server configuration components,
 // retaining last-known-good state on any validation, parse, or discovery error (S-0013 R3).
-func (rc *reloadController) ReloadConfig(ctx context.Context, force bool) (bool, error) {
-	return rc.reloadConfig(ctx, force, false)
-}
-
 func (rc *reloadController) reloadConfig(ctx context.Context, force, applyTLSOnUnchanged bool) (bool, error) {
 	if rc.cfg.ConfigFile == "" {
 		return false, nil

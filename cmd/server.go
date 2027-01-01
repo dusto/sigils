@@ -93,13 +93,10 @@ type ServerConfigFile struct {
 	} `yaml:"boot_http"`
 }
 
-// BuildEnricherRouter constructs an EnricherRouter from declarative server enricher configs
+// buildEnricherRouter constructs an EnricherRouter from declarative server enricher configs
 // (built-in static_file/http_webhook/dns, remote grpc, and Unix-socket subprocess plugins — S-0008 R1, R2).
-func BuildEnricherRouter(ctx context.Context, st store.Store, cel *inventory.CELEngine, cfgs []EnricherConfig) (*inventory.EnricherRouter, func() error, error) {
-	return buildEnricherRouterWithFiles(ctx, ctx, st, cel, cfgs, nil)
-}
-
-func buildEnricherRouterWithFiles(lifeCtx, startupCtx context.Context, st store.Store, cel *inventory.CELEngine, cfgs []EnricherConfig, preRead map[string][]byte) (*inventory.EnricherRouter, func() error, error) {
+// preRead supplies already-read file contents (may be nil).
+func buildEnricherRouter(lifeCtx, startupCtx context.Context, st store.Store, cel *inventory.CELEngine, cfgs []EnricherConfig, preRead map[string][]byte) (*inventory.EnricherRouter, func() error, error) {
 	enrichers, cleanup, err := buildEnrichersWithFiles(lifeCtx, startupCtx, cfgs, preRead)
 	if err != nil {
 		return nil, nil, err
@@ -509,7 +506,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			// Keep startup-created subprocess enrichers alive across SIGTERM / ShutdownDelay / request drain,
 			// matching reloaded subprocess enrichers; only their initial startup wait uses the signal ctx.
 			subprocLifeCtx, cancelSubprocLife := context.WithCancel(context.Background())
-			enricherRouter, rawCleanupEnrichers, err := buildEnricherRouterWithFiles(subprocLifeCtx, ctx, st, celEng, fileCfg.Enrichers, initialWatchedFiles)
+			enricherRouter, rawCleanupEnrichers, err := buildEnricherRouter(subprocLifeCtx, ctx, st, celEng, fileCfg.Enrichers, initialWatchedFiles)
 			if err != nil {
 				cancelSubprocLife()
 				return fmt.Errorf("init enrichers: %w", err)

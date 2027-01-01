@@ -448,9 +448,9 @@ enrichers:
 	if err := yaml.Unmarshal([]byte(rawYAML), &fileCfg); err != nil {
 		t.Fatalf("yaml.Unmarshal: %v", err)
 	}
-	router, cleanup, err := BuildEnricherRouter(ctx, st, celEng, fileCfg.Enrichers)
+	router, cleanup, err := buildEnricherRouter(ctx, ctx, st, celEng, fileCfg.Enrichers, nil)
 	if err != nil {
-		t.Fatalf("BuildEnricherRouter: %v", err)
+		t.Fatalf("buildEnricherRouter: %v", err)
 	}
 	defer func() { _ = cleanup() }()
 

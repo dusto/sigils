@@ -686,12 +686,12 @@ enrichers:
 		t.Fatalf("WriteFile v2: %v", err)
 	}
 
-	reloaded, err := rc.ReloadConfig(ctx, false)
+	reloaded, err := rc.reloadConfig(ctx, false, false)
 	if err != nil || !reloaded {
-		t.Fatalf("ReloadConfig subprocess enricher: reloaded=%v err=%v", reloaded, err)
+		t.Fatalf("reloadConfig subprocess enricher: reloaded=%v err=%v", reloaded, err)
 	}
 
-	// ReloadConfig has returned and cancelled its internal reloadCtx; the replacement subprocess MUST stay alive.
+	// reloadConfig has returned and cancelled its internal reloadCtx; the replacement subprocess MUST stay alive.
 	time.Sleep(100 * time.Millisecond)
 
 	res, err := router.EnrichMachine(ctx, m.ID, false)
@@ -774,8 +774,8 @@ func TestReloadConfigAtomicallyValidatesTLSAndRetriesOnNextPoll(t *testing.T) {
 	yamlV2 := "tls:\n  cert_file: " + cert2Path + "\n  key_file: " + key2Path + "\nboot_http:\n  enabled: true\n  provisioning_token: token-v2\n"
 	_ = os.WriteFile(cfgPath, []byte(yamlV2), 0o600)
 
-	if reloaded, err := rc.ReloadConfig(ctx, false); err == nil || reloaded {
-		t.Fatalf("expected ReloadConfig to fail when updated TLS cert is empty, got reloaded=%v err=%v", reloaded, err)
+	if reloaded, err := rc.reloadConfig(ctx, false, false); err == nil || reloaded {
+		t.Fatalf("expected reloadConfig to fail when updated TLS cert is empty, got reloaded=%v err=%v", reloaded, err)
 	}
 	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "error"); got != 1 {
 		t.Fatalf("expected config reload error counter=1, got %v", got)
@@ -794,9 +794,9 @@ func TestReloadConfigAtomicallyValidatesTLSAndRetriesOnNextPoll(t *testing.T) {
 
 	// Now fix tlsDir2 WITHOUT touching server.yaml again; next poll (force=false) MUST retry and succeed!
 	_ = os.WriteFile(cert2Path, cert2, 0o600)
-	reloaded, err := rc.ReloadConfig(ctx, false)
+	reloaded, err := rc.reloadConfig(ctx, false, false)
 	if err != nil || !reloaded {
-		t.Fatalf("expected next poll ReloadConfig to succeed after fixing TLS files, got reloaded=%v err=%v", reloaded, err)
+		t.Fatalf("expected next poll reloadConfig to succeed after fixing TLS files, got reloaded=%v err=%v", reloaded, err)
 	}
 	if !tlsReloader.LeafNotAfter().After(prevExp) {
 		t.Fatalf("expected TLS leaf expiry to advance after retry: prev=%v cur=%v", prevExp, tlsReloader.LeafNotAfter())
@@ -854,7 +854,7 @@ func TestReloadConfigFingerprintsParsedBytesNotRereadFile(t *testing.T) {
 	defer func() { _ = rc.Close() }()
 
 	// Swap to v2, and simulate a concurrent Kubernetes ..data swap to v3 immediately after
-	// ReloadConfig reads v2 (before fingerprinting completes).
+	// reloadConfig reads v2 (before fingerprinting completes).
 	writeK8sMountVersion(t, cfgDir, "..v2", map[string][]byte{"server.yaml": []byte(yamlV2)})
 	swapped := false
 	rc.afterConfigRead = func() {
@@ -864,9 +864,9 @@ func TestReloadConfigFingerprintsParsedBytesNotRereadFile(t *testing.T) {
 		}
 	}
 
-	reloaded, err := rc.ReloadConfig(ctx, false)
+	reloaded, err := rc.reloadConfig(ctx, false, false)
 	if err != nil || !reloaded {
-		t.Fatalf("first ReloadConfig (v2): reloaded=%v err=%v", reloaded, err)
+		t.Fatalf("first reloadConfig (v2): reloaded=%v err=%v", reloaded, err)
 	}
 	// First reload applied v2.
 	req := httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
@@ -878,9 +878,9 @@ func TestReloadConfigFingerprintsParsedBytesNotRereadFile(t *testing.T) {
 	}
 
 	// Next poll (force=false) MUST detect v3 because the first reload fingerprinted v2's parsed bytes, NOT v3!
-	reloaded, err = rc.ReloadConfig(ctx, false)
+	reloaded, err = rc.reloadConfig(ctx, false, false)
 	if err != nil || !reloaded {
-		t.Fatalf("second ReloadConfig MUST detect v3 rotation instead of missing it: reloaded=%v err=%v", reloaded, err)
+		t.Fatalf("second reloadConfig MUST detect v3 rotation instead of missing it: reloaded=%v err=%v", reloaded, err)
 	}
 	req3 := httptest.NewRequest(http.MethodGet, "/machineconfig", nil)
 	req3.Header.Set("X-Sigils-Provisioning-Token", "token-v3")
@@ -934,8 +934,8 @@ func TestReloadConfigDisablingBootHTTPPreservesActiveGuards(t *testing.T) {
 	// Remove the entire boot_http section (disabling it in YAML while the listener stays open until restart).
 	yamlV2 := "reconcile:\n  disabled: true\n"
 	_ = os.WriteFile(cfgPath, []byte(yamlV2), 0o600)
-	if reloaded, err := rc.ReloadConfig(ctx, false); err != nil || !reloaded {
-		t.Fatalf("ReloadConfig removing boot_http: reloaded=%v err=%v", reloaded, err)
+	if reloaded, err := rc.reloadConfig(ctx, false, false); err != nil || !reloaded {
+		t.Fatalf("reloadConfig removing boot_http: reloaded=%v err=%v", reloaded, err)
 	}
 
 	assertGuardsIntact := func(stage string) {
@@ -963,8 +963,8 @@ func TestReloadConfigDisablingBootHTTPPreservesActiveGuards(t *testing.T) {
 	// Perform a second reload while boot_http remains removed; guards MUST STILL stay intact!
 	yamlV3 := "reconcile:\n  disabled: false\n"
 	_ = os.WriteFile(cfgPath, []byte(yamlV3), 0o600)
-	if reloaded, err := rc.ReloadConfig(ctx, false); err != nil || !reloaded {
-		t.Fatalf("second ReloadConfig with boot_http absent: reloaded=%v err=%v", reloaded, err)
+	if reloaded, err := rc.reloadConfig(ctx, false, false); err != nil || !reloaded {
+		t.Fatalf("second reloadConfig with boot_http absent: reloaded=%v err=%v", reloaded, err)
 	}
 	assertGuardsIntact("after second reload with boot_http still absent")
 }
@@ -1055,9 +1055,9 @@ auth:
 	}
 
 	// Non-forced reload MUST detect the startup-window jwt.pub rotation instead of missing it!
-	reloaded, err := rc.ReloadConfig(ctx, false)
+	reloaded, err := rc.reloadConfig(ctx, false, false)
 	if err != nil || !reloaded {
-		t.Fatalf("expected ReloadConfig to detect jwt.pub rotation during startup, got reloaded=%v err=%v", reloaded, err)
+		t.Fatalf("expected reloadConfig to detect jwt.pub rotation during startup, got reloaded=%v err=%v", reloaded, err)
 	}
 	if _, err := chain.Authenticate(ctx, hdr(jwt2)); err != nil {
 		t.Fatalf("expected jwt2 to authenticate after reload: %v", err)
@@ -1124,8 +1124,8 @@ func TestReloadConfigRejectsDroppingYAMLTLSKeypair(t *testing.T) {
 	yamlV2 := "tls:\n  require_client_cert: true\nboot_http:\n  enabled: true\n  provisioning_token: token-v2\n"
 	_ = os.WriteFile(cfgPath, []byte(yamlV2), 0o600)
 
-	if reloaded, err := rc.ReloadConfig(ctx, false); err == nil || reloaded {
-		t.Fatalf("expected ReloadConfig to fail when both YAML TLS paths are dropped, got reloaded=%v err=%v", reloaded, err)
+	if reloaded, err := rc.reloadConfig(ctx, false, false); err == nil || reloaded {
+		t.Fatalf("expected reloadConfig to fail when both YAML TLS paths are dropped, got reloaded=%v err=%v", reloaded, err)
 	}
 	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "error"); got != 1 {
 		t.Fatalf("expected config reload error counter=1, got %v", got)
@@ -1474,7 +1474,7 @@ func TestStartupSubprocessEnricherSurvivesSIGTERMUntilDrainFinishes(t *testing.T
 	subprocLifeCtx, cancelSubprocLife := context.WithCancel(context.Background())
 	defer cancelSubprocLife()
 
-	router, rawCleanup, err := buildEnricherRouterWithFiles(subprocLifeCtx, signalCtx, st, celEng, []EnricherConfig{{
+	router, rawCleanup, err := buildEnricherRouter(subprocLifeCtx, signalCtx, st, celEng, []EnricherConfig{{
 		Name:   "startup-subproc",
 		Type:   "subprocess",
 		Binary: exe,
@@ -1482,7 +1482,7 @@ func TestStartupSubprocessEnricherSurvivesSIGTERMUntilDrainFinishes(t *testing.T
 		Env:    []string{"SIGILS_TEST_CMD_SUBPROCESS_ENRICHER=startup-v1"},
 	}}, nil)
 	if err != nil {
-		t.Fatalf("buildEnricherRouterWithFiles: %v", err)
+		t.Fatalf("buildEnricherRouter: %v", err)
 	}
 	defer func() {
 		cancelSubprocLife()
@@ -1577,7 +1577,7 @@ auth:
 	defer func() { _ = rc.Close() }()
 
 	// Stage v2 (alice=admin, pubKey2), then swap ..data to v3 (alice=viewer, pubKey3)
-	// immediately after ReloadConfig reads v2/server.yaml and before it reads jwt.pub!
+	// immediately after reloadConfig reads v2/server.yaml and before it reads jwt.pub!
 	writeK8sMountVersion(t, cfgDir, "..v2", map[string][]byte{
 		"server.yaml": []byte(makeYAML("admin")),
 		"jwt.pub":     pubKey2,
@@ -1593,9 +1593,9 @@ auth:
 		}
 	}
 
-	reloaded, err := rc.ReloadConfig(ctx, false)
+	reloaded, err := rc.reloadConfig(ctx, false, false)
 	if err != nil || !reloaded {
-		t.Fatalf("ReloadConfig across ..data swap: reloaded=%v err=%v", reloaded, err)
+		t.Fatalf("reloadConfig across ..data swap: reloaded=%v err=%v", reloaded, err)
 	}
 
 	// Consistent v3 generation MUST be published: jwt3 authenticates alice as viewer ONLY,
@@ -1667,8 +1667,8 @@ func TestReloadConfigRejectsEmptyYAMLAndPreservesBootHTTPGuards(t *testing.T) {
 			defer func() { _ = rc.Close() }()
 
 			_ = os.WriteFile(cfgPath, []byte(tc.content), 0o600)
-			if reloaded, err := rc.ReloadConfig(ctx, false); err == nil || reloaded {
-				t.Fatalf("expected ReloadConfig to reject %s, got reloaded=%v err=%v", tc.name, reloaded, err)
+			if reloaded, err := rc.reloadConfig(ctx, false, false); err == nil || reloaded {
+				t.Fatalf("expected reloadConfig to reject %s, got reloaded=%v err=%v", tc.name, reloaded, err)
 			}
 			if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "error"); got != 1 {
 				t.Fatalf("expected error counter=1, got %v", got)
@@ -1748,8 +1748,8 @@ func TestReloadConfigRejectsUnknownFieldsAndMultipleYAMLDocuments(t *testing.T) 
 			if err := os.WriteFile(cfgPath, []byte(tc.content), 0o600); err != nil {
 				t.Fatalf("WriteFile candidate: %v", err)
 			}
-			if reloaded, err := rc.ReloadConfig(ctx, false); err == nil || reloaded {
-				t.Fatalf("expected ReloadConfig to reject %s, got reloaded=%v err=%v", tc.name, reloaded, err)
+			if reloaded, err := rc.reloadConfig(ctx, false, false); err == nil || reloaded {
+				t.Fatalf("expected reloadConfig to reject %s, got reloaded=%v err=%v", tc.name, reloaded, err)
 			}
 			if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "error"); got != 1 {
 				t.Fatalf("expected error counter=1, got %v", got)
@@ -1836,7 +1836,7 @@ func TestReloadConfigReadsConsistentGenerationAcrossYAMLAndServerTLS(t *testing.
 	defer func() { _ = rc.Close() }()
 
 	// Stage v2 (reconcile.disabled=true, interval=30s, cert2), then swap ..data to v3
-	// (reconcile.disabled=false, interval=15s, cert3) immediately after ReloadConfig reads
+	// (reconcile.disabled=false, interval=15s, cert3) immediately after reloadConfig reads
 	// v2/server.yaml and before it reads tls.crt/tls.key.
 	writeK8sMountVersion(t, mountDir, "..v2", map[string][]byte{
 		"server.yaml": makeYAML(true, "30s"),
@@ -1855,9 +1855,9 @@ func TestReloadConfigReadsConsistentGenerationAcrossYAMLAndServerTLS(t *testing.
 		}
 	}
 
-	reloaded, err := rc.ReloadConfig(ctx, false)
+	reloaded, err := rc.reloadConfig(ctx, false, false)
 	if err != nil || !reloaded {
-		t.Fatalf("ReloadConfig across YAML+TLS ..data swap: reloaded=%v err=%v", reloaded, err)
+		t.Fatalf("reloadConfig across YAML+TLS ..data swap: reloaded=%v err=%v", reloaded, err)
 	}
 
 	// Consistent v3 generation MUST be published: reconcile.disabled=false & interval=15s paired
@@ -1953,10 +1953,10 @@ func TestReloadConfigRejectsInvalidLifecycleDurationsTable(t *testing.T) {
 			if err := os.WriteFile(cfgPath, []byte(tc.yamlContent), 0o600); err != nil {
 				t.Fatalf("WriteFile candidate: %v", err)
 			}
-			reloaded, err := rc.ReloadConfig(ctx, false)
+			reloaded, err := rc.reloadConfig(ctx, false, false)
 			if tc.wantErr {
 				if err == nil || reloaded {
-					t.Fatalf("expected ReloadConfig error for %s, got reloaded=%v err=%v", tc.name, reloaded, err)
+					t.Fatalf("expected reloadConfig error for %s, got reloaded=%v err=%v", tc.name, reloaded, err)
 				}
 				if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "error"); got != 1 {
 					t.Fatalf("expected error counter=1, got %v", got)
