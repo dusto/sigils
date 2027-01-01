@@ -15,7 +15,7 @@ operate without an external orchestrator.
 
 #### Scenario: Successful apply records the applied hash as desired
 - **WHEN** an executor reports a non-dry-run per-machine `SUCCEEDED` with `applied_config_hash` (for example from `ReconcileCluster` after label edits)
-- **THEN** the machine's `desired_config_hash` is set to the same hash, so `in_sync` never pairs with a stale desired hash; dry runs record neither hash, and stale per-machine callbacks (an already-terminal machine in an in-progress multi-machine operation, another active `applying_owner`, or a `desired_config_hash` that has already advanced past the operation's baseline) never overwrite `applied_config_hash`, `desired_config_hash`, or `sync_status`
+- **THEN** the machine's `desired_config_hash` is set to the same hash, so `in_sync` never pairs with a stale desired hash; dry runs record neither hash, monotonic operation ordering (`op_seq`) plus durable `applying_owner` guards prevent stale or duplicate callbacks (including across configuration reverts) from overwriting `applied_config_hash`, `desired_config_hash`, or `sync_status`, destructive operations (`MoveMachine`, `DecommissionMachine`) require exclusive ownership before beginning, and routine background drift sweeps updating `desired_config_hash` do not interrupt an active cluster reconciliation whose fresh render matches the desired hash
 
 #### Scenario: In-place MoveMachine without compute reprovisioning
 - **WHEN** `MoveMachine` targets an unlocked `managed_by = "sigils"` machine

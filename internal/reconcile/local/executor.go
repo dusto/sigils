@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pluginv1 "github.com/dusto/sigils/gen/proto/sigils/plugin/v1"
@@ -260,7 +261,7 @@ func (e *Executor) GetOperationStatus(_ context.Context, req *pluginv1.GetOperat
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if st, ok := e.statuses[req.GetOperationId()]; ok {
-		return st, nil
+		return proto.CloneOf(st), nil
 	}
 	return &pluginv1.OperationStatus{OperationId: req.GetOperationId(), Status: "UNKNOWN"}, nil
 }
@@ -268,16 +269,17 @@ func (e *Executor) GetOperationStatus(_ context.Context, req *pluginv1.GetOperat
 // CancelOperation implements Executor.CancelOperation.
 func (e *Executor) CancelOperation(_ context.Context, req *pluginv1.CancelOperationRequest) (*pluginv1.OperationStatus, error) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	if cancel, ok := e.cancels[req.GetOperationId()]; ok {
 		cancel()
 	}
 	st := e.statuses[req.GetOperationId()]
 	if st == nil {
 		st = &pluginv1.OperationStatus{OperationId: req.GetOperationId()}
+		e.statuses[req.GetOperationId()] = st
 	}
 	st.Status = "CANCELLED"
-	e.mu.Unlock()
-	return st, nil
+	return proto.CloneOf(st), nil
 }
 
 func (e *Executor) execute(ctx context.Context, req *pluginv1.StartOperationRequest) error {
@@ -428,6 +430,15 @@ func (e *Executor) runDecommission(ctx context.Context, req *pluginv1.StartOpera
 		if req.GetClusterId() == "" || m.ManagementAddress == "" {
 			continue
 		}
+		if err := e.report(ctx, &ProgressUpdate{
+			OperationID: req.GetOperationId(),
+			MachineID:   m.ID,
+			Status:      "RUNNING",
+			Step:        "decommission",
+			Message:     "decommissioning and resetting " + m.Name,
+		}); err != nil {
+			return err
+		}
 		tcYAML, err := e.mintEphemeralTalosConfig(ctx, req.GetClusterId(), m.ManagementAddress)
 		if err != nil {
 			return err
@@ -515,8 +526,19 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 			return err
 		}
 
-		// 1. Reset source node into Maintenance Mode using SOURCE cluster credentials (S-0007 R2).
-		if sourceClusterID != "" {
+		// 1. Acquire machine ownership before any destructive reset or membership change, then
+		// reset source node into Maintenance Mode using SOURCE cluster credentials (S-0007 R2).
+		if sourceClusterID == "" {
+			if err := e.report(ctx, &ProgressUpdate{
+				OperationID: req.GetOperationId(),
+				MachineID:   m.ID,
+				Status:      "RUNNING",
+				Step:        "prepare_move",
+				Message:     "preparing move for " + m.Name,
+			}); err != nil {
+				return err
+			}
+		} else {
 			if err := e.report(ctx, &ProgressUpdate{
 				OperationID: req.GetOperationId(),
 				MachineID:   m.ID,

@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -594,4 +595,85 @@ func (h *hookedUpgradeClient) VerifyNodeUpgrade(ctx context.Context, addr string
 		}
 	}
 	return h.fakeNodeClient.VerifyNodeUpgrade(ctx, addr, tc, targetVersion, checkEtcdQuorum, controlPlaneAddrs, remainingCPUpgrades)
+}
+
+func TestGetOperationStatusAndCancelAreRaceFree(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "race.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	km, _ := sigilscrypto.NewEphemeralKeyManager()
+	eng := talos.NewEngine(st, km)
+
+	bundle, _ := talos.GenerateSecretsBundle("v1.14.9")
+	enc, nonce, keyID, _ := talos.SealSecretsBundle(ctx, km, bundle)
+	cluster := &store.Cluster{
+		Name:              "race",
+		Endpoint:          "https://race.k8s.internal:6443",
+		TalosVersion:      "v1.14.9",
+		KubernetesVersion: "v1.33.0",
+		SecretsBundleEnc:  enc,
+		SecretsNonce:      nonce,
+		SecretsKeyID:      keyID,
+	}
+	if err := st.CreateCluster(ctx, cluster); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	m := &store.Machine{
+		Name:              "race-w1",
+		ClusterID:         &cluster.ID,
+		Role:              "worker",
+		ManagementAddress: "10.0.0.99",
+	}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	doneCh := make(chan struct{}, 10)
+	fake := &fakeNodeClient{}
+	exec := NewExecutor(st, km, nil, eng, fake, func(_ context.Context, ev *ProgressUpdate) error {
+		if ev.Step == "complete" {
+			doneCh <- struct{}{}
+		}
+		return nil
+	})
+
+	for i := range 10 {
+		opID := fmt.Sprintf("race-op-%d", i)
+		req := &pluginv1.StartOperationRequest{
+			OperationId: opID,
+			Kind:        "APPLY_CONFIG",
+			ClusterId:   cluster.ID,
+			MachineIds:  []string{m.ID},
+			ApplyMode:   "AUTO",
+		}
+		if _, err := exec.StartOperation(ctx, req); err != nil {
+			t.Fatalf("StartOperation(%s): %v", opID, err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+	poll:
+		for time.Now().Before(deadline) {
+			stResp, err := exec.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: opID})
+			if err != nil {
+				t.Fatalf("GetOperationStatus(%s): %v", opID, err)
+			}
+			_ = stResp.GetStatus()
+			_ = stResp.GetErrorDetail()
+			if i%2 == 1 {
+				cResp, err := exec.CancelOperation(ctx, &pluginv1.CancelOperationRequest{OperationId: opID})
+				if err != nil {
+					t.Fatalf("CancelOperation(%s): %v", opID, err)
+				}
+				_ = cResp.GetStatus()
+			}
+			select {
+			case <-doneCh:
+				break poll
+			default:
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}
 }

@@ -2347,20 +2347,20 @@ func TestStalePerMachineCallbacksDoNotOverwriteNewerHashes(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ReconcileCluster op1: %v", err)
 				}
-				// Newer desired hash arrives (e.g. from a newer reconciliation or pending change).
+				// Newer desired hash arrives (e.g. from a background controller sweep).
 				m, _ := st.GetMachine(ctx, m1ID)
 				m.DesiredConfigHash = "sha384:new"
 				m.SyncStatus = "out_of_sync"
 				if err := st.UpdateMachine(ctx, m); err != nil {
 					t.Fatalf("UpdateMachine: %v", err)
 				}
-				// Delayed RUNNING from op1 MUST be rejected and MUST NOT replace op1's baseline.
+				// RUNNING is allowed (the executor may have freshly rendered sha384:new) but MUST NOT replace op1's baseline.
 				if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
 					OperationId: op1.Msg.GetOperation().GetId(), MachineId: m1ID, Status: "RUNNING", Step: "apply_config",
-				})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-					t.Fatalf("delayed RUNNING code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+				})); err != nil {
+					t.Fatalf("RUNNING after drift sweep failed: %v", err)
 				}
-				// Subsequent stale SUCCEEDED from op1 MUST still be rejected.
+				// Subsequent stale SUCCEEDED with an older render MUST still be rejected.
 				_, err = ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
 					OperationId: op1.Msg.GetOperation().GetId(), MachineId: m1ID, Status: "SUCCEEDED", Step: "apply_config", AppliedConfigHash: "sha384:old",
 				}))
@@ -2369,7 +2369,43 @@ func TestStalePerMachineCallbacksDoNotOverwriteNewerHashes(t *testing.T) {
 			wantCode:    connect.CodeFailedPrecondition,
 			wantApplied: "sha384:v0",
 			wantDesired: "sha384:new",
-			wantSync:    "out_of_sync",
+			wantSync:    "applying",
+			wantOwned:   true,
+		},
+		{
+			name: "reverted config (ABA) still rejects delayed older operation via monotonic op_seq",
+			run: func(t *testing.T, _ store.Store, ops sigilsv1connect.OperationsServiceClient, cID, m1ID, _ string) error {
+				t.Helper()
+				op1, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{ClusterId: cID, ApplyMode: "NO_REBOOT"}))
+				if err != nil {
+					t.Fatalf("ReconcileCluster op1: %v", err)
+				}
+				op2, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{ClusterId: cID, ApplyMode: "NO_REBOOT"}))
+				if err != nil {
+					t.Fatalf("ReconcileCluster op2: %v", err)
+				}
+				// op2 reverts back to sha384:v0 (matching op1's original baseline — classic ABA!).
+				if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+					OperationId: op2.Msg.GetOperation().GetId(), MachineId: m1ID, Status: "SUCCEEDED", Step: "apply_config", AppliedConfigHash: "sha384:v0",
+				})); err != nil {
+					t.Fatalf("op2 revert SUCCEEDED: %v", err)
+				}
+				// Delayed RUNNING from older op1 MUST be rejected.
+				if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+					OperationId: op1.Msg.GetOperation().GetId(), MachineId: m1ID, Status: "RUNNING", Step: "apply_config",
+				})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+					t.Fatalf("delayed op1 RUNNING after ABA revert code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+				}
+				// Delayed SUCCEEDED with changed hash from older op1 MUST be rejected.
+				_, err = ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+					OperationId: op1.Msg.GetOperation().GetId(), MachineId: m1ID, Status: "SUCCEEDED", Step: "apply_config", AppliedConfigHash: "sha384:changed",
+				}))
+				return err
+			},
+			wantCode:    connect.CodeFailedPrecondition,
+			wantApplied: "sha384:v0",
+			wantDesired: "sha384:v0",
+			wantSync:    "in_sync",
 		},
 		{
 			name: "stale FAILED after rejected older SUCCEEDED transitions op to FAILED without marking in_sync machine apply_failed",
@@ -2692,6 +2728,199 @@ func TestOverlappingLocalReconciliationsTerminateWithoutLeavingOpRunning(t *test
 		}
 		if after.SyncStatus != "in_sync" || after.AppliedConfigHash != "sha384:superseding" || after.DesiredConfigHash != "sha384:superseding" {
 			t.Fatalf("superseded op1 mutated machine: sync=%q applied=%q desired=%q", after.SyncStatus, after.AppliedConfigHash, after.DesiredConfigHash)
+		}
+	})
+
+	t.Run("background controller sweep on second worker does not interrupt active ReconcileCluster", func(t *testing.T) {
+		st, km, srv, svcs := newTestControlPlane(t, nil)
+		talosEng := talos.NewEngine(st, km)
+		barrier := &barrierApplyNodeClient{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		localExec := local.NewExecutor(st, km, nil, talosEng, barrier, func(rCtx context.Context, ev *local.ProgressUpdate) error {
+			_, err := svcs.Operations.ReportOperationProgress(rCtx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+				OperationId:          ev.OperationID,
+				MachineId:            ev.MachineID,
+				Status:               ev.Status,
+				Step:                 ev.Step,
+				Message:              ev.Message,
+				AppliedConfigHash:    ev.AppliedConfigHash,
+				ObservedTalosVersion: ev.ObservedTalosVersion,
+				ObservedK8SVersion:   ev.ObservedK8sVersion,
+				ObservedSchematicId:  ev.ObservedSchematicID,
+				ErrorMessage:         ev.ErrorMessage,
+			}))
+			return err
+		})
+		svcs.Operations.SetExecutor(localExec)
+		reconciler := local.NewReconcileController(st, talosEng, barrier, localExec)
+
+		clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+		machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+		ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+		cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+			Name:              "sweep-reconcile",
+			Endpoint:          "https://sweep-reconcile.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			WorkerSelector:    map[string]string{"env": "sweep"},
+			K8SLabelSync:      &sigilsv1.K8SLabelSyncConfig{Enabled: true},
+			ReconcilePolicy:   "manual",
+		}))
+		if err != nil {
+			t.Fatalf("CreateCluster: %v", err)
+		}
+		cID := cResp.Msg.GetCluster().GetId()
+
+		var workerIDs []string
+		for _, name := range []string{"sweep-w1", "sweep-w2"} {
+			mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+				Name:              name,
+				ManagementAddress: "10.9.7." + name[len(name)-1:],
+				ManualLabels:      map[string]string{"env": "sweep", "wave": "1"},
+			}))
+			if err != nil {
+				t.Fatalf("CreateMachine %s: %v", name, err)
+			}
+			mID := mResp.Msg.GetMachine().GetId()
+			workerIDs = append(workerIDs, mID)
+			rr, err := talosEng.RenderMachineConfig(ctx, mID)
+			if err != nil {
+				t.Fatalf("RenderMachineConfig %s: %v", name, err)
+			}
+			m, _ := st.GetMachine(ctx, mID)
+			m.AppliedConfigHash = rr.DesiredConfigHash
+			m.DesiredConfigHash = rr.DesiredConfigHash
+			m.SyncStatus = "in_sync"
+			if err := st.UpdateMachine(ctx, m); err != nil {
+				t.Fatalf("UpdateMachine %s: %v", name, err)
+			}
+		}
+
+		// Edit labels on both workers to wave 2.
+		for _, mID := range workerIDs {
+			if _, err := machines.SetMachineLabels(ctx, connect.NewRequest(&sigilsv1.SetMachineLabelsRequest{
+				MachineId:    mID,
+				ManualLabels: map[string]string{"env": "sweep", "wave": "2"},
+			})); err != nil {
+				t.Fatalf("SetMachineLabels: %v", err)
+			}
+		}
+
+		opResp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+			ClusterId: cID,
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ReconcileCluster: %v", err)
+		}
+		<-barrier.entered
+
+		// While worker 1 is mid-apply, a routine controller sweep updates worker 2's desired_config_hash.
+		for _, mID := range workerIDs {
+			if _, err := reconciler.ReconcileMachineOnce(ctx, mID); err != nil {
+				t.Fatalf("ReconcileMachineOnce(%s): %v", mID, err)
+			}
+		}
+
+		close(barrier.release)
+		op := waitOpTerminal(t, ops, opResp.Msg.GetOperation().GetId())
+		if op.GetStatus() != "SUCCEEDED" {
+			t.Fatalf("ReconcileCluster status = %q (err=%q), want SUCCEEDED after background sweep", op.GetStatus(), op.GetErrorMessage())
+		}
+		if barrier.calls.Load() != 2 {
+			t.Fatalf("expected ApplyConfiguration on both workers, got %d calls", barrier.calls.Load())
+		}
+		for _, mID := range workerIDs {
+			rr, err := talosEng.RenderMachineConfig(ctx, mID)
+			if err != nil {
+				t.Fatalf("RenderMachineConfig %s: %v", mID, err)
+			}
+			m, _ := st.GetMachine(ctx, mID)
+			if m.SyncStatus != "in_sync" || m.AppliedConfigHash != rr.DesiredConfigHash || m.DesiredConfigHash != rr.DesiredConfigHash {
+				t.Fatalf("worker %s: sync=%q applied=%q desired=%q want %q", mID, m.SyncStatus, m.AppliedConfigHash, m.DesiredConfigHash, rr.DesiredConfigHash)
+			}
+		}
+	})
+
+	t.Run("MoveMachine requires ownership before destructive reset or membership change", func(t *testing.T) {
+		st, barrier, ops, srcID, mID := setupLocal(t)
+		srcCluster, err := st.GetCluster(ctx, srcID)
+		if err != nil {
+			t.Fatalf("GetCluster src: %v", err)
+		}
+		dstCluster := &store.Cluster{
+			Name:              "move-dst",
+			Endpoint:          "https://move-dst.internal:6443",
+			TalosVersion:      "v1.14.9",
+			KubernetesVersion: "v1.33.0",
+			SecretsBundleEnc:  srcCluster.SecretsBundleEnc,
+			SecretsNonce:      srcCluster.SecretsNonce,
+			SecretsKeyID:      srcCluster.SecretsKeyID,
+		}
+		if err := st.CreateCluster(ctx, dstCluster); err != nil {
+			t.Fatalf("CreateCluster dst: %v", err)
+		}
+
+		// Start ReconcileCluster on srcID so op1 holds ownership of mID.
+		op1Resp, err := ops.ReconcileCluster(ctx, connect.NewRequest(&sigilsv1.ReconcileClusterRequest{
+			ClusterId: srcID,
+			ApplyMode: "NO_REBOOT",
+		}))
+		if err != nil {
+			t.Fatalf("ReconcileCluster op1: %v", err)
+		}
+		<-barrier.entered
+
+		// MoveMachine dispatch MUST be rejected while op1 owns mID.
+		if _, err := ops.MoveMachine(ctx, connect.NewRequest(&sigilsv1.MoveMachineRequest{
+			MachineId:       mID,
+			TargetClusterId: dstCluster.ID,
+			TargetRole:      "worker",
+		})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("MoveMachine while owned code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+		}
+
+		// Even a pre-existing MOVE_MACHINE operation reporting RUNNING/maintenance_ready
+		// MUST be rejected while op1 owns mID and MUST NOT mutate cluster membership.
+		preMove := &store.Operation{
+			Kind:       "MOVE_MACHINE",
+			ClusterID:  dstCluster.ID,
+			MachineIDs: []string{mID},
+			Status:     "RUNNING",
+			Progress: map[string]any{
+				"dry_run":        false,
+				"machine_states": map[string]any{mID: "PENDING"},
+				"move": map[string]any{
+					"source_cluster_id": srcID,
+					"source_role":       "worker",
+					"target_cluster_id": dstCluster.ID,
+					"target_role":       "worker",
+				},
+			},
+		}
+		if err := st.CreateOperation(ctx, preMove); err != nil {
+			t.Fatalf("CreateOperation preMove: %v", err)
+		}
+		if _, err := ops.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
+			OperationId: preMove.ID,
+			MachineId:   mID,
+			Status:      "RUNNING",
+			Step:        "maintenance_ready",
+		})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("preMove maintenance_ready while owned code=%v (err=%v), want FailedPrecondition", connect.CodeOf(err), err)
+		}
+		cur, _ := st.GetMachine(ctx, mID)
+		if cur.ClusterID == nil || *cur.ClusterID != srcID {
+			t.Fatalf("rejected MOVE_MACHINE mutated cluster membership: got %v, want %s", cur.ClusterID, srcID)
+		}
+
+		close(barrier.release)
+		op1 := waitOpTerminal(t, ops, op1Resp.Msg.GetOperation().GetId())
+		if op1.GetStatus() != "SUCCEEDED" {
+			t.Fatalf("op1 status = %q, want SUCCEEDED", op1.GetStatus())
 		}
 	})
 }
