@@ -783,3 +783,104 @@ func TestLocalExecutorDecommissionFailsWhenPrerequisitesMissing(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalExecutorDecommissionFailsClosedWithoutOperationMetadata(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name     string
+		createOp bool
+		progress map[string]any
+	}{
+		{
+			name:     "missing operation record fails closed without resetting replacement address",
+			createOp: false,
+		},
+		{
+			name:     "operation without pinned management_address fails closed",
+			createOp: true,
+			progress: map[string]any{"force": false},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "decomm-closed.db"))
+			if err != nil {
+				t.Fatalf("sqlite.Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			km, err := sigilscrypto.NewEphemeralKeyManager()
+			if err != nil {
+				t.Fatalf("NewEphemeralKeyManager: %v", err)
+			}
+			eng := talos.NewEngine(st, km)
+
+			bundle, err := talos.GenerateSecretsBundle("v1.14.9")
+			if err != nil {
+				t.Fatalf("GenerateSecretsBundle: %v", err)
+			}
+			enc, nonce, keyID, err := talos.SealSecretsBundle(ctx, km, bundle)
+			if err != nil {
+				t.Fatalf("SealSecretsBundle: %v", err)
+			}
+			c := &store.Cluster{
+				Name:              "decomm-closed-c",
+				Endpoint:          "https://decomm-closed-c.internal:6443",
+				TalosVersion:      "v1.14.9",
+				KubernetesVersion: "v1.33.0",
+				SecretsBundleEnc:  enc,
+				SecretsNonce:      nonce,
+				SecretsKeyID:      keyID,
+			}
+			if err := st.CreateCluster(ctx, c); err != nil {
+				t.Fatalf("CreateCluster: %v", err)
+			}
+			m := &store.Machine{
+				Name:              "decomm-replacement",
+				ClusterID:         &c.ID,
+				Role:              "worker",
+				ManagementAddress: "10.9.9.2",
+			}
+			if err := st.CreateMachine(ctx, m); err != nil {
+				t.Fatalf("CreateMachine: %v", err)
+			}
+
+			opID := "op-decomm-closed"
+			if tc.createOp {
+				if err := st.CreateOperation(ctx, &store.Operation{
+					ID:         opID,
+					Kind:       "DECOMMISSION_MACHINE",
+					ClusterID:  c.ID,
+					MachineIDs: []string{m.ID},
+					Status:     "PENDING",
+					Progress:   tc.progress,
+				}); err != nil {
+					t.Fatalf("CreateOperation: %v", err)
+				}
+			}
+
+			fake := &fakeNodeClient{}
+			exec := NewExecutor(st, km, nil, eng, fake, nil)
+			exec.SetSyncMode(true)
+			if _, err := exec.StartOperation(ctx, &pluginv1.StartOperationRequest{
+				OperationId: opID,
+				Kind:        "DECOMMISSION_MACHINE",
+				ClusterId:   c.ID,
+				MachineIds:  []string{m.ID},
+			}); err != nil {
+				t.Fatalf("StartOperation: %v", err)
+			}
+			stResp, err := exec.GetOperationStatus(ctx, &pluginv1.GetOperationStatusRequest{OperationId: opID})
+			if err != nil {
+				t.Fatalf("GetOperationStatus: %v", err)
+			}
+			if stResp.GetStatus() != "FAILED" {
+				t.Fatalf("executor status = %q, want FAILED", stResp.GetStatus())
+			}
+			if len(fake.resetAddrs) != 0 {
+				t.Fatalf("decommission reset replacement node (%v), want 0 resets", fake.resetAddrs)
+			}
+		})
+	}
+}

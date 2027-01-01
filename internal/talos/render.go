@@ -70,6 +70,15 @@ func NewEngine(s store.Store, km sigilscrypto.KeyManager) *Engine {
 	return &Engine{store: s, km: km}
 }
 
+// WithStore returns a copy of e that reads through s (for example an active transaction) so
+// renders observe the same consistent snapshot as the caller's transactional checks.
+func (e *Engine) WithStore(s store.Store) *Engine {
+	if e == nil {
+		return nil
+	}
+	return &Engine{store: s, km: e.km}
+}
+
 // RenderBootstrapConfig executes Stage-1 rendering (excluding post_enrich patches) (S-0006 R3).
 func (e *Engine) RenderBootstrapConfig(ctx context.Context, clusterID, role string, coarseLabels map[string]string, topologyNodeID, providerType string) (*RenderResult, error) {
 	cluster, err := e.store.GetCluster(ctx, clusterID)

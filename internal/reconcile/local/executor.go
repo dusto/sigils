@@ -583,15 +583,32 @@ func checkOwnershipUnrestricted(m *store.Machine, force bool) error {
 }
 
 func (e *Executor) runDecommission(ctx context.Context, req *pluginv1.StartOperationRequest) error {
-	var (
-		forceDecommission bool
-		pinnedOpAddr      string
-	)
-	if op, err := e.store.GetOperation(ctx, req.GetOperationId()); err == nil && op != nil && op.Progress != nil {
-		forceDecommission, _ = op.Progress["force"].(bool)
-		if v, ok := op.Progress["management_address"].(string); ok {
-			pinnedOpAddr = strings.TrimSpace(v)
+	// Fail closed: the pinned management_address and force flag recorded at dispatch time are
+	// required so a destructive Reset can never fall back to a replacement node's current address.
+	failAll := func(cause error) error {
+		for _, mID := range req.GetMachineIds() {
+			_ = e.report(ctx, &ProgressUpdate{
+				OperationID:  req.GetOperationId(),
+				MachineID:    mID,
+				Status:       "FAILED",
+				Step:         "decommission",
+				Message:      cause.Error(),
+				ErrorMessage: cause.Error(),
+			})
 		}
+		return cause
+	}
+	op, opErr := e.store.GetOperation(ctx, req.GetOperationId())
+	if opErr != nil {
+		return failAll(fmt.Errorf("cannot decommission: load operation %s metadata: %w", req.GetOperationId(), opErr))
+	}
+	if op == nil || op.Progress == nil {
+		return failAll(fmt.Errorf("cannot decommission: operation %s has no recorded metadata", req.GetOperationId()))
+	}
+	forceDecommission, _ := op.Progress["force"].(bool)
+	pinnedOpAddr := ""
+	if v, ok := op.Progress["management_address"].(string); ok {
+		pinnedOpAddr = strings.TrimSpace(v)
 	}
 
 	for _, mID := range req.GetMachineIds() {
@@ -617,10 +634,7 @@ func (e *Executor) runDecommission(ctx context.Context, req *pluginv1.StartOpera
 		}
 		expectedAddr := pinnedOpAddr
 		if expectedAddr == "" {
-			expectedAddr = strings.TrimSpace(initialMachine.ManagementAddress)
-		}
-		if expectedAddr == "" {
-			err := fmt.Errorf("cannot decommission machine %q: management_address is empty", initialMachine.Name)
+			err := fmt.Errorf("cannot decommission machine %q: operation %s has no pinned management_address", initialMachine.Name, req.GetOperationId())
 			_ = e.report(ctx, &ProgressUpdate{
 				OperationID:  req.GetOperationId(),
 				MachineID:    mID,

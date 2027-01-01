@@ -998,10 +998,13 @@ func (h *OperationsHandler) UpgradeKubernetes(ctx context.Context, req *connect.
 		return nil, toConnectErr(err)
 	}
 	ids := make([]string, 0, len(ms))
+	machineGens := make(map[string]any, len(ms))
 	for _, m := range ms {
 		ids = append(ids, m.ID)
+		machineGens[m.ID] = m.OperationGeneration
 	}
 	progress := initOpProgress(ids, req.Msg.GetDryRun())
+	progress["machine_generations"] = machineGens
 	progress["previous_version"] = c.KubernetesVersion
 	op := &store.Operation{
 		Kind:          "UPGRADE_KUBERNETES",
@@ -1090,20 +1093,36 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 					expectedGen := machineOperationGeneration(op, machineID)
 					staleGen := m.OperationGeneration != expectedGen
 					clusterMismatch, expectedCluster := machineClusterMismatch(op, m)
+					pinnedAddr := pinnedOperationManagementAddress(op)
+					endpointMismatch := pinnedAddr != "" && strings.TrimSpace(m.ManagementAddress) != pinnedAddr
 					appliedHash := req.Msg.GetAppliedConfigHash()
+					hasObservation := req.Msg.GetObservedTalosVersion() != "" || req.Msg.GetObservedK8SVersion() != "" || req.Msg.GetObservedSchematicId() != ""
+					// Every report that would mutate machine state (claims, completions, applied
+					// hashes, and observation-only updates) is subject to the freshness guards.
+					mutating := reportedStatus == "RUNNING" || reportedStatus == "SUCCEEDED" || appliedHash != "" ||
+						(reportedStatus != "FAILED" && reportedStatus != "CANCELLED" && hasObservation)
 
-					// Require exclusive machine ownership, matching cluster membership, and a
-					// matching per-machine operation generation before any destructive or mutating
-					// step (including MOVE_MACHINE maintenance_ready, DECOMMISSION_MACHINE,
-					// UPGRADE_TALOS, and APPLY_CONFIG).
-					if otherOwnerActive && (reportedStatus == "RUNNING" || reportedStatus == "SUCCEEDED" || appliedHash != "") {
+					// Require exclusive machine ownership, matching cluster membership, matching
+					// pinned management endpoint, and a matching per-machine operation generation
+					// before any destructive or mutating step (including MOVE_MACHINE
+					// maintenance_ready, DECOMMISSION_MACHINE, UPGRADE_TALOS, and APPLY_CONFIG).
+					if otherOwnerActive && mutating {
 						return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("machine %s is actively owned by %s", machineID, m.ApplyingOwner))
 					}
-					if clusterMismatch && (reportedStatus == "RUNNING" || reportedStatus == "SUCCEEDED" || appliedHash != "") {
+					if clusterMismatch && mutating {
 						return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("stale progress report for machine %s: current cluster %q does not match operation %s cluster %q", machineID, derefStr(m.ClusterID), op.ID, expectedCluster))
 					}
-					if staleGen && (reportedStatus == "RUNNING" || reportedStatus == "SUCCEEDED" || appliedHash != "") {
+					if staleGen && mutating {
 						return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("stale progress report for machine %s: operation %s generation %d does not match current machine generation %d", machineID, op.ID, expectedGen, m.OperationGeneration))
+					}
+					if endpointMismatch && mutating {
+						return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("stale progress report for machine %s: management_address %q does not match operation %s pinned endpoint %q", machineID, m.ManagementAddress, op.ID, pinnedAddr))
+					}
+					// A move may only complete (or record an applied hash) after destination
+					// membership has been committed; source-cluster membership is accepted only
+					// for pre-commit progress such as reset and maintenance_ready.
+					if op.Kind == "MOVE_MACHINE" && (reportedStatus == "SUCCEEDED" || appliedHash != "") && !moveMembershipCommitted(op) {
+						return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("move operation %s cannot complete machine %s before destination membership is committed", op.ID, machineID))
 					}
 
 					// For remote executors executing MOVE_MACHINE, commit destination cluster membership
@@ -1121,11 +1140,12 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 						setMachineOperationGeneration(op, machineID, m.OperationGeneration)
 					}
 
-					// Never mutate machine state from a stale FAILED/CANCELLED callback (owned by
-					// another op, reassigned to another cluster, or superseded by a newer machine
-					// operation generation); operation-level termination is still recorded below.
-					staleFailure := otherOwnerActive || staleGen || clusterMismatch
-					if !staleFailure || (reportedStatus != "FAILED" && reportedStatus != "CANCELLED") {
+					// Never mutate machine state from a stale callback (owned by another op,
+					// reassigned to another cluster, moved to another endpoint, or superseded by a
+					// newer machine operation generation); operation-level progress and termination
+					// are still recorded below.
+					stale := otherOwnerActive || staleGen || clusterMismatch || endpointMismatch
+					if !stale {
 						// Advance the per-machine generation on claim AND on terminal completion/release
 						// so operations dispatched before or during an active ownership window (including
 						// across A -> B -> A reverts and terminal failures such as failed moves) are
@@ -1161,11 +1181,22 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 						case "SUCCEEDED":
 							m.SyncStatus = "in_sync"
 							m.ApplyingOwner = ""
-							// The executor rendered and applied this hash from current state, so it is
-							// the desired hash; otherwise in_sync would pair with a stale desired hash
-							// (e.g. after label edits) until the next reconcile sweep.
+							// Only record the applied hash as desired when it still matches the
+							// configuration rendered from CURRENT inputs inside this transaction; a
+							// delayed success for an obsolete render (e.g. after a concurrent label
+							// edit + controller sweep established a newer desired hash) must never
+							// restore the obsolete hash or report in_sync.
 							if appliedHash != "" {
-								m.DesiredConfigHash = appliedHash
+								currentHash, verified := h.currentDesiredConfigHash(ctx, tx, machineID)
+								switch {
+								case verified && currentHash == appliedHash:
+									m.DesiredConfigHash = appliedHash
+								case verified:
+									m.DesiredConfigHash = currentHash
+									m.SyncStatus = "out_of_sync"
+								default:
+									m.SyncStatus = "out_of_sync"
+								}
 							}
 						case "FAILED":
 							m.SyncStatus = "apply_failed"
@@ -1749,6 +1780,48 @@ func machineOperationGeneration(op *store.Operation, machineID string) int64 {
 	default:
 		return 0
 	}
+}
+
+// currentDesiredConfigHash renders the machine's configuration from current inputs through tx
+// (the caller's transaction) and returns its hash. verified is false when no engine is wired
+// or rendering fails, in which case callers must not treat an applied hash as desired.
+func (h *OperationsHandler) currentDesiredConfigHash(ctx context.Context, tx store.Store, machineID string) (string, bool) {
+	if h.engine == nil {
+		return "", false
+	}
+	res, err := h.engine.WithStore(tx).RenderMachineConfig(ctx, machineID)
+	if err != nil || res == nil {
+		return "", false
+	}
+	return res.DesiredConfigHash, true
+}
+
+// pinnedOperationManagementAddress returns the management endpoint recorded at dispatch time
+// for destructive operations (DECOMMISSION_MACHINE and MOVE_MACHINE), or "" if none was pinned.
+func pinnedOperationManagementAddress(op *store.Operation) string {
+	if op == nil || op.Progress == nil {
+		return ""
+	}
+	switch op.Kind {
+	case "DECOMMISSION_MACHINE":
+		v, _ := op.Progress["management_address"].(string)
+		return strings.TrimSpace(v)
+	case "MOVE_MACHINE":
+		mv, _ := op.Progress["move"].(map[string]any)
+		v, _ := mv["management_address"].(string)
+		return strings.TrimSpace(v)
+	default:
+		return ""
+	}
+}
+
+func moveMembershipCommitted(op *store.Operation) bool {
+	if op == nil || op.Progress == nil {
+		return false
+	}
+	mv, _ := op.Progress["move"].(map[string]any)
+	committed, _ := mv["membership_committed"].(bool)
+	return committed
 }
 
 func machineClusterMismatch(op *store.Operation, m *store.Machine) (bool, string) {
