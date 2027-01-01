@@ -400,3 +400,27 @@ func TestUpgradeKubernetesUsesTalosSDKInMemoryWithoutExternalCLI(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyRequiresReboot(t *testing.T) {
+	tests := []struct {
+		name    string
+		mode    talosmachine.ApplyConfigurationRequest_Mode
+		details string
+		want    bool
+	}{
+		{name: "talos v1.14 no-reboot apply", mode: talosmachine.ApplyConfigurationRequest_NO_REBOOT, details: "Applied configuration without a reboot", want: false},
+		{name: "talos v1.14 no-reboot dry run", mode: talosmachine.ApplyConfigurationRequest_NO_REBOOT, details: "Dry run summary:\nApplied configuration without a reboot (skipped in dry-run).\nConfig diff:\n+ labels", want: false},
+		{name: "staged apply waits for next reboot", mode: talosmachine.ApplyConfigurationRequest_STAGED, details: "Staged configuration to be applied after the next reboot", want: true},
+		//nolint:staticcheck // legacy REBOOT mode
+		{name: "legacy reboot mode", mode: talosmachine.ApplyConfigurationRequest_REBOOT, details: "Applied configuration with a reboot", want: true},
+		{name: "explicit reboot requirement in details", mode: talosmachine.ApplyConfigurationRequest_NO_REBOOT, details: "change requires a reboot", want: true},
+		{name: "empty response", mode: talosmachine.ApplyConfigurationRequest_NO_REBOOT, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := applyRequiresReboot(tc.mode, tc.details); got != tc.want {
+				t.Fatalf("applyRequiresReboot(%s, %q) = %v, want %v", tc.mode, tc.details, got, tc.want)
+			}
+		})
+	}
+}

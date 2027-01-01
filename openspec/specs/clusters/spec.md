@@ -43,8 +43,14 @@ The system SHALL reject moving or unassigning a machine whose `cluster_locked` i
 The system SHALL project effective machine labels matched by `cluster.k8s_label_sync`
 into standalone `apiVersion: v1alpha1 / kind: KubeNodeConfig` on Talos `v1.14+` and
 `machine.nodeLabels` on `<v1.14`, excluding `sigils.io/*` by default and emitting a
-warning for `node-role.kubernetes.io/*`.
+warning for `node-role.kubernetes.io/*`. On Talos `v1.14+` the projected labels SHALL be
+merged into the single Talos-generated `KubeNodeConfig`, preserving its other fields
+(taints, `nodeIP`, registration settings).
 (Constrained by: `S-0006 R4`)
+
+#### Scenario: Control-plane taint preserved when labels are projected
+- **WHEN** a control-plane machine on Talos `v1.14+` has projected labels
+- **THEN** the rendered config contains exactly one `KubeNodeConfig` with both the projected labels and the `node-role.kubernetes.io/control-plane: NoSchedule` taint
 
 #### Scenario: Talos v1.14+ label projection
 - **WHEN** rendering a machine for a cluster on Talos `v1.14.0` with `topology.kubernetes.io/zone=cab-01a` and `sigils.io/internal=true`

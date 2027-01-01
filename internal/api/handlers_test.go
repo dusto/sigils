@@ -927,6 +927,126 @@ func TestRenderBootstrapConfigRevalidatesRoleInsideTransactionOnConcurrentChange
 	}
 }
 
+func TestRenderContainerValidationReturnsInvalidArgument(t *testing.T) {
+	ctx := context.Background()
+	const disableForwardPatch = "apiVersion: v1alpha1\nkind: ResolverConfig\nhostDNS:\n  forwardKubeDNSToHost: false\n"
+
+	tests := []struct {
+		name           string
+		bootstrap      bool
+		providerType   string
+		wantCode       connect.Code
+		wantSyncStatus string
+	}{
+		{
+			name:           "full render rejects container disabled DNS forwarding with InvalidArgument",
+			providerType:   "container",
+			wantCode:       connect.CodeInvalidArgument,
+			wantSyncStatus: "pending_bootstrap",
+		},
+		{
+			name:           "full render accepts baremetal disabled DNS forwarding",
+			providerType:   "baremetal",
+			wantCode:       0,
+			wantSyncStatus: "pending_bootstrap",
+		},
+		{
+			name:           "bootstrap render rejects container disabled DNS forwarding without marking bootstrap_applied",
+			bootstrap:      true,
+			providerType:   "container",
+			wantCode:       connect.CodeInvalidArgument,
+			wantSyncStatus: "pending_bootstrap",
+		},
+		{
+			name:           "bootstrap render accepts baremetal disabled DNS forwarding and marks bootstrap_applied",
+			bootstrap:      true,
+			providerType:   "baremetal",
+			wantCode:       0,
+			wantSyncStatus: "bootstrap_applied",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, srv, _ := newTestControlPlane(t, nil)
+			clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
+			machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
+			patches := sigilsv1connect.NewPatchServiceClient(srv.Client(), srv.URL)
+			configs := sigilsv1connect.NewConfigServiceClient(srv.Client(), srv.URL)
+
+			cResp, err := clusters.CreateCluster(ctx, connect.NewRequest(&sigilsv1.CreateClusterRequest{
+				Name:              "container-val",
+				Endpoint:          "https://container-val.internal:6443",
+				TalosVersion:      "v1.14.9",
+				KubernetesVersion: "v1.33.0",
+				WorkerSelector:    map[string]string{"env": "val"},
+			}))
+			if err != nil {
+				t.Fatalf("CreateCluster: %v", err)
+			}
+			cID := cResp.Msg.GetCluster().GetId()
+
+			pResp, err := patches.CreatePatch(ctx, connect.NewRequest(&sigilsv1.CreatePatchRequest{
+				Name:       "disable-forward",
+				Format:     "strategic",
+				RenderMode: "static",
+				Stage:      "all",
+				Content:    disableForwardPatch,
+			}))
+			if err != nil {
+				t.Fatalf("CreatePatch: %v", err)
+			}
+			if _, err := patches.CreatePatchBinding(ctx, connect.NewRequest(&sigilsv1.CreatePatchBindingRequest{
+				PatchId:    pResp.Msg.GetPatch().GetId(),
+				ScopeKind:  "cluster",
+				ClusterId:  cID,
+				TargetRole: "all",
+				Priority:   10,
+			})); err != nil {
+				t.Fatalf("CreatePatchBinding: %v", err)
+			}
+
+			mResp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+				Name:         "node-01",
+				ProviderType: tc.providerType,
+				ManualLabels: map[string]string{"env": "val"},
+			}))
+			if err != nil {
+				t.Fatalf("CreateMachine: %v", err)
+			}
+			mID := mResp.Msg.GetMachine().GetId()
+
+			if tc.bootstrap {
+				_, err = configs.RenderBootstrapConfig(ctx, connect.NewRequest(&sigilsv1.RenderBootstrapConfigRequest{
+					ClusterId:            cID,
+					Role:                 "worker",
+					MachineId:            mID,
+					MarkBootstrapApplied: true,
+				}))
+			} else {
+				_, err = configs.RenderMachineConfig(ctx, connect.NewRequest(&sigilsv1.RenderMachineConfigRequest{
+					MachineId: mID,
+				}))
+			}
+			if tc.wantCode != 0 {
+				if connect.CodeOf(err) != tc.wantCode {
+					t.Fatalf("render code=%v (err=%v), want %v", connect.CodeOf(err), err, tc.wantCode)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected render error: %v", err)
+			}
+
+			after, err := machines.GetMachine(ctx, connect.NewRequest(&sigilsv1.GetMachineRequest{Id: mID}))
+			if err != nil {
+				t.Fatalf("GetMachine: %v", err)
+			}
+			if got := after.Msg.GetMachine().GetSyncStatus(); got != tc.wantSyncStatus {
+				t.Fatalf("sync_status = %q, want %q", got, tc.wantSyncStatus)
+			}
+		})
+	}
+}
+
 func TestGetOperationRecoversCrashedLocalExecutorUnknownStatus(t *testing.T) {
 	ctx := context.Background()
 	liveReconcileOwner := store.ApplyOwnerReconcile("live-reconcile-claim")

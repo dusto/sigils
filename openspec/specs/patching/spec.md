@@ -34,8 +34,14 @@ The system SHALL render Talos multi-doc configs in the 7-stage order defined by
 `S-0006 R1` (breaking ties by `priority ASC, patch.name ASC`), returning YAML,
 SHA-384/512 `desired_config_hash`, provenance trace, and warnings; Stage-1
 `RenderBootstrapConfig` SHALL exclude `post_enrich` patches and Stage-2
-`RenderMachineConfig` SHALL exclude `bootstrap_only` patches.
+`RenderMachineConfig` SHALL exclude `bootstrap_only` patches. Stage 0 SHALL accept
+`cluster.kubernetes_version` with or without a leading `v` and emit standard Kubernetes
+image tags (`ghcr.io/siderolabs/kubelet:v1.37.1`).
 (Constrained by: `S-0002 R3`, `S-0006 R1`, `S-0006 R3`)
+
+#### Scenario: Kubernetes version prefix normalized
+- **WHEN** a cluster stores `kubernetes_version = "v1.33.0"` or `"1.33.0"`
+- **THEN** the rendered config references `ghcr.io/siderolabs/kubelet:v1.33.0` and never a double-`v` tag
 
 #### Scenario: Deterministic patch precedence and provenance
 - **WHEN** a machine matches global selector, `site`, `cab-pair`, `cabinet`, cluster, cluster selector, pool, and machine-pinned patches
@@ -52,3 +58,18 @@ SHA-384/512 `desired_config_hash`, provenance trace, and warnings; Stage-1
 #### Scenario: Auto HostnameConfig synthesis
 - **WHEN** `cluster.auto_hostname_config` is enabled and `machine.fqdn` is set
 - **THEN** Stage 1 synthesizes a Talos `HostnameConfig` document using `machine.fqdn`
+
+### Requirement: Provider-aware render validation
+The system SHALL validate every rendered config (both `RenderMachineConfig` and `RenderBootstrapConfig` when `machine_id` is supplied) with a Talos client-side runtime mode that
+never requires an install disk, and that enforces Talos in-container requirements
+(`hostDNS.enabled` and `hostDNS.forwardKubeDNSToHost`) when the machine's `provider_type`
+is `container`, `docker`, or `podman` (case-insensitive). Validation failures SHALL map to `CodeInvalidArgument`.
+(Constrained by: `S-0006 R2`)
+
+#### Scenario: Container machine rejects disabled kube DNS forwarding
+- **WHEN** a patch sets `ResolverConfig.hostDNS.forwardKubeDNSToHost: false` on a machine with `provider_type = "container"`
+- **THEN** both `RenderMachineConfig` and `RenderBootstrapConfig` (with `machine_id`) fail with `CodeInvalidArgument` instead of producing a config that fails on the node or marking the machine `bootstrap_applied`
+
+#### Scenario: Metal machine keeps permissive validation
+- **WHEN** the same patch is bound to a machine with `provider_type = "baremetal"`
+- **THEN** rendering succeeds, and no install disk is required for either provider

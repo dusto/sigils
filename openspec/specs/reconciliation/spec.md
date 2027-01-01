@@ -36,6 +36,10 @@ configurable `reconcile_policy` (`manual`, `auto_post_bootstrap`, `auto_no_reboo
 - **WHEN** a cluster uses `reconcile_policy = "auto_no_reboot"` and Talos `DryRun` reports that a config diff requires a reboot, or `management_address` changes concurrently before or during apply
 - **THEN** the reconciler leaves the machine `out_of_sync` without rebooting or marking a different management endpoint `in_sync`
 
+#### Scenario: Auto no-reboot applies live-applicable changes
+- **WHEN** a cluster uses `reconcile_policy = "auto_no_reboot"` and Talos `DryRun` reports `Applied configuration without a reboot` (Talos `v1.14+` resolves `AUTO` to `NO_REBOOT`)
+- **THEN** the reconciler applies the config with `NO_REBOOT` and transitions the machine to `in_sync`; only `STAGED`/`REBOOT` modes or details that explicitly require a reboot gate the apply
+
 #### Scenario: Lease-based applying recovery and crashed local executor cleanup
 - **WHEN** an in-flight reconciliation is cancelled, a controller crashes mid-apply, an operation is interrupted before execution ID attachment (`PENDING` with empty `external_execution_id`), or a local executor crashes leaving a `RUNNING` `local-*` operation
 - **THEN** every `applying` claim records durable `applying_owner` ownership (`op:<id>` or `reconcile:<claim-id>`) so only the owning operation or claim can release it (preventing expired or unrelated failed operations from clearing a newer live apply); cancellation immediately restores the pre-apply status; lease-aged recovery (`staleApplyingTimeout`, with in-flight heartbeats preventing a second server or controller from disturbing active applies or live `local-*` operations) recovers orphaned `applying` machines without being blocked by earlier dry runs; expired orphaned `local-*` or confirmed-missing (`CodeNotFound`) unattached `PENDING` operations transition to `FAILED` while transient remote polling errors leave live operations running and dry-run recovery leaves machine state untouched

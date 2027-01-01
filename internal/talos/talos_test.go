@@ -3,6 +3,7 @@ package talos
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -183,7 +184,7 @@ func TestSevenStagePipelineTemplatesProvenanceAndLabels(t *testing.T) {
 	})
 
 	t.Run("stage-1 bootstrap render includes bootstrap_only and excludes post_enrich", func(t *testing.T) {
-		bootRes, err := eng.RenderBootstrapConfig(ctx, cluster.ID, "worker", map[string]string{"env": "prod"}, siteID)
+		bootRes, err := eng.RenderBootstrapConfig(ctx, cluster.ID, "worker", map[string]string{"env": "prod"}, siteID, "")
 		if err != nil {
 			t.Fatalf("RenderBootstrapConfig: %v", err)
 		}
@@ -423,6 +424,171 @@ func TestRedactSensitiveConfigYAML(t *testing.T) {
 			}
 			if !strings.Contains(string(redacted), tc.fqdn) {
 				t.Fatalf("expected hostname %q to be preserved in redacted YAML", tc.fqdn)
+			}
+		})
+	}
+}
+
+func TestRuntimeModeForProvider(t *testing.T) {
+	tests := []struct {
+		name            string
+		providerType    string
+		wantName        string
+		wantInContainer bool
+	}{
+		{name: "empty provider defaults to metal", providerType: "", wantName: "metal"},
+		{name: "baremetal is metal", providerType: "baremetal", wantName: "metal"},
+		{name: "cloud provider is metal", providerType: "aws", wantName: "metal"},
+		{name: "container is in-container", providerType: "container", wantName: "container", wantInContainer: true},
+		{name: "docker is in-container", providerType: "docker", wantName: "container", wantInContainer: true},
+		{name: "podman is case-insensitive and trimmed", providerType: " Podman ", wantName: "container", wantInContainer: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := runtimeModeForProvider(tc.providerType)
+			if got := mode.String(); got != tc.wantName {
+				t.Fatalf("String() = %q, want %q", got, tc.wantName)
+			}
+			if got := mode.InContainer(); got != tc.wantInContainer {
+				t.Fatalf("InContainer() = %v, want %v", got, tc.wantInContainer)
+			}
+			if mode.RequiresInstall() {
+				t.Fatal("RequiresInstall() = true, want false so configs render before an install disk is bound")
+			}
+		})
+	}
+}
+
+func TestRenderValidatesContainerHostDNSByProviderType(t *testing.T) {
+	ctx := context.Background()
+	// Talos v1.14+ carries hostDNS in the standalone ResolverConfig document.
+	const disableForwardPatch = "apiVersion: v1alpha1\nkind: ResolverConfig\nhostDNS:\n  forwardKubeDNSToHost: false\n"
+
+	tests := []struct {
+		name         string
+		bootstrap    bool
+		providerType string
+		patch        string
+		wantErrSub   string
+	}{
+		{name: "full container renders with default hostDNS forwarding", providerType: "container"},
+		{name: "full metal accepts disabled kube DNS forwarding", providerType: "baremetal", patch: disableForwardPatch},
+		{name: "full container rejects disabled kube DNS forwarding", providerType: "container", patch: disableForwardPatch, wantErrSub: "forwardKubeDNSToHost must be enabled in container mode"},
+		{name: "bootstrap container renders with default hostDNS forwarding", bootstrap: true, providerType: "container"},
+		{name: "bootstrap metal accepts disabled kube DNS forwarding", bootstrap: true, providerType: "baremetal", patch: disableForwardPatch},
+		{name: "bootstrap container rejects disabled kube DNS forwarding", bootstrap: true, providerType: "container", patch: disableForwardPatch, wantErrSub: "forwardKubeDNSToHost must be enabled in container mode"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, eng, cluster := setupTalosTestEnv(t, "v1.14.9")
+			m := &store.Machine{
+				Name:         "node-01",
+				ProviderType: tc.providerType,
+				ClusterID:    &cluster.ID,
+				Role:         "controlplane",
+			}
+			if err := s.CreateMachine(ctx, m); err != nil {
+				t.Fatalf("CreateMachine: %v", err)
+			}
+			if tc.patch != "" {
+				p := &store.Patch{Name: "hostdns", RenderMode: "static", Stage: "all", Content: tc.patch}
+				if err := s.CreatePatch(ctx, p); err != nil {
+					t.Fatalf("CreatePatch: %v", err)
+				}
+				if err := s.CreatePatchBinding(ctx, &store.PatchBinding{PatchID: p.ID, ScopeKind: "cluster", ClusterID: &cluster.ID, TargetRole: "all", Priority: 10}); err != nil {
+					t.Fatalf("CreatePatchBinding: %v", err)
+				}
+			}
+
+			var err error
+			if tc.bootstrap {
+				_, err = eng.RenderBootstrapConfig(ctx, cluster.ID, m.Role, nil, "", m.ProviderType)
+			} else {
+				_, err = eng.RenderMachineConfig(ctx, m.ID)
+			}
+			if tc.wantErrSub == "" {
+				if err != nil {
+					t.Fatalf("unexpected render error: %v", err)
+				}
+				return
+			}
+			if err == nil || !errors.Is(err, store.ErrInvalidArgument) || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("render error = %v, want store.ErrInvalidArgument containing %q", err, tc.wantErrSub)
+			}
+		})
+	}
+}
+
+func TestRenderKubernetesImageTagsNormalizeVersionPrefix(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name       string
+		k8sVersion string
+		wantTag    string
+	}{
+		{name: "v-prefixed cluster version", k8sVersion: "v1.33.0", wantTag: "ghcr.io/siderolabs/kubelet:v1.33.0"},
+		{name: "bare semver cluster version", k8sVersion: "1.33.0", wantTag: "ghcr.io/siderolabs/kubelet:v1.33.0"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, eng, cluster := setupTalosTestEnv(t, "v1.14.9")
+			cluster.KubernetesVersion = tc.k8sVersion
+			if err := s.UpdateCluster(ctx, cluster); err != nil {
+				t.Fatalf("UpdateCluster: %v", err)
+			}
+			m := &store.Machine{Name: "node-01", ClusterID: &cluster.ID, Role: "controlplane"}
+			if err := s.CreateMachine(ctx, m); err != nil {
+				t.Fatalf("CreateMachine: %v", err)
+			}
+			res, err := eng.RenderMachineConfig(ctx, m.ID)
+			if err != nil {
+				t.Fatalf("RenderMachineConfig: %v", err)
+			}
+			if !strings.Contains(string(res.YAML), tc.wantTag) {
+				t.Fatalf("rendered config missing kubelet image %q", tc.wantTag)
+			}
+			if strings.Contains(string(res.YAML), ":vv") {
+				t.Fatal("rendered config contains a double-v image tag")
+			}
+		})
+	}
+}
+
+func TestKubeNodeConfigLabelProjectionPreservesBaseFields(t *testing.T) {
+	ctx := context.Background()
+	const cpTaint = "node-role.kubernetes.io/control-plane: NoSchedule"
+	tests := []struct {
+		name      string
+		role      string
+		labels    map[string]string
+		wantTaint bool
+	}{
+		{name: "control plane without projected labels keeps taint", role: "controlplane", wantTaint: true},
+		{name: "control plane with projected labels keeps taint", role: "controlplane", labels: map[string]string{"rack": "r1"}, wantTaint: true},
+		{name: "worker with projected labels has no control-plane taint", role: "worker", labels: map[string]string{"rack": "r1"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, eng, cluster := setupTalosTestEnv(t, "v1.14.9")
+			m := &store.Machine{Name: "node-01", ClusterID: &cluster.ID, Role: tc.role, ManualLabels: tc.labels}
+			if err := s.CreateMachine(ctx, m); err != nil {
+				t.Fatalf("CreateMachine: %v", err)
+			}
+			res, err := eng.RenderMachineConfig(ctx, m.ID)
+			if err != nil {
+				t.Fatalf("RenderMachineConfig: %v", err)
+			}
+			out := string(res.YAML)
+			if got := strings.Contains(out, cpTaint); got != tc.wantTaint {
+				t.Fatalf("control-plane taint present = %v, want %v", got, tc.wantTaint)
+			}
+			if got := strings.Count(out, "kind: KubeNodeConfig"); got != 1 {
+				t.Fatalf("rendered %d KubeNodeConfig documents, want 1", got)
+			}
+			for k, v := range tc.labels {
+				if !strings.Contains(out, k+": "+v) {
+					t.Fatalf("projected label %s=%s missing from KubeNodeConfig", k, v)
+				}
 			}
 		})
 	}
