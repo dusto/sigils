@@ -2402,3 +2402,194 @@ auth:
 		t.Fatalf("Run did not exit on cancel")
 	}
 }
+
+func TestRunBoundedDebounceAppliesReloadUnderContinuousUnrelatedWrites(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "server.yaml")
+	noisePath := filepath.Join(cfgDir, "unrelated.log")
+
+	yamlV1 := "reconcile:\n  disabled: false\n"
+	if err := os.WriteFile(cfgPath, []byte(yamlV1), 0o600); err != nil {
+		t.Fatalf("WriteFile v1: %v", err)
+	}
+
+	reconcileCh := make(chan local.ReconcileSettings, 4)
+	reg := prometheus.NewRegistry()
+	rc := newReloadController(reloadControllerConfig{
+		ConfigFile:         cfgPath,
+		InitialCfg:         ServerConfigFile{},
+		InitialConfigRaw:   []byte(yamlV1),
+		ActiveExecutorMode: "local",
+		ReconcileUpdates:   reconcileCh,
+		ReloadInterval:     0, // Polling disabled: relies solely on fsnotify + bounded debounce.
+		Debounce:           100 * time.Millisecond,
+		MaxDebounce:        250 * time.Millisecond,
+		Registry:           reg,
+	})
+	defer func() { _ = rc.Close() }()
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- rc.Run(ctx) }()
+	time.Sleep(100 * time.Millisecond)
+
+	// Continuously write to an unrelated file in the watched directory every 20ms (< 100ms debounce).
+	noiseCtx, stopNoise := context.WithCancel(ctx)
+	noiseDone := make(chan struct{})
+	go func() {
+		defer close(noiseDone)
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for i := 0; ; i++ {
+			select {
+			case <-noiseCtx.Done():
+				return
+			case <-ticker.C:
+				_ = os.WriteFile(noisePath, []byte("log-line\n"), 0o600)
+			}
+		}
+	}()
+	defer func() {
+		stopNoise()
+		<-noiseDone
+	}()
+
+	// Let unrelated writes start flowing, then update server.yaml while noise continues.
+	time.Sleep(60 * time.Millisecond)
+	if err := os.WriteFile(cfgPath, []byte("reconcile:\n  disabled: true\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile v2: %v", err)
+	}
+
+	// Reload MUST fire within the bounded max-debounce window while unrelated writes are still active.
+	select {
+	case upd := <-reconcileCh:
+		if !upd.Disabled {
+			t.Fatalf("expected reconcile.disabled=true after reload, got %+v", upd)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("continuous unrelated writes starved config reload beyond max debounce bound")
+	}
+	if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "success"); got < 1 {
+		t.Fatalf("expected config reload success >= 1, got %v", got)
+	}
+
+	stopNoise()
+	<-noiseDone
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Run exited with error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Run did not exit on cancel")
+	}
+}
+
+func TestReloadConfigRecordsTLSErrorMetricOnCorruptCertAcrossPaths(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name            string
+		force           bool
+		modifyYAML      bool
+		wantConfigError float64
+		wantTLSError    float64
+	}{
+		{
+			name:            "SIGHUP force reload with corrupt cert",
+			force:           true,
+			modifyYAML:      false,
+			wantConfigError: 1,
+			wantTLSError:    1,
+		},
+		{
+			name:            "simultaneous YAML update with corrupt cert",
+			force:           false,
+			modifyYAML:      true,
+			wantConfigError: 1,
+			wantTLSError:    1,
+		},
+		{
+			name:            "unchanged YAML with corrupt cert",
+			force:           false,
+			modifyYAML:      false,
+			wantConfigError: 0,
+			wantTLSError:    1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mountDir := t.TempDir()
+			cfgPath := filepath.Join(mountDir, "server.yaml")
+			certPath := filepath.Join(mountDir, "tls.crt")
+			keyPath := filepath.Join(mountDir, "tls.key")
+
+			cert1, key1 := generateTestTLSCertKey(t, 24)
+			yamlV1 := []byte("reconcile:\n  disabled: false\ntls:\n  cert_file: " + certPath + "\n  key_file: " + keyPath + "\n")
+			writeK8sMountVersion(t, mountDir, "..v1", map[string][]byte{
+				"server.yaml": yamlV1,
+				"tls.crt":     cert1,
+				"tls.key":     key1,
+			})
+
+			extraTLSFn := func(cfg ServerConfigFile) []string {
+				return candidateTLSFiles(cfg.TLS, reloadCLIOverrides{})
+			}
+			rawV1, initCfg, _, initialFiles, err := readConsistentConfigSnapshot(cfgPath, extraTLSFn, nil)
+			if err != nil {
+				t.Fatalf("readConsistentConfigSnapshot v1: %v", err)
+			}
+			initTLSOpts, err := resolveTLSOptions(initCfg.TLS, reloadCLIOverrides{})
+			if err != nil || initTLSOpts == nil {
+				t.Fatalf("resolveTLSOptions v1: opts=%v err=%v", initTLSOpts, err)
+			}
+			prepV1, err := sigilscrypto.PrepareServerTLSFromBytes(*initTLSOpts, initialFiles[certPath], initialFiles[keyPath], nil)
+			if err != nil {
+				t.Fatalf("PrepareServerTLSFromBytes v1: %v", err)
+			}
+			tlsReloader, err := sigilscrypto.NewServerTLSReloaderFromPrepared(prepV1, nil)
+			if err != nil {
+				t.Fatalf("NewServerTLSReloaderFromPrepared v1: %v", err)
+			}
+			wantNotAfter := tlsReloader.LeafNotAfter()
+
+			reg := prometheus.NewRegistry()
+			rc := newReloadController(reloadControllerConfig{
+				ConfigFile:          cfgPath,
+				InitialCfg:          initCfg,
+				InitialConfigRaw:    rawV1,
+				InitialWatchedFiles: initialFiles,
+				TLSReloader:         tlsReloader,
+				ActiveExecutorMode:  "local",
+				Registry:            reg,
+			})
+			defer func() { _ = rc.Close() }()
+
+			nextYAML := yamlV1
+			if tc.modifyYAML {
+				nextYAML = []byte("reconcile:\n  disabled: true\ntls:\n  cert_file: " + certPath + "\n  key_file: " + keyPath + "\n")
+			}
+			writeK8sMountVersion(t, mountDir, "..v2", map[string][]byte{
+				"server.yaml": nextYAML,
+				"tls.crt":     []byte("-----BEGIN CERTIFICATE-----\ncorrupt-data\n-----END CERTIFICATE-----\n"),
+				"tls.key":     key1,
+			})
+
+			rc.recheck(ctx, nil, tc.force)
+
+			if got := counterMetricValue(t, reg, "sigils_tls_reloads_total", "error"); got != tc.wantTLSError {
+				t.Fatalf("sigils_tls_reloads_total{result=error}: got %v, want %v", got, tc.wantTLSError)
+			}
+			if got := counterMetricValue(t, reg, "sigils_config_reloads_total", "error"); got != tc.wantConfigError {
+				t.Fatalf("sigils_config_reloads_total{result=error}: got %v, want %v", got, tc.wantConfigError)
+			}
+			if got := tlsReloader.LeafNotAfter(); !got.Equal(wantNotAfter) {
+				t.Fatalf("expected LKG TLS cert to remain active: got=%v want=%v", got, wantNotAfter)
+			}
+		})
+	}
+}

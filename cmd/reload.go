@@ -29,9 +29,10 @@ import (
 )
 
 const (
-	defaultReloadDebounce = 200 * time.Millisecond
-	defaultReloadTimeout  = 15 * time.Second
-	fallbackPollNoNotify  = 5 * time.Second
+	defaultReloadDebounce    = 200 * time.Millisecond
+	defaultReloadMaxDebounce = 1 * time.Second
+	defaultReloadTimeout     = 15 * time.Second
+	fallbackPollNoNotify     = 5 * time.Second
 )
 
 type reloadMetrics struct {
@@ -142,6 +143,7 @@ type reloadControllerConfig struct {
 	TLSReloader         *sigilscrypto.ServerTLSReloader
 	ReloadInterval      time.Duration
 	Debounce            time.Duration
+	MaxDebounce         time.Duration
 	Logger              *slog.Logger
 	Registry            *prometheus.Registry
 }
@@ -167,6 +169,7 @@ type reloadController struct {
 	metrics            *reloadMetrics
 	logger             *slog.Logger
 	debounce           time.Duration
+	maxDebounce        time.Duration
 
 	// afterConfigRead is an optional test hook invoked immediately after reading ConfigFile
 	// and before computing watched-file fingerprints.
@@ -186,6 +189,13 @@ func newReloadController(cfg reloadControllerConfig) *reloadController {
 	if cfg.Debounce <= 0 {
 		cfg.Debounce = defaultReloadDebounce
 	}
+	maxDebounce := cfg.MaxDebounce
+	if maxDebounce <= 0 {
+		maxDebounce = min(5*cfg.Debounce, defaultReloadMaxDebounce)
+	}
+	if maxDebounce < cfg.Debounce {
+		maxDebounce = cfg.Debounce
+	}
 	subprocCtx, subprocCancel := cfg.SubprocLifeCtx, cfg.SubprocLifeCancel
 	if subprocCtx == nil || subprocCancel == nil {
 		subprocCtx, subprocCancel = context.WithCancel(context.Background())
@@ -201,6 +211,7 @@ func newReloadController(cfg reloadControllerConfig) *reloadController {
 		metrics:            newReloadMetrics(cfg.Registry),
 		logger:             cfg.Logger,
 		debounce:           cfg.Debounce,
+		maxDebounce:        maxDebounce,
 	}
 	if cfg.Chain != nil && cfg.Authorizer != nil {
 		cfg.Authorizer.BindChain(cfg.Chain)
@@ -298,22 +309,29 @@ func (rc *reloadController) Run(ctx context.Context) error {
 	}
 
 	var (
-		debounceTimer *time.Timer
-		debounceCh    <-chan time.Time
+		debounceTimer    *time.Timer
+		debounceCh       <-chan time.Time
+		debounceDeadline time.Time
 	)
 	resetDebounce := func() {
+		now := time.Now()
 		if debounceTimer == nil {
+			debounceDeadline = now.Add(rc.maxDebounce)
 			debounceTimer = time.NewTimer(rc.debounce)
 			debounceCh = debounceTimer.C
 			return
 		}
-		if !debounceTimer.Stop() {
-			select {
-			case <-debounceTimer.C:
-			default:
-			}
+		remaining := time.Until(debounceDeadline)
+		if remaining <= 0 {
+			// Max debounce delay reached; let the pending timer fire without extending it.
+			return
 		}
-		debounceTimer.Reset(rc.debounce)
+		nextWait := min(rc.debounce, remaining)
+		if !debounceTimer.Stop() {
+			// Timer already fired; leave the tick in debounceCh so select picks it up promptly.
+			return
+		}
+		debounceTimer.Reset(nextWait)
 	}
 	defer func() {
 		if debounceTimer != nil {
@@ -354,6 +372,7 @@ func (rc *reloadController) Run(ctx context.Context) error {
 		case <-debounceCh:
 			debounceCh = nil
 			debounceTimer = nil
+			debounceDeadline = time.Time{}
 			rc.recheck(ctx, watcher, false)
 		case <-pollCh:
 			rc.recheck(ctx, watcher, false)
@@ -465,6 +484,11 @@ func (rc *reloadController) reloadConfig(ctx context.Context, force, applyTLSOnU
 					rc.logger.Error("TLS/mTLS hot-reload failed; retaining last-known-good TLS configuration", "error", err)
 				}
 				return false, nil
+			}
+			if partialErr.cfgFP != "" && rc.cfg.TLSReloader != nil && !rc.cfg.Overrides.h2cOrBootstrap {
+				// Config and its JWT/enricher files were readable, so the read failure
+				// came from server TLS files during SIGHUP or a simultaneous config update.
+				rc.recordTLSError()
 			}
 			rc.pendingWatchFiles = rc.candidateWatchFiles(configPath, partialErr.cfg)
 		}
@@ -599,10 +623,12 @@ func (rc *reloadController) reloadConfig(ctx context.Context, force, applyTLSOnU
 	if rc.cfg.TLSReloader != nil && !rc.cfg.Overrides.h2cOrBootstrap {
 		resolvedTLS, tErr := resolveTLSOptions(nextCfg.TLS, rc.cfg.Overrides)
 		if tErr != nil {
+			rc.recordTLSError()
 			rc.recordConfigError()
 			return false, tErr
 		}
 		if resolvedTLS == nil {
+			rc.recordTLSError()
 			rc.recordConfigError()
 			return false, errors.New("TLS certificate and key are required while a TLS listener is active")
 		}
@@ -613,6 +639,7 @@ func (rc *reloadController) reloadConfig(ctx context.Context, force, applyTLSOnU
 			watchedFiles[strings.TrimSpace(resolvedTLS.ClientCAFile)],
 		)
 		if vErr != nil {
+			rc.recordTLSError()
 			rc.recordConfigError()
 			return false, fmt.Errorf("validate updated TLS config: %w", vErr)
 		}
