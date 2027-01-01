@@ -1,0 +1,71 @@
+## ADDED Requirements
+
+### Requirement: SDK-derived version compatibility
+The system SHALL decide whether a Talos/Kubernetes pair is supported only from the compiled Talos SDK
+(`pkg/machinery/compatibility`), SHALL reject Talos versions whose minor is newer than the SDK's own minor with
+`CodeFailedPrecondition`, and SHALL reject unsupported pairs with `CodeInvalidArgument` naming the supported
+Kubernetes range for that Talos minor. Persisted data SHALL NOT change the result.
+(Constrained by: `S-0014 R1`, `S-0014 R3`)
+
+#### Scenario: Kubernetes outside the Talos range
+- **WHEN** a caller checks Talos `v1.14.9` with Kubernetes `v1.31.0`
+- **THEN** the check fails with `CodeInvalidArgument` and a message stating that Talos `v1.14` supports Kubernetes `v1.32`–`v1.37`
+
+#### Scenario: Talos newer than the SDK ceiling
+- **WHEN** a caller checks Talos `v1.15.0` on a build whose SDK is `v1.14.9`
+- **THEN** the check fails with `CodeFailedPrecondition` and a message stating that Talos `v1.15` requires a Sigils release built with Talos SDK ≥ `v1.15`
+
+### Requirement: Release inventory and defaults
+The system SHALL keep a release inventory of Talos and Kubernetes patch releases (`source` = `seed`, `sync`, or
+`manual`), seeded at startup with the SDK's Talos version, the SDK's default Kubernetes version, and every existing
+cluster's versions, and a global default that either follows the newest supported pair (`latest`) or is pinned by
+an administrator (`pinned`). A pinned default SHALL be re-checked against the SDK on every use and fail loudly when
+no longer supported. When the inventory holds a synced release in a minor, a requested version in that minor that
+is not in the inventory SHALL be rejected with `CodeFailedPrecondition`.
+(Constrained by: `S-0001 R1`, `S-0001 R2`, `S-0014 R1`, `S-0014 R4`)
+
+#### Scenario: Latest default follows new releases
+- **WHEN** the default mode is `latest` and a newer supported Talos or Kubernetes release is added to the inventory
+- **THEN** the resolved default moves to the newest Talos release at or below the SDK ceiling and the newest Kubernetes release supported with it
+
+#### Scenario: Stale pin after an SDK bump
+- **WHEN** the default is pinned to a pair the current SDK no longer supports
+- **THEN** creating a cluster without explicit versions fails with `CodeFailedPrecondition` and `sigils_version_default_invalid` is `1`
+
+#### Scenario: Unknown patch in a synced minor
+- **WHEN** the inventory holds synced Talos `v1.14.x` releases and a caller requests Talos `v1.14.99`
+- **THEN** the request fails with `CodeFailedPrecondition` (`unknown_release`)
+
+### Requirement: VersionService
+The system SHALL expose `VersionService` with `ListVersions`, `CheckVersions`, `GetDefaultVersions`,
+`SetDefaultVersions`, `AddRelease`, `SyncVersions`, `GetSyncStatus`, and `GetTalosRelease`, each annotated with
+`sigils.v1.rpc_auth`; listing and checking are available to any authenticated caller, mutations require the admin
+role and are audited.
+(Constrained by: `S-0003 R3`, `S-0009 R3`, `S-0012 R1`)
+
+#### Scenario: Dry-run an upgrade
+- **WHEN** a caller invokes `CheckVersions` with `current_talos_version = v1.13.5`, `current_kubernetes_version = v1.36.2`, and `talos_version = v1.14.9`
+- **THEN** the response reports each applicable check (`pair`, `talos_upgrade`) with its result, reason, and message without changing state
+
+#### Scenario: Pin the default
+- **WHEN** an administrator calls `SetDefaultVersions(mode = pinned, talos_version = v1.14.9, kubernetes_version = v1.36.2)`
+- **THEN** the pair is checked, stored, audited, and returned as the resolved default until changed
+
+### Requirement: Automatic release sync
+The system SHALL periodically (and on `SyncVersions`) discover Talos and Kubernetes patch releases and Image
+Factory extension/overlay data from upstream or a configured mirror using stdlib HTTP, run each scheduled sync on
+at most one replica, record each run, expose Prometheus metrics under the `sigils_version_` prefix on the metrics
+listener, and never affect readiness.
+(Constrained by: `S-0008 R1`, `S-0013 R1`, `S-0013 R4`, `S-0014 R1`)
+
+#### Scenario: Above-ceiling release discovered
+- **WHEN** sync discovers Talos `v1.15.0` on a build whose SDK ceiling is `v1.14`
+- **THEN** the release is recorded and listed as "needs Sigils upgrade", is not used as a default, and `sigils_version_releases_above_ceiling{kind="talos"}` is at least `1`
+
+#### Scenario: Upstream rate limited
+- **WHEN** the Talos source returns HTTP `429`
+- **THEN** the run is recorded as `failed` (or the fallback source is used), `sigils_version_sync_errors_total{reason="http_status"}` increases, and `/readyz` stays `200`
+
+#### Scenario: Concurrent replicas
+- **WHEN** two PostgreSQL-backed replicas start a scheduled sync at the same time
+- **THEN** one runs the sync and the other records `sigils_version_sync_runs_total{result="skipped_locked"}`
