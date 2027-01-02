@@ -84,11 +84,15 @@ func (h *ClusterHandler) CreateCluster(ctx context.Context, req *connect.Request
 		K8sLabelSync:         fromProtoLabelSync(req.Msg.GetK8SLabelSync()),
 		AutoHostnameConfig:   req.Msg.GetAutoHostnameConfig(),
 		ReconcilePolicy:      req.Msg.GetReconcilePolicy(),
+		RolloutPolicyID:      ptrStr(req.Msg.GetRolloutPolicyId()),
 		SecretsBundleEnc:     enc,
 		SecretsNonce:         nonce,
 		SecretsKeyID:         keyID,
 	}
 	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+		if err := validatePolicyRef(ctx, tx, req.Msg.GetRolloutPolicyId()); err != nil {
+			return err
+		}
 		if err := tx.CreateCluster(ctx, c); err != nil {
 			return err
 		}
@@ -227,6 +231,12 @@ func (h *ClusterHandler) UpdateCluster(ctx context.Context, req *connect.Request
 		}
 		if req.Msg.GetReconcilePolicy() != "" {
 			c.ReconcilePolicy = req.Msg.GetReconcilePolicy()
+		}
+		if req.Msg.RolloutPolicyId != nil {
+			if err := validatePolicyRef(ctx, tx, req.Msg.GetRolloutPolicyId()); err != nil {
+				return err
+			}
+			c.RolloutPolicyID = ptrStr(req.Msg.GetRolloutPolicyId())
 		}
 		if err := tx.UpdateCluster(ctx, c); err != nil {
 			return err

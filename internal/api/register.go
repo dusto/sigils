@@ -34,6 +34,7 @@ type Services struct {
 	State      *StateHandler
 	Operations *OperationsHandler
 	Version    *VersionHandler
+	Rollout    *RolloutHandler
 
 	// Optional handlers registered when wired (Phase 3 Auth & Credentials).
 	Auth       sigilsv1connect.AuthServiceHandler
@@ -106,6 +107,7 @@ func NewServices(deps Dependencies) *Services {
 		State:      stateHandler,
 		Operations: opsHandler,
 		Version:    NewVersionHandler(deps.VersionCatalog, deps.VersionSyncer),
+		Rollout:    NewRolloutHandler(deps.Store, deps.VersionCatalog.Checker(), deps.RolloutMetrics),
 		Auth:       deps.AuthHandler,
 		Credential: deps.CredHandler,
 	}
@@ -173,6 +175,7 @@ func NewMuxWithOptions(svcs *Services, muxOpts MuxOptions, opts ...connect.Handl
 		sigilsv1connect.StateServiceName,
 		sigilsv1connect.OperationsServiceName,
 		sigilsv1connect.VersionServiceName,
+		sigilsv1connect.RolloutServiceName,
 	}
 
 	mux.Handle(sigilsv1connect.NewTopologyServiceHandler(svcs.Topology, opts...))
@@ -186,6 +189,7 @@ func NewMuxWithOptions(svcs *Services, muxOpts MuxOptions, opts ...connect.Handl
 	mux.Handle(sigilsv1connect.NewStateServiceHandler(svcs.State, opts...))
 	mux.Handle(sigilsv1connect.NewOperationsServiceHandler(svcs.Operations, opts...))
 	mux.Handle(sigilsv1connect.NewVersionServiceHandler(svcs.Version, opts...))
+	mux.Handle(sigilsv1connect.NewRolloutServiceHandler(svcs.Rollout, opts...))
 
 	if svcs.Auth != nil {
 		mux.Handle(sigilsv1connect.NewAuthServiceHandler(svcs.Auth, opts...))

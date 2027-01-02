@@ -7,7 +7,8 @@ The CLI SHALL provide ConnectRPC-backed subcommands for `login` (OIDC PKCE and D
 Flow), `state` (`export`/`import`/`migrate`/`rotate-key`), `topology`, `machine`,
 `pool`, `cluster`, `patch`, `label-rule`, `schematic`, `config` (`render`/`diff`),
 `reconcile`/`apply`, `talosconfig`, `kubeconfig`, `exec-credential`, `auth`, and `versions`
-(`list`, `check`, `default get`, `default set --pin|--latest`, `add-release`, `import-artifacts`, `release`, `sync`, `sync status`).
+(`list`, `check`, `default get`, `default set --pin|--latest`, `add-release`, `import-artifacts`, `release`, `sync`, `sync status`), `rollout plan`, and
+`rollout-policy` (`create`/`get`/`list`/`update`/`delete`).
 (Constrained by: `S-0003 R1`, `S-0007 R3`, `S-0009 R1`, `S-0009 R2`, `S-0014 R1`)
 
 #### Scenario: Fetch cluster-configured OIDC kubeconfig
@@ -21,6 +22,10 @@ Flow), `state` (`export`/`import`/`migrate`/`rotate-key`), `topology`, `machine`
 #### Scenario: Render and diff machine configuration
 - **WHEN** an operator runs `sigils config render <machine>` or `sigils config diff <machine>`
 - **THEN** the CLI displays the rendered YAML (or diff), `desired_config_hash`, effective labels, resolved schematic, provenance trace, and any warnings
+
+#### Scenario: Preview a rollout
+- **WHEN** an operator runs `sigils rollout plan --cluster prod --talos v1.14.9`
+- **THEN** the CLI prints waves, domains, hop chains, budget use, skipped machines, and violations without changing state
 
 #### Scenario: Check an upgrade before running it
 - **WHEN** an operator runs `sigils versions check --talos v1.14.9 --current-talos v1.13.5 --current-kubernetes v1.36.2`

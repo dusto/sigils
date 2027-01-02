@@ -146,16 +146,17 @@ func protoPool(p *store.MachinePool) *sigilsv1.MachinePool {
 		return nil
 	}
 	return &sigilsv1.MachinePool{
-		Id:             p.ID,
-		Name:           p.Name,
-		ClusterId:      derefStr(p.ClusterID),
-		Role:           p.Role,
-		ProviderType:   p.ProviderType,
-		TopologyNodeId: derefStr(p.TopologyNodeID),
-		Labels:         p.Labels,
-		SchematicId:    p.SchematicID,
-		CreatedAt:      timestamppb.New(p.CreatedAt),
-		UpdatedAt:      timestamppb.New(p.UpdatedAt),
+		Id:              p.ID,
+		Name:            p.Name,
+		ClusterId:       derefStr(p.ClusterID),
+		Role:            p.Role,
+		ProviderType:    p.ProviderType,
+		TopologyNodeId:  derefStr(p.TopologyNodeID),
+		Labels:          p.Labels,
+		SchematicId:     p.SchematicID,
+		RolloutPolicyId: derefStr(p.RolloutPolicyID),
+		CreatedAt:       timestamppb.New(p.CreatedAt),
+		UpdatedAt:       timestamppb.New(p.UpdatedAt),
 	}
 }
 
@@ -171,6 +172,7 @@ func protoCluster(c *store.Cluster) *sigilsv1.Cluster {
 		KubernetesVersion:    c.KubernetesVersion,
 		InstallerRegistry:    c.InstallerRegistry,
 		DefaultSchematicId:   c.DefaultSchematicID,
+		RolloutPolicyId:      derefStr(c.RolloutPolicyID),
 		GenOptionsJson:       marshalJSONStr(c.GenOptions),
 		KubeconfigAuthJson:   marshalJSONStr(c.KubeconfigAuth),
 		ControlplaneSelector: c.ControlPlaneSelector,

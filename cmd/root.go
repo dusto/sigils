@@ -39,6 +39,8 @@ func NewRoot(logger *slog.Logger, registry *prometheus.Registry) *cobra.Command 
 		newExecCredentialCmd(gf),
 		newAuthCmd(gf),
 		newVersionsCmd(gf),
+		newRolloutCmd(gf),
+		newRolloutPolicyCmd(gf),
 	)
 	return root
 }

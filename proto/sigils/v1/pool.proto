@@ -16,6 +16,8 @@ message MachinePool {
   string schematic_id = 8;
   google.protobuf.Timestamp created_at = 9;
   google.protobuf.Timestamp updated_at = 10;
+  // RolloutPolicy overriding the cluster's policy for machine-level knobs (catchup) (S-0015).
+  string rollout_policy_id = 11;
 }
 
 message CreatePoolRequest {
@@ -27,6 +29,7 @@ message CreatePoolRequest {
   map<string, string> labels = 6;
   string schematic_id = 7;
   string bootstrap_token = 8;
+  string rollout_policy_id = 9;
 }
 
 message CreatePoolResponse {
@@ -58,6 +61,8 @@ message UpdatePoolRequest {
   map<string, string> labels = 7;
   string schematic_id = 8;
   string bootstrap_token = 9;
+  // Set to attach a policy; an explicit empty string detaches it.
+  optional string rollout_policy_id = 10;
 }
 
 message UpdatePoolResponse {

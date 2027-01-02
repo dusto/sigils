@@ -41,6 +41,7 @@ type Metrics struct {
 	machineUpgradeDuration *prometheus.HistogramVec
 	machineAttempts        *prometheus.CounterVec
 	extensionRejections    *prometheus.CounterVec
+	plannerDuration        prometheus.Histogram
 }
 
 // NewMetrics registers (or reuses) the rollout collectors on reg. A nil reg returns nil.
@@ -65,6 +66,12 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name:      "extension_check_rejections_total",
 			Help:      "Extension/overlay availability gate outcomes: stage edit rejects an API write, stage plan blocks a rollout.",
 		}, []string{"stage", "reason"})),
+		plannerDuration: versions.RegisterOrReuse(reg, prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: "sigils",
+			Name:      "rollout_planner_duration_seconds",
+			Help:      "Rollout planner cost per plan (dry runs, controller re-plans, imperative upgrades).",
+			Buckets:   []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5},
+		})),
 	}
 }
 
