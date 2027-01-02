@@ -1,0 +1,90 @@
+// Package rollout plans and drives declarative, topology-aware rollouts (S-0015).
+package rollout
+
+import (
+	"strconv"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/dusto/sigils/internal/versions"
+)
+
+// DurationBuckets are histogram buckets sized for upgrade timescales:
+// 30s, 1m, 2m, 5m, 10m, 15m, 30m, 1h, 2h, 4h, 8h.
+var DurationBuckets = []float64{30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 28800}
+
+// Machine upgrade steps reported in sigils_rollout_machine_attempts_total{step}.
+const (
+	StepPrecheckEtcdQuorum = "precheck_etcd_quorum"
+	StepUpgrade            = "upgrade"
+	StepVerify             = "verify"
+)
+
+// Attempt results reported in sigils_rollout_machine_attempts_total{result}.
+const (
+	AttemptSuccess   = "success"
+	AttemptRetry     = "retry"
+	AttemptExhausted = "exhausted"
+)
+
+// Rollout kinds used as the "kind" metric label and Rollout.Kind.
+const (
+	KindTalos      = "talos"
+	KindKubernetes = "kubernetes"
+)
+
+// Metrics holds the rollout Prometheus collectors served on the metrics listener (:9001, S-0003 R2).
+// Labels never carry machine, topology node, rollout, operation, or extension identifiers.
+// A nil *Metrics is a valid no-op.
+type Metrics struct {
+	machineUpgradeDuration *prometheus.HistogramVec
+	machineAttempts        *prometheus.CounterVec
+}
+
+// NewMetrics registers (or reuses) the rollout collectors on reg. A nil reg returns nil.
+func NewMetrics(reg prometheus.Registerer) *Metrics {
+	if reg == nil {
+		return nil
+	}
+	return &Metrics{
+		machineUpgradeDuration: versions.RegisterOrReuse(reg, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: "sigils",
+			Name:      "rollout_machine_upgrade_duration_seconds",
+			Help:      "Per machine: first precheck to final verify, across the whole hop chain.",
+			Buckets:   DurationBuckets,
+		}, []string{"kind", "role", "hops"})),
+		machineAttempts: versions.RegisterOrReuse(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "sigils",
+			Name:      "rollout_machine_attempts_total",
+			Help:      "Machine upgrade step attempts by step and result (per hop).",
+		}, []string{"kind", "step", "result"})),
+	}
+}
+
+// HopsLabel buckets a hop count into the "hops" label values 1, 2, and 3+.
+func HopsLabel(hops int) string {
+	if hops >= 3 {
+		return "3+"
+	}
+	if hops < 1 {
+		hops = 1
+	}
+	return strconv.Itoa(hops)
+}
+
+// ObserveMachineUpgrade records one machine's full upgrade duration.
+func (m *Metrics) ObserveMachineUpgrade(kind, role string, hops int, d time.Duration) {
+	if m == nil {
+		return
+	}
+	m.machineUpgradeDuration.WithLabelValues(kind, role, HopsLabel(hops)).Observe(d.Seconds())
+}
+
+// CountAttempt records one machine step attempt.
+func (m *Metrics) CountAttempt(kind, step, result string) {
+	if m == nil {
+		return
+	}
+	m.machineAttempts.WithLabelValues(kind, step, result).Inc()
+}

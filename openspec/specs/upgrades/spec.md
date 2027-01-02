@@ -7,12 +7,24 @@ The system SHALL expose `OperationsService.UpgradeTalos` to upgrade cluster node
 target `talos_version` using each machine's resolved hardware `SchematicRule`,
 upgrading control-plane nodes strictly one at a time with etcd/Talos health
 verification and upgrading workers across at most one `TopologyNode` failure domain
-(`failure_domain_kind`, e.g., `cab-pair` or `availability-zone`) at a time.
-(Constrained by: `S-0004 R1`, `S-0006 R1`)
+(`failure_domain_kind`, e.g., `cab-pair` or `availability-zone`) at a time. The local
+executor SHALL upgrade exactly the machines listed in the operation's `machine_ids`
+(every cluster machine when the list is empty), and SHALL run up to
+`max_concurrency_per_domain` (default 1) workers of the current failure domain in
+parallel; after a failure no further worker starts.
+(Constrained by: `S-0004 R1`, `S-0006 R1`, `S-0015 R3`)
 
 #### Scenario: Rolling upgrade respects cab-pair failure domains by topology node identity
 - **WHEN** `UpgradeTalos` runs on a cluster spanning `site:dc1/cab-pair:pair-01` and `site:dc2/cab-pair:pair-01` with `failure_domain_kind = "cab-pair"`
 - **THEN** control-plane nodes upgrade one by one with etcd quorum checks, and workers are grouped by `TopologyNode` ID (`domain_id`) rather than bare node name so identically named domains across sites execute in separate sequential waves
+
+#### Scenario: Only the requested machines upgrade
+- **WHEN** an `UPGRADE_TALOS` operation lists two of a cluster's eight machines
+- **THEN** only those two machines are upgraded, and a listed machine outside the cluster fails the operation before any upgrade
+
+#### Scenario: Concurrency inside a failure domain
+- **WHEN** a failure domain has four workers and `max_concurrency_per_domain = 2`
+- **THEN** at most two of them upgrade at the same time, and the next domain starts only after all four finish
 
 #### Scenario: Preserve per-node hardware schematic on upgrade
 - **WHEN** `UpgradeTalos` bumps a cluster from `v1.14.0` to `v1.14.1`
