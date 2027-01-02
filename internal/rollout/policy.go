@@ -14,7 +14,7 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// Policy triggers (§3).
+// Policy triggers.
 const (
 	TriggerManual            = "manual"
 	TriggerAuto              = "auto"
@@ -28,7 +28,7 @@ const (
 	UnplacedDefaultDomain = "default-domain"
 )
 
-// Catch-up reprovision modes (§2c, S-0015 R8).
+// Catch-up reprovision modes (S-0015 R8).
 const (
 	ReprovisionNever     = "never"
 	ReprovisionOnFailure = "on_failure"
@@ -172,20 +172,20 @@ type Health struct {
 	Timeout       Duration `json:"timeout,omitempty"`
 }
 
-// Failure retry limits (the failure rules themselves are fixed, §5).
+// Failure retry limits (the failure rules themselves are fixed).
 type Failure struct {
 	MaxAttemptsPerMachine int      `json:"max_attempts_per_machine,omitempty"`
 	Backoff               Duration `json:"backoff,omitempty"`
 }
 
-// Catchup controls optional reprovisioning of lagging workers (§2c).
+// Catchup controls optional reprovisioning of lagging workers.
 type Catchup struct {
 	Reprovision     string `json:"reprovision,omitempty"`
 	ReprovisionMode string `json:"reprovision_mode,omitempty"`
 	RequireApproval *bool  `json:"require_approval,omitempty"`
 }
 
-// Policy is a RolloutPolicy spec (§3). It carries no version fields: targets come only from
+// Policy is a RolloutPolicy spec. It carries no version fields: targets come only from
 // desired cluster state (S-0014 R1).
 type Policy struct {
 	Trigger          string       `json:"trigger,omitempty"`
@@ -215,7 +215,7 @@ func DefaultPolicy() Policy {
 }
 
 // LegacyPolicy maps UpgradeTalos' failure_domain_kind / max_concurrency_per_domain to a
-// single-level ephemeral policy that reproduces "one failure domain at a time" (§6).
+// single-level ephemeral policy that reproduces "one failure domain at a time".
 func LegacyPolicy(failureDomainKind string, maxConcurrencyPerDomain int32) Policy {
 	perDomain := max(1, int(maxConcurrencyPerDomain))
 	p := Policy{Trigger: TriggerManual}
@@ -339,9 +339,13 @@ func (p *Policy) Validate() error {
 	case ReprovisionNever:
 	case ReprovisionOnFailure, ReprovisionPrefer:
 		switch p.Catchup.ReprovisionMode {
-		case ReprovisionKeepEphemeral, ReprovisionWipeEphemeral:
+		case ReprovisionWipeEphemeral:
+		case ReprovisionKeepEphemeral:
+			// Keeping /var across a multi-minor reinstall must be proven safe on real hardware
+			// before it ships.
+			add("catchup.reprovision_mode keep_ephemeral is not available yet: keeping /var across a multi-minor reinstall has not been validated; use wipe_ephemeral")
 		default:
-			add("catchup.reprovision %s requires catchup.reprovision_mode keep_ephemeral or wipe_ephemeral", p.Catchup.Reprovision)
+			add("catchup.reprovision %s requires catchup.reprovision_mode wipe_ephemeral", p.Catchup.Reprovision)
 		}
 	default:
 		add("catchup.reprovision must be never, on_failure, or prefer, got %q", p.Catchup.Reprovision)

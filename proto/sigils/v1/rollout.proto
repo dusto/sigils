@@ -319,6 +319,15 @@ message SetClusterRolloutHoldResponse {
   ClusterRolloutHold hold = 1;
 }
 
+message ApproveRolloutMachineRequest {
+  string id = 1;
+  string machine_id = 2;
+}
+
+message ApproveRolloutMachineResponse {
+  Rollout rollout = 1;
+}
+
 service RolloutService {
   rpc PlanRollout(PlanRolloutRequest) returns (PlanRolloutResponse) {
     option (sigils.v1.rpc_auth) = {
@@ -455,6 +464,15 @@ service RolloutService {
       read_only: false
       audit_policy: AUDIT_POLICY_ALWAYS
       resource_type: "cluster"
+    };
+  }
+  rpc ApproveRolloutMachine(ApproveRolloutMachineRequest) returns (ApproveRolloutMachineResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "rollout"
+      note: "Releases a reprovision that wipes Talos system partitions (S-0015 R8)"
     };
   }
 }

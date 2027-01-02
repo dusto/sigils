@@ -217,6 +217,32 @@ func (e *Engine) RenderMachineConfig(ctx context.Context, machineID string) (*Re
 	return e.render(ctx, cluster, m, pool, RenderStageFull)
 }
 
+// RenderMachineConfigForInstall renders a persisted machine for a fresh install at
+// talosVersion (a reprovision): Stage 0 uses talosVersion instead of the observed version,
+// still checked against the SDK ceiling (S-0014 R3).
+func (e *Engine) RenderMachineConfigForInstall(ctx context.Context, machineID, talosVersion string) (*RenderResult, error) {
+	m, err := e.store.GetMachine(ctx, machineID)
+	if err != nil {
+		return nil, err
+	}
+	if m.ClusterID == nil || *m.ClusterID == "" {
+		return nil, fmt.Errorf("%w: machine %q is not assigned to any cluster", store.ErrInvalidArgument, m.Name)
+	}
+	cluster, err := e.store.GetCluster(ctx, *m.ClusterID)
+	if err != nil {
+		return nil, err
+	}
+	var pool *store.MachinePool
+	if m.PoolID != nil && *m.PoolID != "" {
+		if pool, err = e.store.GetMachinePool(ctx, *m.PoolID); err != nil {
+			return nil, err
+		}
+	}
+	install := *m
+	install.ObservedTalosVersion = talosVersion
+	return e.render(ctx, cluster, &install, pool, RenderStageFull)
+}
+
 func (e *Engine) render(ctx context.Context, cluster *store.Cluster, m *store.Machine, pool *store.MachinePool, stage RenderStage) (*RenderResult, error) {
 	// Stage 0 renders the versions the machine actually runs (observed, or desired before
 	// anything is observed); the rendered Talos version must stay within this SDK's ceiling,

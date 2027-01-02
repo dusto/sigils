@@ -12,7 +12,7 @@ import (
 // Imperative-start errors.
 var (
 	// ErrTargetNotDesired: an imperative target differs from desired and no hold was requested;
-	// without a hold the reconciler would immediately roll the change back (§6).
+	// without a hold the reconciler would immediately roll the change back.
 	ErrTargetNotDesired = errors.New("target differs from the cluster's desired version")
 	// ErrActiveRollout: the cluster already has a non-terminal rollout (S-0015 R2).
 	ErrActiveRollout = errors.New("cluster already has an active rollout")

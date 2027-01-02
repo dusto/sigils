@@ -36,6 +36,7 @@ type simNode struct {
 	// failUpgrades fails that many upgrades; afterFail is "revert" (A/B fallback) or "unreachable".
 	failUpgrades int
 	afterFail    string
+	maintenance  bool
 }
 
 // simFleet implements local.NodeClient and local.NodeProber.
@@ -43,6 +44,9 @@ type simFleet struct {
 	mu       sync.Mutex
 	nodes    map[string]*simNode
 	upgrades []string // "addr=version" in dispatch order
+	resets   []string // "addr=LABEL,LABEL"
+	// bootTalos is what a wiped node boots into (the platform's PXE/ISO boot source).
+	bootTalos string
 }
 
 func newSimFleet() *simFleet { return &simFleet{nodes: map[string]*simNode{}} }
@@ -89,11 +93,40 @@ func (f *simFleet) WaitReachable(_ context.Context, addr string, _ time.Duration
 	return err
 }
 func (f *simFleet) WaitMaintenanceReady(context.Context, string, time.Duration) error { return nil }
-func (f *simFleet) ApplyConfiguration(_ context.Context, addr string, _ []byte, _ local.ApplyOptions) (*local.ApplyOutcome, error) {
+func (f *simFleet) ApplyConfiguration(_ context.Context, addr string, _ []byte, opts local.ApplyOptions) (*local.ApplyOutcome, error) {
+	n, err := f.reach(addr)
+	if err != nil {
+		return nil, err
+	}
+	if opts.InsecureMaintenanceMode && n.maintenance {
+		f.mu.Lock()
+		n.talos, n.maintenance = f.bootTalos, false
+		f.mu.Unlock()
+	}
+	return &local.ApplyOutcome{Message: "applied"}, nil
+}
+
+func (f *simFleet) SystemVolumes(_ context.Context, addr string, _ []byte) ([]local.SystemVolume, error) {
 	if _, err := f.reach(addr); err != nil {
 		return nil, err
 	}
-	return &local.ApplyOutcome{Message: "applied"}, nil
+	return []local.SystemVolume{
+		{ID: "STATE", Partition: true, Ready: true, ParentLocation: "/dev/vda"},
+		{ID: "EPHEMERAL", Partition: true, Ready: true, ParentLocation: "/dev/vda"},
+		{ID: "u-local-pv", Partition: true, Ready: true, ParentLocation: "/dev/vdb"},
+	}, nil
+}
+
+func (f *simFleet) ResetSystemPartitions(_ context.Context, addr string, _ []byte, labels []string) error {
+	n, err := f.reach(addr)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resets = append(f.resets, stripSimPort(addr)+"="+strings.Join(labels, ","))
+	n.maintenance = true
+	return nil
 }
 func (f *simFleet) Bootstrap(context.Context, string, []byte) error   { return nil }
 func (f *simFleet) EtcdLeave(context.Context, string, []byte) error   { return nil }
@@ -647,4 +680,101 @@ func TestRolloutLegacyFailureDomainRequest(t *testing.T) {
 	if !slices.Equal(e.fleet.upgrades, want) {
 		t.Fatalf("upgrade order = %v, want %v", e.fleet.upgrades, want)
 	}
+}
+
+func TestRolloutReprovision(t *testing.T) {
+	t.Run("never (the default) hops a worker three minors behind with an older kubelet and no reset", func(t *testing.T) {
+		e := newRolloutEnv(t, "v1.14.9", "v1.37.1", "trigger: auto\n",
+			[]simMachine{{"cp-1", "controlplane", "v1.14.9", ""}, {"w-old", "worker", "v1.11.6", ""}},
+			"v1.12.5", "v1.13.5", "v1.14.9", "v1.35.4", "v1.36.2")
+		e.until("succeeded", stateIs(store.RolloutSucceeded))
+		want := []string{e.addrOf["w-old"] + "=v1.12.5", e.addrOf["w-old"] + "=v1.13.5", e.addrOf["w-old"] + "=v1.14.9"}
+		if !slices.Equal(e.fleet.upgrades, want) || len(e.fleet.resets) != 0 {
+			t.Fatalf("upgrades %v, resets %v; want %v and no reset", e.fleet.upgrades, e.fleet.resets, want)
+		}
+		if v := e.metric("sigils_rollout_catchup_hops_total", map[string]string{"result": "success"}); v != 2 {
+			t.Fatalf("catch-up hops = %v, want 2", v)
+		}
+		if st, err := e.s.Store.GetMachineStatus(e.ctx, e.byName["w-old"].GetId()); err != nil || st.CatchupK8sVersion != "" {
+			t.Fatalf("catch-up kubelet left behind: %+v, %v", st, err)
+		}
+	})
+
+	const onFailure = "trigger: auto\nfailure: {max_attempts_per_machine: 1}\ncatchup: {reprovision: on_failure, reprovision_mode: wipe_ephemeral, require_approval: false}\n"
+	t.Run("on_failure reinstalls a worker whose hop failed, wiping only system partitions", func(t *testing.T) {
+		e := newRolloutEnv(t, "v1.14.9", "v1.34.1", onFailure, []simMachine{{"w-old", "worker", "v1.12.4", ""}}, "v1.13.5", "v1.14.9")
+		e.fleet.bootTalos = "v1.14.9"
+		e.fleet.set(e.addrOf["w-old"], func(n *simNode) { n.failUpgrades = 1 })
+		e.until("succeeded", stateIs(store.RolloutSucceeded))
+		if want := []string{e.addrOf["w-old"] + "=STATE,EPHEMERAL"}; !slices.Equal(e.fleet.resets, want) {
+			t.Fatalf("resets = %v, want %v (never the user volume)", e.fleet.resets, want)
+		}
+		if v := e.metric("sigils_rollout_reprovisions_total", map[string]string{"trigger": "on_failure", "result": "success"}); v != 1 {
+			t.Fatalf("reprovisions = %v", v)
+		}
+	})
+
+	t.Run("the opt-out label beats the policy", func(t *testing.T) {
+		e := newRolloutEnv(t, "v1.14.9", "v1.34.1", onFailure, []simMachine{{"w-old", "worker", "v1.12.4", ""}}, "v1.13.5", "v1.14.9")
+		m, _ := e.s.Store.GetMachine(e.ctx, e.byName["w-old"].GetId())
+		m.ManualLabels[rollout.ReprovisionOptOutLabel] = "never"
+		if err := e.s.Store.UpdateMachine(e.ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		e.fleet.set(e.addrOf["w-old"], func(n *simNode) { n.failUpgrades = 1 })
+		e.until("paused", stateIs(store.RolloutPaused))
+		if len(e.fleet.resets) != 0 {
+			t.Fatalf("an opted-out machine was reset: %v", e.fleet.resets)
+		}
+		if v := e.metric("sigils_rollout_reprovisions_total", map[string]string{"result": "refused"}); v != 1 {
+			t.Fatalf("refused = %v, want 1", v)
+		}
+	})
+
+	t.Run("a control plane is never reprovisioned", func(t *testing.T) {
+		e := newRolloutEnv(t, "v1.14.9", "v1.34.1", onFailure, []simMachine{{"cp-old", "controlplane", "v1.13.5", ""}}, "v1.14.9")
+		e.fleet.set(e.addrOf["cp-old"], func(n *simNode) { n.failUpgrades = 1 })
+		e.until("paused", stateIs(store.RolloutPaused))
+		if len(e.fleet.resets) != 0 {
+			t.Fatalf("a control plane was reset: %v", e.fleet.resets)
+		}
+	})
+
+	t.Run("require_approval holds only that machine while other waves continue", func(t *testing.T) {
+		policy := "trigger: auto\ncatchup: {reprovision: prefer, reprovision_mode: wipe_ephemeral}\n"
+		e := newRolloutEnv(t, "v1.14.9", "v1.34.1", policy,
+			[]simMachine{{"w-old", "worker", "v1.12.4", ""}, {"w-a", "worker", "v1.14.2", ""}, {"w-b", "worker", "v1.14.2", ""}}, "v1.14.9")
+		e.fleet.bootTalos = "v1.14.9"
+		e.until("the other workers upgraded", func(*sigilsv1.Rollout) bool { return len(e.fleet.upgrades) == 2 })
+		r := e.latest()
+		if r.GetState() != "progressing" || len(e.fleet.resets) != 0 {
+			t.Fatalf("rollout %s, resets %v; want progressing with w-old awaiting approval", r.GetState(), e.fleet.resets)
+		}
+		if v := e.metric("sigils_cluster_lagging_machines", map[string]string{"status": "awaiting_reprovision"}); v != 1 {
+			t.Fatalf("awaiting_reprovision = %v, want 1", v)
+		}
+		if _, err := e.s.Rollouts.ApproveRolloutMachine(e.ctx, connect.NewRequest(&sigilsv1.ApproveRolloutMachineRequest{Id: r.GetId(), MachineId: e.byName["w-old"].GetId()})); err != nil {
+			t.Fatalf("ApproveRolloutMachine: %v", err)
+		}
+		e.until("succeeded", stateIs(store.RolloutSucceeded))
+		if len(e.fleet.resets) != 1 {
+			t.Fatalf("resets = %v, want one approved reprovision", e.fleet.resets)
+		}
+		events, _ := e.s.Store.ListAuditEvents(e.ctx, store.AuditFilter{Action: "rollout.transition", Limit: 50})
+		if !slices.ContainsFunc(events, func(ev *store.AuditEvent) bool {
+			return ev.Detail["reason"] == "reprovision" && ev.Detail["approved_by"] != ""
+		}) {
+			t.Fatal("the reprovision was not audited with its approver")
+		}
+	})
+
+	t.Run("keep_ephemeral is not available until validated on real hardware", func(t *testing.T) {
+		s := StartSigils(t, SigilsOptions{NodeClient: newSimFleet()})
+		_, err := s.Rollouts.CreateRolloutPolicy(t.Context(), connect.NewRequest(&sigilsv1.CreateRolloutPolicyRequest{
+			Name: "keep", Spec: "catchup: {reprovision: prefer, reprovision_mode: keep_ephemeral}",
+		}))
+		if connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("keep_ephemeral policy = %v, want InvalidArgument", err)
+		}
+	})
 }

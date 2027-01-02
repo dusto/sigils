@@ -13,7 +13,7 @@ type Pair struct {
 	Kubernetes string `json:"kubernetes"`
 }
 
-// Component orders chosen by ChooseOrder (§2). The SDK decides which component may move first.
+// Component orders chosen by ChooseOrder. The SDK decides which component may move first.
 const (
 	OrderNone            = ""
 	OrderTalos           = "talos"            // only Talos changes

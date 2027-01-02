@@ -171,6 +171,42 @@ func TestEvaluateServices(t *testing.T) {
 	}
 }
 
+func TestCheckWipeLayout(t *testing.T) {
+	sys := []SystemVolume{
+		{ID: "EFI", Partition: true, Ready: true, ParentLocation: "/dev/sda"},
+		{ID: "META", Partition: true, Ready: true, ParentLocation: "/dev/sda"},
+		{ID: "STATE", Partition: true, Ready: true, ParentLocation: "/dev/sda"},
+		{ID: "EPHEMERAL", Partition: true, Ready: true, ParentLocation: "/dev/sda"},
+		{ID: "u-local-pv", Partition: true, Ready: true, ParentLocation: "/dev/sdb"},
+	}
+	tests := []struct {
+		name    string
+		vols    []SystemVolume
+		labels  []string
+		wantErr string
+	}{
+		{name: "state and ephemeral on the system disk", vols: sys, labels: []string{"STATE", "EPHEMERAL"}},
+		{name: "user volumes are never wiped", vols: sys, labels: []string{"STATE", "u-local-pv"}, wantErr: "only [STATE EPHEMERAL]"},
+		{name: "missing ephemeral", vols: sys[:3], labels: []string{"STATE", "EPHEMERAL"}, wantErr: "not found"},
+		{name: "ephemeral on another disk", vols: append(append([]SystemVolume{}, sys[:3]...), SystemVolume{ID: "EPHEMERAL", Partition: true, Ready: true, ParentLocation: "/dev/sdc"}), labels: []string{"STATE", "EPHEMERAL"}, wantErr: "different disks"},
+		{name: "nothing to wipe", vols: sys, wantErr: "no system partitions"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkWipeLayout(tt.vols, tt.labels)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("checkWipeLayout: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("checkWipeLayout = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestHealthObserverRecordsAndClearsSchematic(t *testing.T) {
 	ctx := context.Background()
 	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "health-schem.db"))

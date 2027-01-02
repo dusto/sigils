@@ -96,7 +96,7 @@
 - `PlanRollout` *(admin, operator, viewer)*: read-only dry run with optional hypothetical targets, an existing or inline policy, or the legacy failure-domain mapping; returns waves, hop chains, skipped machines, and violations with `S-0014` reason codes
 - `CreateRolloutPolicy`, `UpdateRolloutPolicy`, `DeleteRolloutPolicy` *(admin, operator, audited)*; `GetRolloutPolicy`, `ListRolloutPolicies` *(admin, operator, viewer)*. Specs are JSON or YAML, strictly validated, and never contain version fields; attached policies cannot be deleted
 - `GetRollout`, `ListRollouts`, `WatchRollout` *(admin, operator, viewer; `WatchRollout` streams on change and closes on drain, `S-0013 R1`)*
-- `ApproveRollout`, `PauseRollout`, `ResumeRollout`, `AbortRollout` (suppresses the target), `RetryRollout` (clears a suppression), `RetryRolloutMachine`, `SkipRolloutMachine`, `SetClusterRolloutHold` *(admin, operator, audited)*
+- `ApproveRollout`, `PauseRollout`, `ResumeRollout`, `AbortRollout` (suppresses the target), `RetryRollout` (clears a suppression), `RetryRolloutMachine`, `SkipRolloutMachine`, `ApproveRolloutMachine` (releases a reprovision awaiting approval), `SetClusterRolloutHold` *(admin, operator, audited)*
 - `Cluster.rollout_policy_id` and `MachinePool.rollout_policy_id` attach policies; `Cluster.rollout_status` is read-only observed status (observed versions, drift, suppression, active rollout, hold)
 - `SchematicRule.extensions` / `overlay` declare required Image Factory artifacts; `VersionService.ImportTalosArtifacts` *(admin, audited)* records them for manual releases and `GetTalosRelease` reports `artifacts_synced_at`
 
@@ -131,4 +131,4 @@
 | 2026-12-29 | Added additive `proto/sigils/v1/options.proto` (`sigils.v1.rpc_auth`) method options across all 81 `sigils.v1` RPCs (`S-0012 R1`–`R4`) |
 | 2026-12-30 | Added Kubernetes `/healthz` and `/readyz` HTTP probes, dynamic `grpc.health.v1.Health`, and zero-downtime TLS/mTLS and config hot-reload (`S-0013 R1`–`R3`) |
 | 2027-01-01 | Added `VersionService` (8 RPCs) and SDK-derived version checks on `CreateCluster`, `ImportCluster`, `UpdateCluster`, `UpgradeTalos`, and `UpgradeKubernetes` (`S-0014 R1`–`R4`) |
-| 2027-01-02 | Added `RolloutService` (17 RPCs), `VersionService.ImportTalosArtifacts`, rollout policy attachments, `Cluster.rollout_status`, `SchematicRule` artifact requirements; `UpgradeTalos` / `UpgradeKubernetes` create rollouts (`S-0015 R1`–`R8`) |
+| 2027-01-02 | Added `RolloutService` (18 RPCs), `VersionService.ImportTalosArtifacts`, rollout policy attachments, `Cluster.rollout_status`, `SchematicRule` artifact requirements; `UpgradeTalos` / `UpgradeKubernetes` create rollouts (`S-0015 R1`–`R8`) |

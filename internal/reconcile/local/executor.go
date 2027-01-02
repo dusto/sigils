@@ -302,6 +302,8 @@ func (e *Executor) execute(ctx context.Context, req *pluginv1.StartOperationRequ
 		return e.runUpgradeTalos(ctx, req)
 	case "UPGRADE_KUBERNETES":
 		return e.runUpgradeKubernetes(ctx, req)
+	case "REPROVISION":
+		return e.runReprovision(ctx, req)
 	default:
 		return fmt.Errorf("unsupported operation kind %q", req.GetKind())
 	}

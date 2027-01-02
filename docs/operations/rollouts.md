@@ -143,11 +143,17 @@ install a Talos release on such a machine when each is recorded as published for
 Reprovisioning is an opt-in fallback: `catchup.reprovision: never` (the default) only ever hops.
 `on_failure` reinstalls a worker at the target after the hop path fails; `prefer` reinstalls workers
 more than one minor behind instead of hopping. Only Talos system partitions are wiped
-(`keep_ephemeral` keeps `/var`, `wipe_ephemeral` clears it); user volumes and non-system disks are
-never touched, control planes are never reprovisioned, and the `sigils.io/reprovision=never` label or
+(`wipe_ephemeral` wipes `STATE` and `EPHEMERAL`; `keep_ephemeral`, which would keep `/var`, is rejected
+until it has been validated across a multi-minor reinstall); user volumes and non-system disks are
+never touched, the disk layout is checked over apid first (unexpected layouts are refused), control planes are never reprovisioned, and the `sigils.io/reprovision=never` label or
 a pool policy with `reprovision: never` always opts a machine out (`S-0015 R8`). With
 `require_approval` (the default) the machine waits in `awaiting_reprovision` for
 `sigils rollout approve <rollout-id> --machine <id>` while the rest of the rollout continues.
+
+The reinstall wipes the partitions, waits for the node in maintenance mode, and applies the config
+rendered for the target. The node must boot the target Talos from its platform boot source (PXE/iPXE,
+ISO, or image); if it comes back on the old version the step fails and the rollout pauses. Only the
+built-in local executor implements `REPROVISION`.
 
 ## Metrics and alerts
 

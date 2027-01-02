@@ -84,6 +84,9 @@ const (
 	// RolloutServiceSetClusterRolloutHoldProcedure is the fully-qualified name of the RolloutService's
 	// SetClusterRolloutHold RPC.
 	RolloutServiceSetClusterRolloutHoldProcedure = "/sigils.v1.RolloutService/SetClusterRolloutHold"
+	// RolloutServiceApproveRolloutMachineProcedure is the fully-qualified name of the RolloutService's
+	// ApproveRolloutMachine RPC.
+	RolloutServiceApproveRolloutMachineProcedure = "/sigils.v1.RolloutService/ApproveRolloutMachine"
 )
 
 // RolloutServiceClient is a client for the sigils.v1.RolloutService service.
@@ -105,6 +108,7 @@ type RolloutServiceClient interface {
 	RetryRolloutMachine(context.Context, *connect.Request[v1.RetryRolloutMachineRequest]) (*connect.Response[v1.RetryRolloutMachineResponse], error)
 	SkipRolloutMachine(context.Context, *connect.Request[v1.SkipRolloutMachineRequest]) (*connect.Response[v1.SkipRolloutMachineResponse], error)
 	SetClusterRolloutHold(context.Context, *connect.Request[v1.SetClusterRolloutHoldRequest]) (*connect.Response[v1.SetClusterRolloutHoldResponse], error)
+	ApproveRolloutMachine(context.Context, *connect.Request[v1.ApproveRolloutMachineRequest]) (*connect.Response[v1.ApproveRolloutMachineResponse], error)
 }
 
 // NewRolloutServiceClient constructs a client for the sigils.v1.RolloutService service. By default,
@@ -220,6 +224,12 @@ func NewRolloutServiceClient(httpClient connect.HTTPClient, baseURL string, opts
 			connect.WithSchema(rolloutServiceMethods.ByName("SetClusterRolloutHold")),
 			connect.WithClientOptions(opts...),
 		),
+		approveRolloutMachine: connect.NewClient[v1.ApproveRolloutMachineRequest, v1.ApproveRolloutMachineResponse](
+			httpClient,
+			baseURL+RolloutServiceApproveRolloutMachineProcedure,
+			connect.WithSchema(rolloutServiceMethods.ByName("ApproveRolloutMachine")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -242,6 +252,7 @@ type rolloutServiceClient struct {
 	retryRolloutMachine   *connect.Client[v1.RetryRolloutMachineRequest, v1.RetryRolloutMachineResponse]
 	skipRolloutMachine    *connect.Client[v1.SkipRolloutMachineRequest, v1.SkipRolloutMachineResponse]
 	setClusterRolloutHold *connect.Client[v1.SetClusterRolloutHoldRequest, v1.SetClusterRolloutHoldResponse]
+	approveRolloutMachine *connect.Client[v1.ApproveRolloutMachineRequest, v1.ApproveRolloutMachineResponse]
 }
 
 // PlanRollout calls sigils.v1.RolloutService.PlanRollout.
@@ -329,6 +340,11 @@ func (c *rolloutServiceClient) SetClusterRolloutHold(ctx context.Context, req *c
 	return c.setClusterRolloutHold.CallUnary(ctx, req)
 }
 
+// ApproveRolloutMachine calls sigils.v1.RolloutService.ApproveRolloutMachine.
+func (c *rolloutServiceClient) ApproveRolloutMachine(ctx context.Context, req *connect.Request[v1.ApproveRolloutMachineRequest]) (*connect.Response[v1.ApproveRolloutMachineResponse], error) {
+	return c.approveRolloutMachine.CallUnary(ctx, req)
+}
+
 // RolloutServiceHandler is an implementation of the sigils.v1.RolloutService service.
 type RolloutServiceHandler interface {
 	PlanRollout(context.Context, *connect.Request[v1.PlanRolloutRequest]) (*connect.Response[v1.PlanRolloutResponse], error)
@@ -348,6 +364,7 @@ type RolloutServiceHandler interface {
 	RetryRolloutMachine(context.Context, *connect.Request[v1.RetryRolloutMachineRequest]) (*connect.Response[v1.RetryRolloutMachineResponse], error)
 	SkipRolloutMachine(context.Context, *connect.Request[v1.SkipRolloutMachineRequest]) (*connect.Response[v1.SkipRolloutMachineResponse], error)
 	SetClusterRolloutHold(context.Context, *connect.Request[v1.SetClusterRolloutHoldRequest]) (*connect.Response[v1.SetClusterRolloutHoldResponse], error)
+	ApproveRolloutMachine(context.Context, *connect.Request[v1.ApproveRolloutMachineRequest]) (*connect.Response[v1.ApproveRolloutMachineResponse], error)
 }
 
 // NewRolloutServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -459,6 +476,12 @@ func NewRolloutServiceHandler(svc RolloutServiceHandler, opts ...connect.Handler
 		connect.WithSchema(rolloutServiceMethods.ByName("SetClusterRolloutHold")),
 		connect.WithHandlerOptions(opts...),
 	)
+	rolloutServiceApproveRolloutMachineHandler := connect.NewUnaryHandler(
+		RolloutServiceApproveRolloutMachineProcedure,
+		svc.ApproveRolloutMachine,
+		connect.WithSchema(rolloutServiceMethods.ByName("ApproveRolloutMachine")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/sigils.v1.RolloutService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case RolloutServicePlanRolloutProcedure:
@@ -495,6 +518,8 @@ func NewRolloutServiceHandler(svc RolloutServiceHandler, opts ...connect.Handler
 			rolloutServiceSkipRolloutMachineHandler.ServeHTTP(w, r)
 		case RolloutServiceSetClusterRolloutHoldProcedure:
 			rolloutServiceSetClusterRolloutHoldHandler.ServeHTTP(w, r)
+		case RolloutServiceApproveRolloutMachineProcedure:
+			rolloutServiceApproveRolloutMachineHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -570,4 +595,8 @@ func (UnimplementedRolloutServiceHandler) SkipRolloutMachine(context.Context, *c
 
 func (UnimplementedRolloutServiceHandler) SetClusterRolloutHold(context.Context, *connect.Request[v1.SetClusterRolloutHoldRequest]) (*connect.Response[v1.SetClusterRolloutHoldResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.RolloutService.SetClusterRolloutHold is not implemented"))
+}
+
+func (UnimplementedRolloutServiceHandler) ApproveRolloutMachine(context.Context, *connect.Request[v1.ApproveRolloutMachineRequest]) (*connect.Response[v1.ApproveRolloutMachineResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.RolloutService.ApproveRolloutMachine is not implemented"))
 }

@@ -59,7 +59,7 @@ func clusterRolloutStatus(ctx context.Context, s store.Store, c *store.Cluster) 
 }
 
 // SetClusterRolloutHold handles the SetClusterRolloutHold ConnectRPC method: an operator hold
-// suppresses declarative rollouts until cleared, it expires, or desired state changes (§6).
+// suppresses declarative rollouts until cleared, it expires, or desired state changes.
 func (h *RolloutHandler) SetClusterRolloutHold(ctx context.Context, req *connect.Request[sigilsv1.SetClusterRolloutHoldRequest]) (*connect.Response[sigilsv1.SetClusterRolloutHoldResponse], error) {
 	var out *store.RolloutHold
 	if err := h.store.WithTx(ctx, func(tx store.Store) error {

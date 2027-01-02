@@ -19,6 +19,9 @@ message StartOperationRequest {
   string target_version = 11;
   string callback_endpoint = 12;
   int32 max_concurrency_per_domain = 13;
+  // REPROVISION only: Talos system partition labels to wipe (STATE, EPHEMERAL). Never user
+  // volumes or non-system disks (S-0015 R8).
+  repeated string wipe_system_labels = 14;
 }
 
 message StartOperationResponse {
