@@ -1,6 +1,9 @@
 package store
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Store is the unified persistence boundary implemented by both pure-Go SQLite and PostgreSQL backends (S-0001 R1, R2).
 type Store interface {
@@ -113,9 +116,12 @@ type Store interface {
 	InsertRelease(ctx context.Context, r *Release) (bool, error)
 	GetRelease(ctx context.Context, kind, version string) (*Release, error)
 	ListReleases(ctx context.Context, kind string) ([]*Release, error)
-	// ReplaceTalosReleaseArtifacts atomically replaces the Image Factory artifacts of a known Talos release.
+	// ReplaceTalosReleaseArtifacts atomically replaces the Image Factory artifacts of a known Talos
+	// release and sets its artifacts_synced_at, even when artifacts is empty (S-0015 R7).
 	ReplaceTalosReleaseArtifacts(ctx context.Context, talosVersion string, artifacts []ReleaseArtifact) error
 	ListTalosReleaseArtifacts(ctx context.Context, talosVersion string) ([]ReleaseArtifact, error)
+	// ListTalosVersionsWithArtifacts lists releases whose artifact data has been recorded
+	// (artifacts_synced_at set), including releases recorded with no artifacts.
 	ListTalosVersionsWithArtifacts(ctx context.Context) ([]string, error)
 
 	// GetVersionDefaults returns ErrNotFound until defaults are initialized.
@@ -135,4 +141,48 @@ type Store interface {
 	// advisory lock, or an in-process lock for SQLite). When acquired is true the caller must
 	// call release exactly once; release is always non-nil.
 	TryVersionSyncLock(ctx context.Context) (release func(), acquired bool, err error)
+
+	// Rollouts (S-0015). Desired fields stay on IaC-owned rows; everything below is Sigils-owned
+	// observed state and rollout progress (S-0015 R1).
+
+	// GetMachineStatus returns ErrNotFound until the health observer records the machine.
+	GetMachineStatus(ctx context.Context, machineID string) (*MachineStatus, error)
+	// ListMachineStatuses lists statuses, optionally only those of clusterID.
+	ListMachineStatuses(ctx context.Context, clusterID string) ([]*MachineStatus, error)
+	UpsertMachineStatus(ctx context.Context, st *MachineStatus) error
+
+	// GetClusterStatus returns ErrNotFound until drift or a hold is recorded for the cluster.
+	GetClusterStatus(ctx context.Context, clusterID string) (*ClusterStatus, error)
+	ListClusterStatuses(ctx context.Context) ([]*ClusterStatus, error)
+	UpsertClusterStatus(ctx context.Context, st *ClusterStatus) error
+
+	CreateRolloutPolicy(ctx context.Context, p *RolloutPolicy) error
+	GetRolloutPolicy(ctx context.Context, id string) (*RolloutPolicy, error)
+	GetRolloutPolicyByName(ctx context.Context, name string) (*RolloutPolicy, error)
+	ListRolloutPolicies(ctx context.Context) ([]*RolloutPolicy, error)
+	UpdateRolloutPolicy(ctx context.Context, p *RolloutPolicy) error
+	DeleteRolloutPolicy(ctx context.Context, id string) error
+
+	// CreateRollout returns ErrAlreadyExists when the cluster already has a non-terminal
+	// rollout: the partial unique index is the overlap guard (S-0015 R2).
+	CreateRollout(ctx context.Context, r *Rollout) error
+	GetRollout(ctx context.Context, id string) (*Rollout, error)
+	// GetActiveRollout returns the cluster's non-terminal rollout or ErrNotFound.
+	GetActiveRollout(ctx context.Context, clusterID string) (*Rollout, error)
+	// ListRollouts lists rollouts newest first.
+	ListRollouts(ctx context.Context, filter RolloutFilter) ([]*Rollout, error)
+	// UpdateRollout writes r only when the stored revision still equals r.Revision (ErrConflict
+	// otherwise) and increments r.Revision. It never changes the lease columns.
+	UpdateRollout(ctx context.Context, r *Rollout) error
+	// ClaimRolloutLease takes or renews the rollout's lease for owner until expiresAt when the
+	// lease is free, already owner's, or expired at now. It reports whether owner holds it.
+	ClaimRolloutLease(ctx context.Context, id, owner string, now, expiresAt time.Time) (bool, error)
+	// ReleaseRolloutLease clears the lease when owner holds it.
+	ReleaseRolloutLease(ctx context.Context, id, owner string) error
+
+	UpsertRolloutSuppression(ctx context.Context, s *RolloutSuppression) error
+	// GetRolloutSuppression returns ErrNotFound when the (cluster, kind) target is not suppressed.
+	GetRolloutSuppression(ctx context.Context, clusterID, kind string) (*RolloutSuppression, error)
+	ListRolloutSuppressions(ctx context.Context) ([]*RolloutSuppression, error)
+	DeleteRolloutSuppression(ctx context.Context, clusterID, kind string) error
 }

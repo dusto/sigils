@@ -43,6 +43,9 @@ message TalosRelease {
   bool needs_sigils_upgrade = 7;
   // Kubernetes minors supported with this release's Talos minor (unset when unsupported).
   KubernetesRange kubernetes_range = 8;
+  // When the release's Image Factory extension/overlay list was recorded (sync, mirror, or
+  // ImportTalosArtifacts), even when empty. Unset means no artifact data (S-0015 R7).
+  google.protobuf.Timestamp artifacts_synced_at = 9;
 }
 
 message KubernetesRelease {
@@ -216,6 +219,21 @@ message GetTalosReleaseResponse {
   repeated ReleaseArtifact overlays = 3;
 }
 
+message ImportTalosArtifactsRequest {
+  // A known Talos release (add it first with AddRelease).
+  string version = 1;
+  // The complete extension and overlay lists; they replace any recorded data. Empty lists
+  // record that the release publishes none.
+  repeated ReleaseArtifact extensions = 2;
+  repeated ReleaseArtifact overlays = 3;
+}
+
+message ImportTalosArtifactsResponse {
+  TalosRelease release = 1;
+  repeated ReleaseArtifact extensions = 2;
+  repeated ReleaseArtifact overlays = 3;
+}
+
 service VersionService {
   rpc ListVersions(ListVersionsRequest) returns (ListVersionsResponse) {
     option (sigils.v1.rpc_auth) = {
@@ -279,6 +297,14 @@ service VersionService {
       read_only: true
       audit_policy: AUDIT_POLICY_ON_FAILURE
       resource_type: "version"
+    };
+  }
+  rpc ImportTalosArtifacts(ImportTalosArtifactsRequest) returns (ImportTalosArtifactsResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "version_release"
     };
   }
 }

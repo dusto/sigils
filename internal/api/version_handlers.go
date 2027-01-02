@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect"
@@ -88,14 +89,21 @@ func (h *VersionHandler) GetTalosRelease(ctx context.Context, req *connect.Reque
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	st := store.FromContext(ctx, h.catalog.Store())
-	r, err := st.GetRelease(ctx, store.ReleaseKindTalos, v)
+	resp, err := talosReleaseResponse(ctx, store.FromContext(ctx, h.catalog.Store()), v)
 	if err != nil {
 		return nil, toConnectErr(err)
 	}
+	return connect.NewResponse(resp), nil
+}
+
+func talosReleaseResponse(ctx context.Context, st store.Store, v string) (*sigilsv1.GetTalosReleaseResponse, error) {
+	r, err := st.GetRelease(ctx, store.ReleaseKindTalos, v)
+	if err != nil {
+		return nil, err
+	}
 	arts, err := st.ListTalosReleaseArtifacts(ctx, v)
 	if err != nil {
-		return nil, toConnectErr(err)
+		return nil, err
 	}
 	resp := &sigilsv1.GetTalosReleaseResponse{Release: protoTalosRelease(catalog.TalosInfo(r))}
 	for _, a := range arts {
@@ -106,7 +114,54 @@ func (h *VersionHandler) GetTalosRelease(ctx context.Context, req *connect.Reque
 			resp.Extensions = append(resp.Extensions, pa)
 		}
 	}
-	return connect.NewResponse(resp), nil
+	return resp, nil
+}
+
+// ImportTalosArtifacts handles the ImportTalosArtifacts ConnectRPC method: it records the complete
+// Image Factory extension/overlay lists of a known Talos release (air-gapped or manual releases),
+// replacing any recorded data and setting artifacts_synced_at (S-0015 R7).
+func (h *VersionHandler) ImportTalosArtifacts(ctx context.Context, req *connect.Request[sigilsv1.ImportTalosArtifactsRequest]) (*connect.Response[sigilsv1.ImportTalosArtifactsResponse], error) {
+	v, err := versions.Canonical(req.Msg.GetVersion())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	var arts []store.ReleaseArtifact
+	seen := map[[2]string]bool{}
+	add := func(kind string, in []*sigilsv1.ReleaseArtifact) error {
+		for _, a := range in {
+			name := strings.TrimSpace(a.GetName())
+			if name == "" {
+				return fmt.Errorf("%s names must not be empty", kind)
+			}
+			if seen[[2]string{kind, name}] {
+				return fmt.Errorf("duplicate %s %q", kind, name)
+			}
+			seen[[2]string{kind, name}] = true
+			arts = append(arts, store.ReleaseArtifact{TalosVersion: v, Kind: kind, Name: name,
+				Ref: a.GetRef(), Digest: a.GetDigest(), Description: a.GetDescription()})
+		}
+		return nil
+	}
+	if err := add(store.ArtifactKindExtension, req.Msg.GetExtensions()); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if err := add(store.ArtifactKindOverlay, req.Msg.GetOverlays()); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	st := store.FromContext(ctx, h.catalog.Store())
+	var resp *sigilsv1.GetTalosReleaseResponse
+	if err := st.WithTx(ctx, func(tx store.Store) error {
+		if err := tx.ReplaceTalosReleaseArtifacts(ctx, v, arts); err != nil {
+			return err
+		}
+		resp, err = talosReleaseResponse(ctx, tx, v)
+		return err
+	}); err != nil {
+		return nil, toConnectErr(err)
+	}
+	return connect.NewResponse(&sigilsv1.ImportTalosArtifactsResponse{
+		Release: resp.GetRelease(), Extensions: resp.GetExtensions(), Overlays: resp.GetOverlays(),
+	}), nil
 }
 
 func protoSyncRun(r *store.VersionSyncRun) *sigilsv1.VersionSyncRun {
@@ -313,6 +368,7 @@ func protoTalosRelease(r catalog.TalosReleaseInfo) *sigilsv1.TalosRelease {
 		DiscoveredAt:       timestamppb.New(r.DiscoveredAt),
 		Supported:          r.Supported,
 		NeedsSigilsUpgrade: r.NeedsSigilsUpgrade,
+		ArtifactsSyncedAt:  optionalTimestamp(r.ArtifactsSyncedAt),
 	}
 	if r.KubernetesRange != nil {
 		out.KubernetesRange = &sigilsv1.KubernetesRange{MinMinor: r.KubernetesRange.Min.String(), MaxMinor: r.KubernetesRange.Max.String()}

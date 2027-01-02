@@ -194,8 +194,11 @@ type TalosRelease struct {
 	NeedsSigilsUpgrade bool `protobuf:"varint,7,opt,name=needs_sigils_upgrade,json=needsSigilsUpgrade,proto3" json:"needs_sigils_upgrade,omitempty"`
 	// Kubernetes minors supported with this release's Talos minor (unset when unsupported).
 	KubernetesRange *KubernetesRange `protobuf:"bytes,8,opt,name=kubernetes_range,json=kubernetesRange,proto3" json:"kubernetes_range,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// When the release's Image Factory extension/overlay list was recorded (sync, mirror, or
+	// ImportTalosArtifacts), even when empty. Unset means no artifact data (S-0015 R7).
+	ArtifactsSyncedAt *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=artifacts_synced_at,json=artifactsSyncedAt,proto3" json:"artifacts_synced_at,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *TalosRelease) Reset() {
@@ -280,6 +283,13 @@ func (x *TalosRelease) GetNeedsSigilsUpgrade() bool {
 func (x *TalosRelease) GetKubernetesRange() *KubernetesRange {
 	if x != nil {
 		return x.KubernetesRange
+	}
+	return nil
+}
+
+func (x *TalosRelease) GetArtifactsSyncedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ArtifactsSyncedAt
 	}
 	return nil
 }
@@ -1770,6 +1780,129 @@ func (x *GetTalosReleaseResponse) GetOverlays() []*ReleaseArtifact {
 	return nil
 }
 
+type ImportTalosArtifactsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// A known Talos release (add it first with AddRelease).
+	Version string `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
+	// The complete extension and overlay lists; they replace any recorded data. Empty lists
+	// record that the release publishes none.
+	Extensions    []*ReleaseArtifact `protobuf:"bytes,2,rep,name=extensions,proto3" json:"extensions,omitempty"`
+	Overlays      []*ReleaseArtifact `protobuf:"bytes,3,rep,name=overlays,proto3" json:"overlays,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ImportTalosArtifactsRequest) Reset() {
+	*x = ImportTalosArtifactsRequest{}
+	mi := &file_sigils_v1_version_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ImportTalosArtifactsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ImportTalosArtifactsRequest) ProtoMessage() {}
+
+func (x *ImportTalosArtifactsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_version_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ImportTalosArtifactsRequest.ProtoReflect.Descriptor instead.
+func (*ImportTalosArtifactsRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_version_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *ImportTalosArtifactsRequest) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+func (x *ImportTalosArtifactsRequest) GetExtensions() []*ReleaseArtifact {
+	if x != nil {
+		return x.Extensions
+	}
+	return nil
+}
+
+func (x *ImportTalosArtifactsRequest) GetOverlays() []*ReleaseArtifact {
+	if x != nil {
+		return x.Overlays
+	}
+	return nil
+}
+
+type ImportTalosArtifactsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Release       *TalosRelease          `protobuf:"bytes,1,opt,name=release,proto3" json:"release,omitempty"`
+	Extensions    []*ReleaseArtifact     `protobuf:"bytes,2,rep,name=extensions,proto3" json:"extensions,omitempty"`
+	Overlays      []*ReleaseArtifact     `protobuf:"bytes,3,rep,name=overlays,proto3" json:"overlays,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ImportTalosArtifactsResponse) Reset() {
+	*x = ImportTalosArtifactsResponse{}
+	mi := &file_sigils_v1_version_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ImportTalosArtifactsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ImportTalosArtifactsResponse) ProtoMessage() {}
+
+func (x *ImportTalosArtifactsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_version_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ImportTalosArtifactsResponse.ProtoReflect.Descriptor instead.
+func (*ImportTalosArtifactsResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_version_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *ImportTalosArtifactsResponse) GetRelease() *TalosRelease {
+	if x != nil {
+		return x.Release
+	}
+	return nil
+}
+
+func (x *ImportTalosArtifactsResponse) GetExtensions() []*ReleaseArtifact {
+	if x != nil {
+		return x.Extensions
+	}
+	return nil
+}
+
+func (x *ImportTalosArtifactsResponse) GetOverlays() []*ReleaseArtifact {
+	if x != nil {
+		return x.Overlays
+	}
+	return nil
+}
+
 var File_sigils_v1_version_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_version_proto_rawDesc = "" +
@@ -1777,7 +1910,7 @@ const file_sigils_v1_version_proto_rawDesc = "" +
 	"\x17sigils/v1/version.proto\x12\tsigils.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"K\n" +
 	"\x0fKubernetesRange\x12\x1b\n" +
 	"\tmin_minor\x18\x01 \x01(\tR\bminMinor\x12\x1b\n" +
-	"\tmax_minor\x18\x02 \x01(\tR\bmaxMinor\"\xeb\x02\n" +
+	"\tmax_minor\x18\x02 \x01(\tR\bmaxMinor\"\xb7\x03\n" +
 	"\fTalosRelease\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x14\n" +
 	"\x05minor\x18\x02 \x01(\tR\x05minor\x12\x16\n" +
@@ -1787,7 +1920,8 @@ const file_sigils_v1_version_proto_rawDesc = "" +
 	"\rdiscovered_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\fdiscoveredAt\x12\x1c\n" +
 	"\tsupported\x18\x06 \x01(\bR\tsupported\x120\n" +
 	"\x14needs_sigils_upgrade\x18\a \x01(\bR\x12needsSigilsUpgrade\x12E\n" +
-	"\x10kubernetes_range\x18\b \x01(\v2\x1a.sigils.v1.KubernetesRangeR\x0fkubernetesRange\"\x8f\x02\n" +
+	"\x10kubernetes_range\x18\b \x01(\v2\x1a.sigils.v1.KubernetesRangeR\x0fkubernetesRange\x12J\n" +
+	"\x13artifacts_synced_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\x11artifactsSyncedAt\"\x8f\x02\n" +
 	"\x11KubernetesRelease\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x14\n" +
 	"\x05minor\x18\x02 \x01(\tR\x05minor\x12\x16\n" +
@@ -1903,6 +2037,18 @@ const file_sigils_v1_version_proto_rawDesc = "" +
 	"\n" +
 	"extensions\x18\x02 \x03(\v2\x1a.sigils.v1.ReleaseArtifactR\n" +
 	"extensions\x126\n" +
+	"\boverlays\x18\x03 \x03(\v2\x1a.sigils.v1.ReleaseArtifactR\boverlays\"\xab\x01\n" +
+	"\x1bImportTalosArtifactsRequest\x12\x18\n" +
+	"\aversion\x18\x01 \x01(\tR\aversion\x12:\n" +
+	"\n" +
+	"extensions\x18\x02 \x03(\v2\x1a.sigils.v1.ReleaseArtifactR\n" +
+	"extensions\x126\n" +
+	"\boverlays\x18\x03 \x03(\v2\x1a.sigils.v1.ReleaseArtifactR\boverlays\"\xc5\x01\n" +
+	"\x1cImportTalosArtifactsResponse\x121\n" +
+	"\arelease\x18\x01 \x01(\v2\x17.sigils.v1.TalosReleaseR\arelease\x12:\n" +
+	"\n" +
+	"extensions\x18\x02 \x03(\v2\x1a.sigils.v1.ReleaseArtifactR\n" +
+	"extensions\x126\n" +
 	"\boverlays\x18\x03 \x03(\v2\x1a.sigils.v1.ReleaseArtifactR\boverlays*`\n" +
 	"\vReleaseKind\x12\x1c\n" +
 	"\x18RELEASE_KIND_UNSPECIFIED\x10\x00\x12\x16\n" +
@@ -1911,7 +2057,7 @@ const file_sigils_v1_version_proto_rawDesc = "" +
 	"\x12VersionDefaultMode\x12$\n" +
 	" VERSION_DEFAULT_MODE_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bVERSION_DEFAULT_MODE_LATEST\x10\x01\x12\x1f\n" +
-	"\x1bVERSION_DEFAULT_MODE_PINNED\x10\x022\x91\a\n" +
+	"\x1bVERSION_DEFAULT_MODE_PINNED\x10\x022\x97\b\n" +
 	"\x0eVersionService\x12d\n" +
 	"\fListVersions\x12\x1e.sigils.v1.ListVersionsRequest\x1a\x1f.sigils.v1.ListVersionsResponse\"\x13\x8a\xb5\x18\x0f\x10\x01\x18\x01 \x01*\aversion\x12g\n" +
 	"\rCheckVersions\x12\x1f.sigils.v1.CheckVersionsRequest\x1a .sigils.v1.CheckVersionsResponse\"\x13\x8a\xb5\x18\x0f\x10\x01\x18\x01 \x01*\aversion\x12\x7f\n" +
@@ -1925,7 +2071,9 @@ const file_sigils_v1_version_proto_rawDesc = "" +
 	"\x01\x01 \x02*\fversion_sync\x12o\n" +
 	"\rGetSyncStatus\x12\x1f.sigils.v1.GetSyncStatusRequest\x1a .sigils.v1.GetSyncStatusResponse\"\x1b\x8a\xb5\x18\x17\n" +
 	"\x03\x01\x02\x03\x18\x01 \x01*\fversion_sync\x12m\n" +
-	"\x0fGetTalosRelease\x12!.sigils.v1.GetTalosReleaseRequest\x1a\".sigils.v1.GetTalosReleaseResponse\"\x13\x8a\xb5\x18\x0f\x10\x01\x18\x01 \x01*\aversionB\x98\x01\n" +
+	"\x0fGetTalosRelease\x12!.sigils.v1.GetTalosReleaseRequest\x1a\".sigils.v1.GetTalosReleaseResponse\"\x13\x8a\xb5\x18\x0f\x10\x01\x18\x01 \x01*\aversion\x12\x83\x01\n" +
+	"\x14ImportTalosArtifacts\x12&.sigils.v1.ImportTalosArtifactsRequest\x1a'.sigils.v1.ImportTalosArtifactsResponse\"\x1a\x8a\xb5\x18\x16\n" +
+	"\x01\x01 \x02*\x0fversion_releaseB\x98\x01\n" +
 	"\rcom.sigils.v1B\fVersionProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -1942,91 +2090,101 @@ func file_sigils_v1_version_proto_rawDescGZIP() []byte {
 }
 
 var file_sigils_v1_version_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_sigils_v1_version_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
+var file_sigils_v1_version_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_sigils_v1_version_proto_goTypes = []any{
-	(ReleaseKind)(0),                   // 0: sigils.v1.ReleaseKind
-	(VersionDefaultMode)(0),            // 1: sigils.v1.VersionDefaultMode
-	(*KubernetesRange)(nil),            // 2: sigils.v1.KubernetesRange
-	(*TalosRelease)(nil),               // 3: sigils.v1.TalosRelease
-	(*KubernetesRelease)(nil),          // 4: sigils.v1.KubernetesRelease
-	(*VersionSdkInfo)(nil),             // 5: sigils.v1.VersionSdkInfo
-	(*VersionDefaults)(nil),            // 6: sigils.v1.VersionDefaults
-	(*ListVersionsRequest)(nil),        // 7: sigils.v1.ListVersionsRequest
-	(*ListVersionsResponse)(nil),       // 8: sigils.v1.ListVersionsResponse
-	(*CheckVersionsRequest)(nil),       // 9: sigils.v1.CheckVersionsRequest
-	(*VersionCheckResult)(nil),         // 10: sigils.v1.VersionCheckResult
-	(*CheckVersionsResponse)(nil),      // 11: sigils.v1.CheckVersionsResponse
-	(*GetDefaultVersionsRequest)(nil),  // 12: sigils.v1.GetDefaultVersionsRequest
-	(*GetDefaultVersionsResponse)(nil), // 13: sigils.v1.GetDefaultVersionsResponse
-	(*SetDefaultVersionsRequest)(nil),  // 14: sigils.v1.SetDefaultVersionsRequest
-	(*SetDefaultVersionsResponse)(nil), // 15: sigils.v1.SetDefaultVersionsResponse
-	(*AddReleaseRequest)(nil),          // 16: sigils.v1.AddReleaseRequest
-	(*AddReleaseResponse)(nil),         // 17: sigils.v1.AddReleaseResponse
-	(*SyncVersionsRequest)(nil),        // 18: sigils.v1.SyncVersionsRequest
-	(*VersionSyncRun)(nil),             // 19: sigils.v1.VersionSyncRun
-	(*SyncVersionsResponse)(nil),       // 20: sigils.v1.SyncVersionsResponse
-	(*GetSyncStatusRequest)(nil),       // 21: sigils.v1.GetSyncStatusRequest
-	(*SourceSyncStatus)(nil),           // 22: sigils.v1.SourceSyncStatus
-	(*GetSyncStatusResponse)(nil),      // 23: sigils.v1.GetSyncStatusResponse
-	(*ReleaseArtifact)(nil),            // 24: sigils.v1.ReleaseArtifact
-	(*GetTalosReleaseRequest)(nil),     // 25: sigils.v1.GetTalosReleaseRequest
-	(*GetTalosReleaseResponse)(nil),    // 26: sigils.v1.GetTalosReleaseResponse
-	(*timestamppb.Timestamp)(nil),      // 27: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),        // 28: google.protobuf.Duration
+	(ReleaseKind)(0),                     // 0: sigils.v1.ReleaseKind
+	(VersionDefaultMode)(0),              // 1: sigils.v1.VersionDefaultMode
+	(*KubernetesRange)(nil),              // 2: sigils.v1.KubernetesRange
+	(*TalosRelease)(nil),                 // 3: sigils.v1.TalosRelease
+	(*KubernetesRelease)(nil),            // 4: sigils.v1.KubernetesRelease
+	(*VersionSdkInfo)(nil),               // 5: sigils.v1.VersionSdkInfo
+	(*VersionDefaults)(nil),              // 6: sigils.v1.VersionDefaults
+	(*ListVersionsRequest)(nil),          // 7: sigils.v1.ListVersionsRequest
+	(*ListVersionsResponse)(nil),         // 8: sigils.v1.ListVersionsResponse
+	(*CheckVersionsRequest)(nil),         // 9: sigils.v1.CheckVersionsRequest
+	(*VersionCheckResult)(nil),           // 10: sigils.v1.VersionCheckResult
+	(*CheckVersionsResponse)(nil),        // 11: sigils.v1.CheckVersionsResponse
+	(*GetDefaultVersionsRequest)(nil),    // 12: sigils.v1.GetDefaultVersionsRequest
+	(*GetDefaultVersionsResponse)(nil),   // 13: sigils.v1.GetDefaultVersionsResponse
+	(*SetDefaultVersionsRequest)(nil),    // 14: sigils.v1.SetDefaultVersionsRequest
+	(*SetDefaultVersionsResponse)(nil),   // 15: sigils.v1.SetDefaultVersionsResponse
+	(*AddReleaseRequest)(nil),            // 16: sigils.v1.AddReleaseRequest
+	(*AddReleaseResponse)(nil),           // 17: sigils.v1.AddReleaseResponse
+	(*SyncVersionsRequest)(nil),          // 18: sigils.v1.SyncVersionsRequest
+	(*VersionSyncRun)(nil),               // 19: sigils.v1.VersionSyncRun
+	(*SyncVersionsResponse)(nil),         // 20: sigils.v1.SyncVersionsResponse
+	(*GetSyncStatusRequest)(nil),         // 21: sigils.v1.GetSyncStatusRequest
+	(*SourceSyncStatus)(nil),             // 22: sigils.v1.SourceSyncStatus
+	(*GetSyncStatusResponse)(nil),        // 23: sigils.v1.GetSyncStatusResponse
+	(*ReleaseArtifact)(nil),              // 24: sigils.v1.ReleaseArtifact
+	(*GetTalosReleaseRequest)(nil),       // 25: sigils.v1.GetTalosReleaseRequest
+	(*GetTalosReleaseResponse)(nil),      // 26: sigils.v1.GetTalosReleaseResponse
+	(*ImportTalosArtifactsRequest)(nil),  // 27: sigils.v1.ImportTalosArtifactsRequest
+	(*ImportTalosArtifactsResponse)(nil), // 28: sigils.v1.ImportTalosArtifactsResponse
+	(*timestamppb.Timestamp)(nil),        // 29: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),          // 30: google.protobuf.Duration
 }
 var file_sigils_v1_version_proto_depIdxs = []int32{
-	27, // 0: sigils.v1.TalosRelease.released_at:type_name -> google.protobuf.Timestamp
-	27, // 1: sigils.v1.TalosRelease.discovered_at:type_name -> google.protobuf.Timestamp
+	29, // 0: sigils.v1.TalosRelease.released_at:type_name -> google.protobuf.Timestamp
+	29, // 1: sigils.v1.TalosRelease.discovered_at:type_name -> google.protobuf.Timestamp
 	2,  // 2: sigils.v1.TalosRelease.kubernetes_range:type_name -> sigils.v1.KubernetesRange
-	27, // 3: sigils.v1.KubernetesRelease.released_at:type_name -> google.protobuf.Timestamp
-	27, // 4: sigils.v1.KubernetesRelease.discovered_at:type_name -> google.protobuf.Timestamp
-	1,  // 5: sigils.v1.VersionDefaults.mode:type_name -> sigils.v1.VersionDefaultMode
-	27, // 6: sigils.v1.VersionDefaults.updated_at:type_name -> google.protobuf.Timestamp
-	3,  // 7: sigils.v1.ListVersionsResponse.talos_releases:type_name -> sigils.v1.TalosRelease
-	4,  // 8: sigils.v1.ListVersionsResponse.kubernetes_releases:type_name -> sigils.v1.KubernetesRelease
-	5,  // 9: sigils.v1.ListVersionsResponse.sdk:type_name -> sigils.v1.VersionSdkInfo
-	6,  // 10: sigils.v1.ListVersionsResponse.defaults:type_name -> sigils.v1.VersionDefaults
-	10, // 11: sigils.v1.CheckVersionsResponse.results:type_name -> sigils.v1.VersionCheckResult
-	6,  // 12: sigils.v1.GetDefaultVersionsResponse.defaults:type_name -> sigils.v1.VersionDefaults
-	1,  // 13: sigils.v1.SetDefaultVersionsRequest.mode:type_name -> sigils.v1.VersionDefaultMode
-	6,  // 14: sigils.v1.SetDefaultVersionsResponse.defaults:type_name -> sigils.v1.VersionDefaults
-	0,  // 15: sigils.v1.AddReleaseRequest.kind:type_name -> sigils.v1.ReleaseKind
-	27, // 16: sigils.v1.AddReleaseRequest.released_at:type_name -> google.protobuf.Timestamp
-	3,  // 17: sigils.v1.AddReleaseResponse.talos_release:type_name -> sigils.v1.TalosRelease
-	4,  // 18: sigils.v1.AddReleaseResponse.kubernetes_release:type_name -> sigils.v1.KubernetesRelease
-	27, // 19: sigils.v1.VersionSyncRun.started_at:type_name -> google.protobuf.Timestamp
-	27, // 20: sigils.v1.VersionSyncRun.finished_at:type_name -> google.protobuf.Timestamp
-	19, // 21: sigils.v1.SyncVersionsResponse.runs:type_name -> sigils.v1.VersionSyncRun
-	6,  // 22: sigils.v1.SyncVersionsResponse.defaults:type_name -> sigils.v1.VersionDefaults
-	19, // 23: sigils.v1.SourceSyncStatus.last_run:type_name -> sigils.v1.VersionSyncRun
-	27, // 24: sigils.v1.SourceSyncStatus.last_success_at:type_name -> google.protobuf.Timestamp
-	28, // 25: sigils.v1.GetSyncStatusResponse.interval:type_name -> google.protobuf.Duration
-	27, // 26: sigils.v1.GetSyncStatusResponse.next_run_at:type_name -> google.protobuf.Timestamp
-	22, // 27: sigils.v1.GetSyncStatusResponse.sources:type_name -> sigils.v1.SourceSyncStatus
-	3,  // 28: sigils.v1.GetTalosReleaseResponse.release:type_name -> sigils.v1.TalosRelease
-	24, // 29: sigils.v1.GetTalosReleaseResponse.extensions:type_name -> sigils.v1.ReleaseArtifact
-	24, // 30: sigils.v1.GetTalosReleaseResponse.overlays:type_name -> sigils.v1.ReleaseArtifact
-	7,  // 31: sigils.v1.VersionService.ListVersions:input_type -> sigils.v1.ListVersionsRequest
-	9,  // 32: sigils.v1.VersionService.CheckVersions:input_type -> sigils.v1.CheckVersionsRequest
-	12, // 33: sigils.v1.VersionService.GetDefaultVersions:input_type -> sigils.v1.GetDefaultVersionsRequest
-	14, // 34: sigils.v1.VersionService.SetDefaultVersions:input_type -> sigils.v1.SetDefaultVersionsRequest
-	16, // 35: sigils.v1.VersionService.AddRelease:input_type -> sigils.v1.AddReleaseRequest
-	18, // 36: sigils.v1.VersionService.SyncVersions:input_type -> sigils.v1.SyncVersionsRequest
-	21, // 37: sigils.v1.VersionService.GetSyncStatus:input_type -> sigils.v1.GetSyncStatusRequest
-	25, // 38: sigils.v1.VersionService.GetTalosRelease:input_type -> sigils.v1.GetTalosReleaseRequest
-	8,  // 39: sigils.v1.VersionService.ListVersions:output_type -> sigils.v1.ListVersionsResponse
-	11, // 40: sigils.v1.VersionService.CheckVersions:output_type -> sigils.v1.CheckVersionsResponse
-	13, // 41: sigils.v1.VersionService.GetDefaultVersions:output_type -> sigils.v1.GetDefaultVersionsResponse
-	15, // 42: sigils.v1.VersionService.SetDefaultVersions:output_type -> sigils.v1.SetDefaultVersionsResponse
-	17, // 43: sigils.v1.VersionService.AddRelease:output_type -> sigils.v1.AddReleaseResponse
-	20, // 44: sigils.v1.VersionService.SyncVersions:output_type -> sigils.v1.SyncVersionsResponse
-	23, // 45: sigils.v1.VersionService.GetSyncStatus:output_type -> sigils.v1.GetSyncStatusResponse
-	26, // 46: sigils.v1.VersionService.GetTalosRelease:output_type -> sigils.v1.GetTalosReleaseResponse
-	39, // [39:47] is the sub-list for method output_type
-	31, // [31:39] is the sub-list for method input_type
-	31, // [31:31] is the sub-list for extension type_name
-	31, // [31:31] is the sub-list for extension extendee
-	0,  // [0:31] is the sub-list for field type_name
+	29, // 3: sigils.v1.TalosRelease.artifacts_synced_at:type_name -> google.protobuf.Timestamp
+	29, // 4: sigils.v1.KubernetesRelease.released_at:type_name -> google.protobuf.Timestamp
+	29, // 5: sigils.v1.KubernetesRelease.discovered_at:type_name -> google.protobuf.Timestamp
+	1,  // 6: sigils.v1.VersionDefaults.mode:type_name -> sigils.v1.VersionDefaultMode
+	29, // 7: sigils.v1.VersionDefaults.updated_at:type_name -> google.protobuf.Timestamp
+	3,  // 8: sigils.v1.ListVersionsResponse.talos_releases:type_name -> sigils.v1.TalosRelease
+	4,  // 9: sigils.v1.ListVersionsResponse.kubernetes_releases:type_name -> sigils.v1.KubernetesRelease
+	5,  // 10: sigils.v1.ListVersionsResponse.sdk:type_name -> sigils.v1.VersionSdkInfo
+	6,  // 11: sigils.v1.ListVersionsResponse.defaults:type_name -> sigils.v1.VersionDefaults
+	10, // 12: sigils.v1.CheckVersionsResponse.results:type_name -> sigils.v1.VersionCheckResult
+	6,  // 13: sigils.v1.GetDefaultVersionsResponse.defaults:type_name -> sigils.v1.VersionDefaults
+	1,  // 14: sigils.v1.SetDefaultVersionsRequest.mode:type_name -> sigils.v1.VersionDefaultMode
+	6,  // 15: sigils.v1.SetDefaultVersionsResponse.defaults:type_name -> sigils.v1.VersionDefaults
+	0,  // 16: sigils.v1.AddReleaseRequest.kind:type_name -> sigils.v1.ReleaseKind
+	29, // 17: sigils.v1.AddReleaseRequest.released_at:type_name -> google.protobuf.Timestamp
+	3,  // 18: sigils.v1.AddReleaseResponse.talos_release:type_name -> sigils.v1.TalosRelease
+	4,  // 19: sigils.v1.AddReleaseResponse.kubernetes_release:type_name -> sigils.v1.KubernetesRelease
+	29, // 20: sigils.v1.VersionSyncRun.started_at:type_name -> google.protobuf.Timestamp
+	29, // 21: sigils.v1.VersionSyncRun.finished_at:type_name -> google.protobuf.Timestamp
+	19, // 22: sigils.v1.SyncVersionsResponse.runs:type_name -> sigils.v1.VersionSyncRun
+	6,  // 23: sigils.v1.SyncVersionsResponse.defaults:type_name -> sigils.v1.VersionDefaults
+	19, // 24: sigils.v1.SourceSyncStatus.last_run:type_name -> sigils.v1.VersionSyncRun
+	29, // 25: sigils.v1.SourceSyncStatus.last_success_at:type_name -> google.protobuf.Timestamp
+	30, // 26: sigils.v1.GetSyncStatusResponse.interval:type_name -> google.protobuf.Duration
+	29, // 27: sigils.v1.GetSyncStatusResponse.next_run_at:type_name -> google.protobuf.Timestamp
+	22, // 28: sigils.v1.GetSyncStatusResponse.sources:type_name -> sigils.v1.SourceSyncStatus
+	3,  // 29: sigils.v1.GetTalosReleaseResponse.release:type_name -> sigils.v1.TalosRelease
+	24, // 30: sigils.v1.GetTalosReleaseResponse.extensions:type_name -> sigils.v1.ReleaseArtifact
+	24, // 31: sigils.v1.GetTalosReleaseResponse.overlays:type_name -> sigils.v1.ReleaseArtifact
+	24, // 32: sigils.v1.ImportTalosArtifactsRequest.extensions:type_name -> sigils.v1.ReleaseArtifact
+	24, // 33: sigils.v1.ImportTalosArtifactsRequest.overlays:type_name -> sigils.v1.ReleaseArtifact
+	3,  // 34: sigils.v1.ImportTalosArtifactsResponse.release:type_name -> sigils.v1.TalosRelease
+	24, // 35: sigils.v1.ImportTalosArtifactsResponse.extensions:type_name -> sigils.v1.ReleaseArtifact
+	24, // 36: sigils.v1.ImportTalosArtifactsResponse.overlays:type_name -> sigils.v1.ReleaseArtifact
+	7,  // 37: sigils.v1.VersionService.ListVersions:input_type -> sigils.v1.ListVersionsRequest
+	9,  // 38: sigils.v1.VersionService.CheckVersions:input_type -> sigils.v1.CheckVersionsRequest
+	12, // 39: sigils.v1.VersionService.GetDefaultVersions:input_type -> sigils.v1.GetDefaultVersionsRequest
+	14, // 40: sigils.v1.VersionService.SetDefaultVersions:input_type -> sigils.v1.SetDefaultVersionsRequest
+	16, // 41: sigils.v1.VersionService.AddRelease:input_type -> sigils.v1.AddReleaseRequest
+	18, // 42: sigils.v1.VersionService.SyncVersions:input_type -> sigils.v1.SyncVersionsRequest
+	21, // 43: sigils.v1.VersionService.GetSyncStatus:input_type -> sigils.v1.GetSyncStatusRequest
+	25, // 44: sigils.v1.VersionService.GetTalosRelease:input_type -> sigils.v1.GetTalosReleaseRequest
+	27, // 45: sigils.v1.VersionService.ImportTalosArtifacts:input_type -> sigils.v1.ImportTalosArtifactsRequest
+	8,  // 46: sigils.v1.VersionService.ListVersions:output_type -> sigils.v1.ListVersionsResponse
+	11, // 47: sigils.v1.VersionService.CheckVersions:output_type -> sigils.v1.CheckVersionsResponse
+	13, // 48: sigils.v1.VersionService.GetDefaultVersions:output_type -> sigils.v1.GetDefaultVersionsResponse
+	15, // 49: sigils.v1.VersionService.SetDefaultVersions:output_type -> sigils.v1.SetDefaultVersionsResponse
+	17, // 50: sigils.v1.VersionService.AddRelease:output_type -> sigils.v1.AddReleaseResponse
+	20, // 51: sigils.v1.VersionService.SyncVersions:output_type -> sigils.v1.SyncVersionsResponse
+	23, // 52: sigils.v1.VersionService.GetSyncStatus:output_type -> sigils.v1.GetSyncStatusResponse
+	26, // 53: sigils.v1.VersionService.GetTalosRelease:output_type -> sigils.v1.GetTalosReleaseResponse
+	28, // 54: sigils.v1.VersionService.ImportTalosArtifacts:output_type -> sigils.v1.ImportTalosArtifactsResponse
+	46, // [46:55] is the sub-list for method output_type
+	37, // [37:46] is the sub-list for method input_type
+	37, // [37:37] is the sub-list for extension type_name
+	37, // [37:37] is the sub-list for extension extendee
+	0,  // [0:37] is the sub-list for field type_name
 }
 
 func init() { file_sigils_v1_version_proto_init() }
@@ -2041,7 +2199,7 @@ func file_sigils_v1_version_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sigils_v1_version_proto_rawDesc), len(file_sigils_v1_version_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   25,
+			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

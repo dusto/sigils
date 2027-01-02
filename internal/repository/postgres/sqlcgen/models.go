@@ -43,6 +43,7 @@ type Cluster struct {
 	Revision                 int64
 	CreatedAt                pgtype.Timestamptz
 	UpdatedAt                pgtype.Timestamptz
+	RolloutPolicyID          pgtype.Text
 }
 
 type ClusterAccessPolicy struct {
@@ -59,6 +60,13 @@ type ClusterAccessPolicy struct {
 	MaxK8sTtlSeconds      int64
 	CreatedAt             pgtype.Timestamptz
 	UpdatedAt             pgtype.Timestamptz
+}
+
+type ClusterStatus struct {
+	ClusterID      string
+	DriftSinceJson string
+	HoldJson       string
+	UpdatedAt      pgtype.Timestamptz
 }
 
 type KubernetesRelease struct {
@@ -128,6 +136,18 @@ type MachinePool struct {
 	BootstrapTokenHash string
 	CreatedAt          pgtype.Timestamptz
 	UpdatedAt          pgtype.Timestamptz
+	RolloutPolicyID    pgtype.Text
+}
+
+type MachineStatus struct {
+	MachineID         string
+	ClusterID         string
+	Health            string
+	HealthDetail      string
+	LastSeenAt        pgtype.Timestamptz
+	ProbedAt          pgtype.Timestamptz
+	CatchupK8sVersion string
+	UpdatedAt         pgtype.Timestamptz
 }
 
 type MachineTopologyLink struct {
@@ -184,6 +204,50 @@ type PatchBinding struct {
 	UpdatedAt          pgtype.Timestamptz
 }
 
+type Rollout struct {
+	ID                      string
+	ClusterID               string
+	Kind                    string
+	TargetTalosVersion      string
+	TargetKubernetesVersion string
+	TargetKey               string
+	TriggerKind             string
+	State                   string
+	StateReason             string
+	StateEnteredAt          pgtype.Timestamptz
+	Approved                bool
+	CurrentWave             int32
+	PolicyJson              string
+	PlanJson                string
+	ProgressJson            string
+	Owner                   string
+	LeaseExpiresAt          pgtype.Timestamptz
+	CreatedBy               string
+	SupersededBy            string
+	Revision                int64
+	CreatedAt               pgtype.Timestamptz
+	UpdatedAt               pgtype.Timestamptz
+	FinishedAt              pgtype.Timestamptz
+}
+
+type RolloutPolicy struct {
+	ID          string
+	Name        string
+	Description string
+	SpecJson    string
+	CreatedAt   pgtype.Timestamptz
+	UpdatedAt   pgtype.Timestamptz
+}
+
+type RolloutSuppression struct {
+	ClusterID string
+	Kind      string
+	TargetKey string
+	RolloutID string
+	Reason    string
+	CreatedAt pgtype.Timestamptz
+}
+
 type SchemaMigration struct {
 	Version   int32
 	AppliedAt pgtype.Timestamptz
@@ -203,6 +267,8 @@ type SchematicRule struct {
 	Priority       int32
 	CreatedAt      pgtype.Timestamptz
 	UpdatedAt      pgtype.Timestamptz
+	ExtensionsJson string
+	Overlay        string
 }
 
 type ServiceToken struct {
@@ -220,11 +286,12 @@ type ServiceToken struct {
 }
 
 type TalosRelease struct {
-	Version      string
-	Minor        string
-	Source       string
-	ReleasedAt   pgtype.Timestamptz
-	DiscoveredAt pgtype.Timestamptz
+	Version           string
+	Minor             string
+	Source            string
+	ReleasedAt        pgtype.Timestamptz
+	DiscoveredAt      pgtype.Timestamptz
+	ArtifactsSyncedAt pgtype.Timestamptz
 }
 
 type TalosReleaseArtifact struct {

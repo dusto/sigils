@@ -55,6 +55,14 @@ func TestVersionsCLI(t *testing.T) {
 		{name: "pin via CLI", args: []string{"versions", "default", "set", "--pin", "--talos", "v1.14.9", "--kubernetes", "v1.37.1"}, wantOut: `"mode": "VERSION_DEFAULT_MODE_PINNED"`},
 		{name: "add release bad kind", args: []string{"versions", "add-release", "--kind", "helm", "--version", "v1.0.0"}, wantErr: "--kind must be"},
 		{name: "add release", args: []string{"versions", "add-release", "--kind", "k8s", "--version", "v1.36.2"}, wantOut: `"added": true`},
+		{name: "import artifacts for an unknown release", args: []string{"versions", "import-artifacts", "--version", "v1.13.99"}, wantErr: "not_found"},
+		{name: "add talos release", args: []string{"versions", "add-release", "--kind", "talos", "--version", "v1.14.7"}, wantOut: `"added": true`},
+		{
+			name:    "import artifacts",
+			args:    []string{"versions", "import-artifacts", "--version", "v1.14.7", "--extension", "siderolabs/iscsi-tools=ghcr.io/siderolabs/iscsi-tools:v0.2.0", "--overlay", "rpi_generic"},
+			wantOut: `"artifacts_synced_at"`,
+		},
+		{name: "import artifacts rejects duplicates", args: []string{"versions", "import-artifacts", "--version", "v1.14.7", "--extension", "a", "--extension", "a"}, wantErr: "duplicate extension"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

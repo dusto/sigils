@@ -7,7 +7,7 @@ The CLI SHALL provide ConnectRPC-backed subcommands for `login` (OIDC PKCE and D
 Flow), `state` (`export`/`import`/`migrate`/`rotate-key`), `topology`, `machine`,
 `pool`, `cluster`, `patch`, `label-rule`, `schematic`, `config` (`render`/`diff`),
 `reconcile`/`apply`, `talosconfig`, `kubeconfig`, `exec-credential`, `auth`, and `versions`
-(`list`, `check`, `default get`, `default set --pin|--latest`, `add-release`, `release`, `sync`, `sync status`).
+(`list`, `check`, `default get`, `default set --pin|--latest`, `add-release`, `import-artifacts`, `release`, `sync`, `sync status`).
 (Constrained by: `S-0003 R1`, `S-0007 R3`, `S-0009 R1`, `S-0009 R2`, `S-0014 R1`)
 
 #### Scenario: Fetch cluster-configured OIDC kubeconfig
