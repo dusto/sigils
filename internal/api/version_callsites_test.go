@@ -210,7 +210,7 @@ func TestVersionEditsDuringUpgrades(t *testing.T) {
 		if err := st.CreateCluster(ctx, c); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.CreateMachine(ctx, &store.Machine{Name: "m-" + name, ClusterID: &c.ID, Role: "controlplane"}); err != nil {
+		if err := st.CreateMachine(ctx, &store.Machine{Name: "m-" + name, ClusterID: &c.ID, Role: "controlplane", ObservedTalosVersion: "v1.14.9"}); err != nil {
 			t.Fatal(err)
 		}
 		return c
@@ -222,7 +222,7 @@ func TestVersionEditsDuringUpgrades(t *testing.T) {
 		c := newCluster(t, st, "inflight")
 		ops := sigilsv1connect.NewOperationsServiceClient(http.DefaultClient, srv.URL)
 		clusters := sigilsv1connect.NewClusterServiceClient(http.DefaultClient, srv.URL)
-		if _, err := ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: c.ID, TargetK8SVersion: "v1.37.1"})); err != nil {
+		if _, err := ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: c.ID, TargetK8SVersion: "v1.37.1", Hold: true})); err != nil {
 			t.Fatalf("UpgradeKubernetes: %v", err)
 		}
 		resp, err := clusters.UpdateCluster(ctx, connect.NewRequest(&sigilsv1.UpdateClusterRequest{Id: c.ID, TalosVersion: "v1.13.5"}))
@@ -299,7 +299,7 @@ func TestLocalUpgradeRecordsObservedOnly(t *testing.T) {
 		{
 			name: "talos upgrade records each machine's observed version",
 			upgrade: func(ctx context.Context, ops sigilsv1connect.OperationsServiceClient, id string) (string, error) {
-				r, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: id, TargetTalosVersion: "v1.14.1"}))
+				r, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: id, TargetTalosVersion: "v1.14.1", Hold: true}))
 				return r.Msg.GetOperation().GetId(), err
 			},
 			check: func(t *testing.T, m *store.Machine) {
@@ -312,7 +312,7 @@ func TestLocalUpgradeRecordsObservedOnly(t *testing.T) {
 		{
 			name: "kubernetes upgrade records observed kubernetes on every machine",
 			upgrade: func(ctx context.Context, ops sigilsv1connect.OperationsServiceClient, id string) (string, error) {
-				r, err := ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: id, TargetK8SVersion: "v1.37.1"}))
+				r, err := ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: id, TargetK8SVersion: "v1.37.1", Hold: true}))
 				return r.Msg.GetOperation().GetId(), err
 			},
 			check: func(t *testing.T, m *store.Machine) {
@@ -347,15 +347,16 @@ func TestLocalUpgradeRecordsObservedOnly(t *testing.T) {
 					t.Fatalf("CreateMachine %s: %v", name, err)
 				}
 				ids = append(ids, mr.Msg.GetMachine().GetId())
+				m, err := st.GetMachine(ctx, mr.Msg.GetMachine().GetId())
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.ObservedTalosVersion = "v1.14.0"
 				if i == 0 { // upgrade-k8s runs against a control-plane node
-					m, err := st.GetMachine(ctx, mr.Msg.GetMachine().GetId())
-					if err != nil {
-						t.Fatal(err)
-					}
 					m.Role = "controlplane"
-					if err := st.UpdateMachine(ctx, m); err != nil {
-						t.Fatal(err)
-					}
+				}
+				if err := st.UpdateMachine(ctx, m); err != nil {
+					t.Fatal(err)
 				}
 			}
 			localExec := local.NewExecutor(st, km, nil, talos.NewEngine(st, km), &recordingNodeClient{}, func(rCtx context.Context, ev *local.ProgressUpdate) error {
@@ -367,21 +368,21 @@ func TestLocalUpgradeRecordsObservedOnly(t *testing.T) {
 			})
 			svcs.Operations.SetExecutor(localExec)
 
-			opID, err := tt.upgrade(ctx, ops, c.GetId())
-			if err != nil {
+			if _, err := tt.upgrade(ctx, ops, c.GetId()); err != nil {
 				t.Fatalf("upgrade: %v", err)
 			}
+			// Each finished wave nudges the rollout to its next wave until it succeeds.
 			deadline := time.Now().Add(10 * time.Second)
 			for {
-				persisted, err := st.GetOperation(ctx, opID)
+				rs, err := st.ListRollouts(ctx, store.RolloutFilter{ClusterID: c.GetId()})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if persisted.Status == "SUCCEEDED" {
+				if len(rs) == 1 && rs[0].State == store.RolloutSucceeded {
 					break
 				}
-				if persisted.Status == "FAILED" || time.Now().After(deadline) {
-					t.Fatalf("operation = %s (%q), want SUCCEEDED", persisted.Status, persisted.ErrorMessage)
+				if time.Now().After(deadline) || (len(rs) == 1 && store.IsTerminalRolloutState(rs[0].State)) {
+					t.Fatalf("rollouts = %+v, want one succeeded rollout", rs)
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
@@ -440,6 +441,11 @@ func TestUpgradeVersionChecksRunBeforePlanning(t *testing.T) {
 			if err := st.CreateCluster(ctx, c); err != nil {
 				t.Fatal(err)
 			}
+			// A machine observing the cluster's versions, so the rollout has a wave to dispatch.
+			if err := st.CreateMachine(ctx, &store.Machine{Name: "cp-" + c.Name, ClusterID: &c.ID, Role: "controlplane",
+				ObservedTalosVersion: tt.clusterTalos, ObservedK8sVersion: tt.clusterK8s}); err != nil {
+				t.Fatal(err)
+			}
 			before := exec.startCalls.Load()
 			var (
 				op  *sigilsv1.Operation
@@ -447,12 +453,12 @@ func TestUpgradeVersionChecksRunBeforePlanning(t *testing.T) {
 			)
 			if tt.upgradeTalos != "" {
 				var r *connect.Response[sigilsv1.UpgradeTalosResponse]
-				if r, err = ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: c.ID, TargetTalosVersion: tt.upgradeTalos})); err == nil {
+				if r, err = ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: c.ID, TargetTalosVersion: tt.upgradeTalos, Hold: true})); err == nil {
 					op = r.Msg.GetOperation()
 				}
 			} else {
 				var r *connect.Response[sigilsv1.UpgradeKubernetesResponse]
-				if r, err = ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: c.ID, TargetK8SVersion: tt.upgradeK8s})); err == nil {
+				if r, err = ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: c.ID, TargetK8SVersion: tt.upgradeK8s, Hold: true})); err == nil {
 					op = r.Msg.GetOperation()
 				}
 			}

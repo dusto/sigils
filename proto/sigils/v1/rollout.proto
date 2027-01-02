@@ -3,6 +3,7 @@ syntax = "proto3";
 package sigils.v1;
 
 import "google/protobuf/timestamp.proto";
+import "sigils/v1/cluster.proto";
 import "sigils/v1/options.proto";
 
 // RolloutPolicy is a named rollout policy (S-0015). spec_json holds the policy spec (triggers,
@@ -305,6 +306,19 @@ message SkipRolloutMachineRequest {
   string reason = 3;
 }
 
+message SetClusterRolloutHoldRequest {
+  string cluster_id = 1;
+  // true places (or replaces) the hold; false clears it.
+  bool hold = 2;
+  string reason = 3;
+  // Optional expiry; unset holds until cleared or desired changes.
+  google.protobuf.Timestamp until = 4;
+}
+
+message SetClusterRolloutHoldResponse {
+  ClusterRolloutHold hold = 1;
+}
+
 service RolloutService {
   rpc PlanRollout(PlanRolloutRequest) returns (PlanRolloutResponse) {
     option (sigils.v1.rpc_auth) = {
@@ -433,6 +447,14 @@ service RolloutService {
       read_only: false
       audit_policy: AUDIT_POLICY_ALWAYS
       resource_type: "rollout"
+    };
+  }
+  rpc SetClusterRolloutHold(SetClusterRolloutHoldRequest) returns (SetClusterRolloutHoldResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "cluster"
     };
   }
 }

@@ -67,6 +67,9 @@ func TestRolloutCLI(t *testing.T) {
 		},
 		{name: "plan json", args: []string{"rollout", "plan", "--cluster", c.ID, "-o", "json"}, wantOut: []string{`"policy_json"`}},
 		{name: "unknown cluster", args: []string{"rollout", "plan", "--cluster", "nope"}, wantErr: "cluster \"nope\""},
+		{name: "hold", args: []string{"cluster", "hold", "--cluster", "prod", "--reason", "change freeze", "--until", "24h"}, wantOut: []string{`"reason": "change freeze"`}},
+		{name: "release", args: []string{"cluster", "release", "--cluster", "prod"}, wantOut: []string{"hold released"}},
+		{name: "imperative target other than desired needs --hold", args: []string{"upgrade", "talos", "--cluster", "prod", "--version", "v1.14.9"}, wantErr: "target differs"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

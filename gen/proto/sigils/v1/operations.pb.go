@@ -845,8 +845,19 @@ type UpgradeTalosRequest struct {
 	FailureDomainKind       string                 `protobuf:"bytes,3,opt,name=failure_domain_kind,json=failureDomainKind,proto3" json:"failure_domain_kind,omitempty"`
 	MaxConcurrencyPerDomain int32                  `protobuf:"varint,4,opt,name=max_concurrency_per_domain,json=maxConcurrencyPerDomain,proto3" json:"max_concurrency_per_domain,omitempty"`
 	DryRun                  bool                   `protobuf:"varint,5,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// Rollout policy for this upgrade: an existing policy, or an inline spec (JSON or YAML).
+	// Mutually exclusive with failure_domain_kind / max_concurrency_per_domain (S-0015).
+	RolloutPolicyId string `protobuf:"bytes,6,opt,name=rollout_policy_id,json=rolloutPolicyId,proto3" json:"rollout_policy_id,omitempty"`
+	RolloutPolicy   string `protobuf:"bytes,7,opt,name=rollout_policy,json=rolloutPolicy,proto3" json:"rollout_policy,omitempty"`
+	// Targeting a version other than the cluster's desired one requires hold, which suppresses
+	// declarative rollouts until cleared or desired changes.
+	Hold       bool   `protobuf:"varint,8,opt,name=hold,proto3" json:"hold,omitempty"`
+	HoldReason string `protobuf:"bytes,9,opt,name=hold_reason,json=holdReason,proto3" json:"hold_reason,omitempty"`
+	// Policy overrides. Quorum, version, and extension checks are never bypassed.
+	MaxUnavailable string `protobuf:"bytes,10,opt,name=max_unavailable,json=maxUnavailable,proto3" json:"max_unavailable,omitempty"`
+	IgnoreWindow   bool   `protobuf:"varint,11,opt,name=ignore_window,json=ignoreWindow,proto3" json:"ignore_window,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *UpgradeTalosRequest) Reset() {
@@ -914,9 +925,53 @@ func (x *UpgradeTalosRequest) GetDryRun() bool {
 	return false
 }
 
+func (x *UpgradeTalosRequest) GetRolloutPolicyId() string {
+	if x != nil {
+		return x.RolloutPolicyId
+	}
+	return ""
+}
+
+func (x *UpgradeTalosRequest) GetRolloutPolicy() string {
+	if x != nil {
+		return x.RolloutPolicy
+	}
+	return ""
+}
+
+func (x *UpgradeTalosRequest) GetHold() bool {
+	if x != nil {
+		return x.Hold
+	}
+	return false
+}
+
+func (x *UpgradeTalosRequest) GetHoldReason() string {
+	if x != nil {
+		return x.HoldReason
+	}
+	return ""
+}
+
+func (x *UpgradeTalosRequest) GetMaxUnavailable() string {
+	if x != nil {
+		return x.MaxUnavailable
+	}
+	return ""
+}
+
+func (x *UpgradeTalosRequest) GetIgnoreWindow() bool {
+	if x != nil {
+		return x.IgnoreWindow
+	}
+	return false
+}
+
 type UpgradeTalosResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Operation     *Operation             `protobuf:"bytes,1,opt,name=operation,proto3" json:"operation,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The first dispatched wave's operation (unset when the rollout is waiting or blocked).
+	Operation     *Operation `protobuf:"bytes,1,opt,name=operation,proto3" json:"operation,omitempty"`
+	Rollout       *Rollout   `protobuf:"bytes,2,opt,name=rollout,proto3" json:"rollout,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -958,11 +1013,21 @@ func (x *UpgradeTalosResponse) GetOperation() *Operation {
 	return nil
 }
 
+func (x *UpgradeTalosResponse) GetRollout() *Rollout {
+	if x != nil {
+		return x.Rollout
+	}
+	return nil
+}
+
 type UpgradeKubernetesRequest struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	ClusterId        string                 `protobuf:"bytes,1,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
 	TargetK8SVersion string                 `protobuf:"bytes,2,opt,name=target_k8s_version,json=targetK8sVersion,proto3" json:"target_k8s_version,omitempty"`
 	DryRun           bool                   `protobuf:"varint,3,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`
+	Hold             bool                   `protobuf:"varint,4,opt,name=hold,proto3" json:"hold,omitempty"`
+	HoldReason       string                 `protobuf:"bytes,5,opt,name=hold_reason,json=holdReason,proto3" json:"hold_reason,omitempty"`
+	IgnoreWindow     bool                   `protobuf:"varint,6,opt,name=ignore_window,json=ignoreWindow,proto3" json:"ignore_window,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -1018,9 +1083,31 @@ func (x *UpgradeKubernetesRequest) GetDryRun() bool {
 	return false
 }
 
+func (x *UpgradeKubernetesRequest) GetHold() bool {
+	if x != nil {
+		return x.Hold
+	}
+	return false
+}
+
+func (x *UpgradeKubernetesRequest) GetHoldReason() string {
+	if x != nil {
+		return x.HoldReason
+	}
+	return ""
+}
+
+func (x *UpgradeKubernetesRequest) GetIgnoreWindow() bool {
+	if x != nil {
+		return x.IgnoreWindow
+	}
+	return false
+}
+
 type UpgradeKubernetesResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Operation     *Operation             `protobuf:"bytes,1,opt,name=operation,proto3" json:"operation,omitempty"`
+	Rollout       *Rollout               `protobuf:"bytes,2,opt,name=rollout,proto3" json:"rollout,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1058,6 +1145,13 @@ func (*UpgradeKubernetesResponse) Descriptor() ([]byte, []int) {
 func (x *UpgradeKubernetesResponse) GetOperation() *Operation {
 	if x != nil {
 		return x.Operation
+	}
+	return nil
+}
+
+func (x *UpgradeKubernetesResponse) GetRollout() *Rollout {
+	if x != nil {
+		return x.Rollout
 	}
 	return nil
 }
@@ -1490,7 +1584,7 @@ var File_sigils_v1_operations_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_operations_proto_rawDesc = "" +
 	"\n" +
-	"\x1asigils/v1/operations.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"\xe8\x04\n" +
+	"\x1asigils/v1/operations.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\x1a\x17sigils/v1/rollout.proto\"\xe8\x04\n" +
 	"\tOperation\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x1d\n" +
@@ -1571,23 +1665,37 @@ const file_sigils_v1_operations_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"I\n" +
 	"\x13MoveMachineResponse\x122\n" +
-	"\toperation\x18\x01 \x01(\v2\x14.sigils.v1.OperationR\toperation\"\xec\x01\n" +
+	"\toperation\x18\x01 \x01(\v2\x14.sigils.v1.OperationR\toperation\"\xc2\x03\n" +
 	"\x13UpgradeTalosRequest\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\tR\tclusterId\x120\n" +
 	"\x14target_talos_version\x18\x02 \x01(\tR\x12targetTalosVersion\x12.\n" +
 	"\x13failure_domain_kind\x18\x03 \x01(\tR\x11failureDomainKind\x12;\n" +
 	"\x1amax_concurrency_per_domain\x18\x04 \x01(\x05R\x17maxConcurrencyPerDomain\x12\x17\n" +
-	"\adry_run\x18\x05 \x01(\bR\x06dryRun\"J\n" +
+	"\adry_run\x18\x05 \x01(\bR\x06dryRun\x12*\n" +
+	"\x11rollout_policy_id\x18\x06 \x01(\tR\x0frolloutPolicyId\x12%\n" +
+	"\x0erollout_policy\x18\a \x01(\tR\rrolloutPolicy\x12\x12\n" +
+	"\x04hold\x18\b \x01(\bR\x04hold\x12\x1f\n" +
+	"\vhold_reason\x18\t \x01(\tR\n" +
+	"holdReason\x12'\n" +
+	"\x0fmax_unavailable\x18\n" +
+	" \x01(\tR\x0emaxUnavailable\x12#\n" +
+	"\rignore_window\x18\v \x01(\bR\fignoreWindow\"x\n" +
 	"\x14UpgradeTalosResponse\x122\n" +
-	"\toperation\x18\x01 \x01(\v2\x14.sigils.v1.OperationR\toperation\"\x80\x01\n" +
+	"\toperation\x18\x01 \x01(\v2\x14.sigils.v1.OperationR\toperation\x12,\n" +
+	"\arollout\x18\x02 \x01(\v2\x12.sigils.v1.RolloutR\arollout\"\xda\x01\n" +
 	"\x18UpgradeKubernetesRequest\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\tR\tclusterId\x12,\n" +
 	"\x12target_k8s_version\x18\x02 \x01(\tR\x10targetK8sVersion\x12\x17\n" +
-	"\adry_run\x18\x03 \x01(\bR\x06dryRun\"O\n" +
+	"\adry_run\x18\x03 \x01(\bR\x06dryRun\x12\x12\n" +
+	"\x04hold\x18\x04 \x01(\bR\x04hold\x12\x1f\n" +
+	"\vhold_reason\x18\x05 \x01(\tR\n" +
+	"holdReason\x12#\n" +
+	"\rignore_window\x18\x06 \x01(\bR\fignoreWindow\"}\n" +
 	"\x19UpgradeKubernetesResponse\x122\n" +
-	"\toperation\x18\x01 \x01(\v2\x14.sigils.v1.OperationR\toperation\"\x99\x03\n" +
+	"\toperation\x18\x01 \x01(\v2\x14.sigils.v1.OperationR\toperation\x12,\n" +
+	"\arollout\x18\x02 \x01(\v2\x12.sigils.v1.RolloutR\arollout\"\x99\x03\n" +
 	"\x1eReportOperationProgressRequest\x12!\n" +
 	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12\x1d\n" +
 	"\n" +
@@ -1684,6 +1792,7 @@ var file_sigils_v1_operations_proto_goTypes = []any{
 	(*WatchOperationResponse)(nil),          // 23: sigils.v1.WatchOperationResponse
 	nil,                                     // 24: sigils.v1.MoveMachineRequest.UpdatedManualLabelsEntry
 	(*timestamppb.Timestamp)(nil),           // 25: google.protobuf.Timestamp
+	(*Rollout)(nil),                         // 26: sigils.v1.Rollout
 }
 var file_sigils_v1_operations_proto_depIdxs = []int32{
 	25, // 0: sigils.v1.Operation.created_at:type_name -> google.protobuf.Timestamp
@@ -1696,38 +1805,40 @@ var file_sigils_v1_operations_proto_depIdxs = []int32{
 	24, // 7: sigils.v1.MoveMachineRequest.updated_manual_labels:type_name -> sigils.v1.MoveMachineRequest.UpdatedManualLabelsEntry
 	0,  // 8: sigils.v1.MoveMachineResponse.operation:type_name -> sigils.v1.Operation
 	0,  // 9: sigils.v1.UpgradeTalosResponse.operation:type_name -> sigils.v1.Operation
-	0,  // 10: sigils.v1.UpgradeKubernetesResponse.operation:type_name -> sigils.v1.Operation
-	0,  // 11: sigils.v1.ReportOperationProgressResponse.operation:type_name -> sigils.v1.Operation
-	0,  // 12: sigils.v1.GetOperationResponse.operation:type_name -> sigils.v1.Operation
-	0,  // 13: sigils.v1.ListOperationsResponse.operations:type_name -> sigils.v1.Operation
-	1,  // 14: sigils.v1.WatchOperationResponse.event:type_name -> sigils.v1.OperationEvent
-	2,  // 15: sigils.v1.OperationsService.ApplyMachineConfig:input_type -> sigils.v1.ApplyMachineConfigRequest
-	4,  // 16: sigils.v1.OperationsService.BootstrapCluster:input_type -> sigils.v1.BootstrapClusterRequest
-	6,  // 17: sigils.v1.OperationsService.ReconcileCluster:input_type -> sigils.v1.ReconcileClusterRequest
-	8,  // 18: sigils.v1.OperationsService.DecommissionMachine:input_type -> sigils.v1.DecommissionMachineRequest
-	10, // 19: sigils.v1.OperationsService.MoveMachine:input_type -> sigils.v1.MoveMachineRequest
-	12, // 20: sigils.v1.OperationsService.UpgradeTalos:input_type -> sigils.v1.UpgradeTalosRequest
-	14, // 21: sigils.v1.OperationsService.UpgradeKubernetes:input_type -> sigils.v1.UpgradeKubernetesRequest
-	16, // 22: sigils.v1.OperationsService.ReportOperationProgress:input_type -> sigils.v1.ReportOperationProgressRequest
-	18, // 23: sigils.v1.OperationsService.GetOperation:input_type -> sigils.v1.GetOperationRequest
-	20, // 24: sigils.v1.OperationsService.ListOperations:input_type -> sigils.v1.ListOperationsRequest
-	22, // 25: sigils.v1.OperationsService.WatchOperation:input_type -> sigils.v1.WatchOperationRequest
-	3,  // 26: sigils.v1.OperationsService.ApplyMachineConfig:output_type -> sigils.v1.ApplyMachineConfigResponse
-	5,  // 27: sigils.v1.OperationsService.BootstrapCluster:output_type -> sigils.v1.BootstrapClusterResponse
-	7,  // 28: sigils.v1.OperationsService.ReconcileCluster:output_type -> sigils.v1.ReconcileClusterResponse
-	9,  // 29: sigils.v1.OperationsService.DecommissionMachine:output_type -> sigils.v1.DecommissionMachineResponse
-	11, // 30: sigils.v1.OperationsService.MoveMachine:output_type -> sigils.v1.MoveMachineResponse
-	13, // 31: sigils.v1.OperationsService.UpgradeTalos:output_type -> sigils.v1.UpgradeTalosResponse
-	15, // 32: sigils.v1.OperationsService.UpgradeKubernetes:output_type -> sigils.v1.UpgradeKubernetesResponse
-	17, // 33: sigils.v1.OperationsService.ReportOperationProgress:output_type -> sigils.v1.ReportOperationProgressResponse
-	19, // 34: sigils.v1.OperationsService.GetOperation:output_type -> sigils.v1.GetOperationResponse
-	21, // 35: sigils.v1.OperationsService.ListOperations:output_type -> sigils.v1.ListOperationsResponse
-	23, // 36: sigils.v1.OperationsService.WatchOperation:output_type -> sigils.v1.WatchOperationResponse
-	26, // [26:37] is the sub-list for method output_type
-	15, // [15:26] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	26, // 10: sigils.v1.UpgradeTalosResponse.rollout:type_name -> sigils.v1.Rollout
+	0,  // 11: sigils.v1.UpgradeKubernetesResponse.operation:type_name -> sigils.v1.Operation
+	26, // 12: sigils.v1.UpgradeKubernetesResponse.rollout:type_name -> sigils.v1.Rollout
+	0,  // 13: sigils.v1.ReportOperationProgressResponse.operation:type_name -> sigils.v1.Operation
+	0,  // 14: sigils.v1.GetOperationResponse.operation:type_name -> sigils.v1.Operation
+	0,  // 15: sigils.v1.ListOperationsResponse.operations:type_name -> sigils.v1.Operation
+	1,  // 16: sigils.v1.WatchOperationResponse.event:type_name -> sigils.v1.OperationEvent
+	2,  // 17: sigils.v1.OperationsService.ApplyMachineConfig:input_type -> sigils.v1.ApplyMachineConfigRequest
+	4,  // 18: sigils.v1.OperationsService.BootstrapCluster:input_type -> sigils.v1.BootstrapClusterRequest
+	6,  // 19: sigils.v1.OperationsService.ReconcileCluster:input_type -> sigils.v1.ReconcileClusterRequest
+	8,  // 20: sigils.v1.OperationsService.DecommissionMachine:input_type -> sigils.v1.DecommissionMachineRequest
+	10, // 21: sigils.v1.OperationsService.MoveMachine:input_type -> sigils.v1.MoveMachineRequest
+	12, // 22: sigils.v1.OperationsService.UpgradeTalos:input_type -> sigils.v1.UpgradeTalosRequest
+	14, // 23: sigils.v1.OperationsService.UpgradeKubernetes:input_type -> sigils.v1.UpgradeKubernetesRequest
+	16, // 24: sigils.v1.OperationsService.ReportOperationProgress:input_type -> sigils.v1.ReportOperationProgressRequest
+	18, // 25: sigils.v1.OperationsService.GetOperation:input_type -> sigils.v1.GetOperationRequest
+	20, // 26: sigils.v1.OperationsService.ListOperations:input_type -> sigils.v1.ListOperationsRequest
+	22, // 27: sigils.v1.OperationsService.WatchOperation:input_type -> sigils.v1.WatchOperationRequest
+	3,  // 28: sigils.v1.OperationsService.ApplyMachineConfig:output_type -> sigils.v1.ApplyMachineConfigResponse
+	5,  // 29: sigils.v1.OperationsService.BootstrapCluster:output_type -> sigils.v1.BootstrapClusterResponse
+	7,  // 30: sigils.v1.OperationsService.ReconcileCluster:output_type -> sigils.v1.ReconcileClusterResponse
+	9,  // 31: sigils.v1.OperationsService.DecommissionMachine:output_type -> sigils.v1.DecommissionMachineResponse
+	11, // 32: sigils.v1.OperationsService.MoveMachine:output_type -> sigils.v1.MoveMachineResponse
+	13, // 33: sigils.v1.OperationsService.UpgradeTalos:output_type -> sigils.v1.UpgradeTalosResponse
+	15, // 34: sigils.v1.OperationsService.UpgradeKubernetes:output_type -> sigils.v1.UpgradeKubernetesResponse
+	17, // 35: sigils.v1.OperationsService.ReportOperationProgress:output_type -> sigils.v1.ReportOperationProgressResponse
+	19, // 36: sigils.v1.OperationsService.GetOperation:output_type -> sigils.v1.GetOperationResponse
+	21, // 37: sigils.v1.OperationsService.ListOperations:output_type -> sigils.v1.ListOperationsResponse
+	23, // 38: sigils.v1.OperationsService.WatchOperation:output_type -> sigils.v1.WatchOperationResponse
+	28, // [28:39] is the sub-list for method output_type
+	17, // [17:28] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_sigils_v1_operations_proto_init() }
@@ -1736,6 +1847,7 @@ func file_sigils_v1_operations_proto_init() {
 		return
 	}
 	file_sigils_v1_options_proto_init()
+	file_sigils_v1_rollout_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

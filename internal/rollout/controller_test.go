@@ -760,3 +760,58 @@ func TestControllerReviewFixes(t *testing.T) {
 		e.expectState(store.RolloutBlocked, rollout.ConstraintBudget)
 	})
 }
+
+func TestControllerHoldsAndImperativeRollouts(t *testing.T) {
+	base := []machineSpec{{"w-1", "worker", "v1.14.2", ""}}
+
+	t.Run("a hold suppresses declarative rollouts until desired changes", func(t *testing.T) {
+		e := newEnv(t, "trigger: auto\n", base)
+		e.setDesired("v1.14.9")
+		if err := e.st.UpsertClusterStatus(e.ctx, &store.ClusterStatus{ClusterID: e.cluster.ID, Hold: &store.RolloutHold{Reason: "freeze", Desired: "v1.14.9/v1.34.1"}}); err != nil {
+			t.Fatal(err)
+		}
+		e.tick()
+		if rs, _ := e.st.ListRollouts(e.ctx, store.RolloutFilter{ClusterID: e.cluster.ID}); len(rs) != 0 {
+			t.Fatalf("held cluster started a rollout: %d", len(rs))
+		}
+		e.setDesired("v1.14.2") // a desired change ends the hold
+		e.tick()
+		if st, _ := e.st.GetClusterStatus(e.ctx, e.cluster.ID); st.Hold != nil {
+			t.Fatalf("hold survived a desired change: %+v", st.Hold)
+		}
+		e.setDesired("v1.14.9")
+		e.tick()
+		if rs, _ := e.st.ListRollouts(e.ctx, store.RolloutFilter{ClusterID: e.cluster.ID}); len(rs) != 1 {
+			t.Fatalf("rollouts after the hold ended = %d, want 1", len(rs))
+		}
+	})
+
+	t.Run("an imperative held target is not superseded until desired changes", func(t *testing.T) {
+		e := newEnv(t, "trigger: manual\n", base)
+		p, _ := rollout.EffectivePolicy(e.ctx, e.st, e.cluster)
+		if _, err := e.ctrl.StartImperative(e.ctx, rollout.ImperativeRequest{Cluster: e.cluster, Kind: rollout.KindTalos, Target: "v1.14.9", Policy: p}); !errors.Is(err, rollout.ErrTargetNotDesired) {
+			t.Fatalf("imperative without hold = %v, want ErrTargetNotDesired", err)
+		}
+		r, err := e.ctrl.StartImperative(e.ctx, rollout.ImperativeRequest{Cluster: e.cluster, Kind: rollout.KindTalos, Target: "v1.14.9", Policy: p, Hold: true, Principal: "ops"})
+		if err != nil {
+			t.Fatalf("StartImperative: %v", err)
+		}
+		if r.Trigger != store.RolloutTriggerImperative || len(e.disp.reqs) != 1 {
+			t.Fatalf("imperative rollout = %+v, dispatches %d", r, len(e.disp.reqs))
+		}
+		if _, err := e.ctrl.StartImperative(e.ctx, rollout.ImperativeRequest{Cluster: e.cluster, Kind: rollout.KindTalos, Target: "v1.14.9", Policy: p, Hold: true}); !errors.Is(err, rollout.ErrActiveRollout) {
+			t.Fatalf("overlapping imperative = %v, want ErrActiveRollout", err)
+		}
+		e.finish(nil, nil)
+		e.tick()
+		e.expectState(store.RolloutSucceeded, "")
+		st, _ := e.st.GetClusterStatus(e.ctx, e.cluster.ID)
+		if st == nil || st.Hold == nil || st.Hold.By != "ops" {
+			t.Fatalf("hold = %+v", st)
+		}
+		e.tick()
+		if rs, _ := e.st.ListRollouts(e.ctx, store.RolloutFilter{ClusterID: e.cluster.ID}); len(rs) != 1 {
+			t.Fatalf("held cluster rolled back the imperative target: %d rollouts", len(rs))
+		}
+	})
+}

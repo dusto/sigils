@@ -122,6 +122,7 @@ func newPoolCmd(gf *globalFlags) *cobra.Command {
 
 func newClusterCmd(gf *globalFlags) *cobra.Command {
 	cCmd := &cobra.Command{Use: "cluster", Short: "Manage Talos Kubernetes clusters"}
+	cCmd.AddCommand(newClusterHoldCmds(gf)...)
 	cCmd.AddCommand(&cobra.Command{
 		Use: "list", Short: "List clusters",
 		RunE: func(cmd *cobra.Command, _ []string) error {

@@ -21,6 +21,7 @@ import (
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
 	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/plugin"
+	"github.com/dusto/sigils/internal/rollout"
 	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
@@ -268,6 +269,8 @@ type OperationsHandler struct {
 	opAccess            OpAccessFunc
 	localOpLeaseTimeout time.Duration
 	versions            *catalog.Catalog
+	ctrlMu              sync.Mutex
+	rolloutCtrl         *rollout.Controller
 }
 
 // NewOperationsHandler constructs or executes NewOperationsHandler.
@@ -863,8 +866,8 @@ func (h *OperationsHandler) MoveMachine(ctx context.Context, req *connect.Reques
 	return connect.NewResponse(&sigilsv1.MoveMachineResponse{Operation: protoOperation(op)}), nil
 }
 
-// UpgradeTalos handles the UpgradeTalos ConnectRPC method.
-func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Request[sigilsv1.UpgradeTalosRequest]) (*connect.Response[sigilsv1.UpgradeTalosResponse], error) {
+// dryRunUpgradeTalos plans an UPGRADE_TALOS dry-run operation (no node is touched).
+func (h *OperationsHandler) dryRunUpgradeTalos(ctx context.Context, req *connect.Request[sigilsv1.UpgradeTalosRequest]) (*connect.Response[sigilsv1.UpgradeTalosResponse], error) {
 	c, err := h.store.GetCluster(ctx, req.Msg.GetClusterId())
 	if err != nil {
 		return nil, toConnectErr(err)
@@ -1013,8 +1016,8 @@ func (h *OperationsHandler) UpgradeTalos(ctx context.Context, req *connect.Reque
 	return connect.NewResponse(&sigilsv1.UpgradeTalosResponse{Operation: protoOperation(op)}), nil
 }
 
-// UpgradeKubernetes handles the UpgradeKubernetes ConnectRPC method.
-func (h *OperationsHandler) UpgradeKubernetes(ctx context.Context, req *connect.Request[sigilsv1.UpgradeKubernetesRequest]) (*connect.Response[sigilsv1.UpgradeKubernetesResponse], error) {
+// dryRunUpgradeKubernetes plans an UPGRADE_KUBERNETES dry-run operation.
+func (h *OperationsHandler) dryRunUpgradeKubernetes(ctx context.Context, req *connect.Request[sigilsv1.UpgradeKubernetesRequest]) (*connect.Response[sigilsv1.UpgradeKubernetesResponse], error) {
 	c, err := h.store.GetCluster(ctx, req.Msg.GetClusterId())
 	if err != nil {
 		return nil, toConnectErr(err)
@@ -1220,35 +1223,64 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 						if appliedHash != "" {
 							m.AppliedConfigHash = appliedHash
 						}
-						if req.Msg.GetObservedTalosVersion() != "" {
+						obsChanged := false
+						if req.Msg.GetObservedTalosVersion() != "" && m.ObservedTalosVersion != req.Msg.GetObservedTalosVersion() {
 							m.ObservedTalosVersion = req.Msg.GetObservedTalosVersion()
+							obsChanged = true
 						}
-						if req.Msg.GetObservedK8SVersion() != "" {
+						if req.Msg.GetObservedK8SVersion() != "" && m.ObservedK8sVersion != req.Msg.GetObservedK8SVersion() {
 							m.ObservedK8sVersion = req.Msg.GetObservedK8SVersion()
+							obsChanged = true
 						}
-						if req.Msg.GetObservedSchematicId() != "" {
+						if req.Msg.GetObservedSchematicId() != "" && m.ObservedSchematicID != req.Msg.GetObservedSchematicId() {
 							m.ObservedSchematicID = req.Msg.GetObservedSchematicId()
+							obsChanged = true
 						}
 						switch reportedStatus {
 						case "SUCCEEDED":
-							m.SyncStatus = "in_sync"
 							m.ApplyingOwner = ""
+							if obsChanged {
+								// Persist updated observations inside this transaction before rendering so
+								// currentDesiredConfigHash evaluates against the newly observed versions.
+								if err := tx.UpdateMachine(ctx, m); err != nil {
+									return err
+								}
+							}
 							// Only record the applied hash as desired when it still matches the
 							// configuration rendered from CURRENT inputs inside this transaction; a
 							// delayed success for an obsolete render (e.g. after a concurrent label
 							// edit + controller sweep established a newer desired hash) must never
 							// restore the obsolete hash or report in_sync.
-							if appliedHash != "" {
+							switch {
+							case appliedHash != "":
 								currentHash, verified := h.currentDesiredConfigHash(ctx, tx, machineID)
 								switch {
 								case verified && currentHash == appliedHash:
 									m.DesiredConfigHash = appliedHash
+									m.SyncStatus = "in_sync"
 								case verified:
 									m.DesiredConfigHash = currentHash
 									m.SyncStatus = "out_of_sync"
 								default:
 									m.SyncStatus = "out_of_sync"
 								}
+							case op.Kind == "UPGRADE_TALOS" || op.Kind == "UPGRADE_KUBERNETES":
+								// Upgrade completions do not apply a rendered config; re-evaluate
+								// against the newly observed versions so catch-up hops wait for
+								// reconciliation to render and apply the intermediate config.
+								currentHash, verified := h.currentDesiredConfigHash(ctx, tx, machineID)
+								switch {
+								case verified && m.AppliedConfigHash != "" && currentHash == m.AppliedConfigHash:
+									m.DesiredConfigHash = currentHash
+									m.SyncStatus = "in_sync"
+								case verified:
+									m.DesiredConfigHash = currentHash
+									m.SyncStatus = "out_of_sync"
+								default:
+									m.SyncStatus = "out_of_sync"
+								}
+							default:
+								m.SyncStatus = "in_sync"
 							}
 						case "FAILED":
 							m.SyncStatus = "apply_failed"
@@ -1367,7 +1399,24 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 		}
 	}
 
+	if !idempotentNoop && isTerminalStatus(op.Status) {
+		h.nudgeRollout(ctx, op)
+	}
 	return connect.NewResponse(&sigilsv1.ReportOperationProgressResponse{Operation: protoOperation(op)}), nil
+}
+
+// nudgeRollout advances the rollout that dispatched op as soon as op finishes, so the next wave
+// or hop does not wait for the next reconcile tick.
+func (h *OperationsHandler) nudgeRollout(ctx context.Context, op *store.Operation) {
+	if op == nil || op.Progress == nil {
+		return
+	}
+	if id, _ := op.Progress["rollout_id"].(string); id == "" {
+		return
+	}
+	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	h.controller().Nudge(nctx, op.ClusterID)
 }
 
 func containsString(list []string, target string) bool {
@@ -1752,6 +1801,7 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 			Message:     updated.ErrorMessage,
 			Timestamp:   timestamppb.New(time.Now().UTC()),
 		}, true)
+		h.nudgeRollout(ctx, updated)
 	}
 	return updated
 }

@@ -321,7 +321,7 @@ func (p *planner) planKubernetes() {
 		}
 	}
 	slices.Sort(talosVs)
-	if cur == target || len(cps) == 0 {
+	if cur == target || len(p.in.Machines) == 0 {
 		return
 	}
 	p.plan.Targeted, p.plan.Remaining = 1, 1
@@ -343,10 +343,8 @@ func (p *planner) planKubernetes() {
 	if !p.etcdMarginAllows(cps, nil) {
 		return
 	}
-	planned := make([]PlannedMachine, 0, len(cps))
-	for _, m := range cps {
-		planned = append(planned, PlannedMachine{ID: m.ID, Name: m.Name, Role: m.Role, From: cur, Hops: []Hop{{Kubernetes: target}}, Action: ActionUpgrade})
-	}
+	// One cluster-wide step: upgrade-k8s runs against a control plane and rolls every node.
+	planned := []PlannedMachine{{ID: ClusterStepID, Name: "cluster", Role: "cluster", From: cur, Hops: []Hop{{Kubernetes: target}}, Action: ActionUpgrade}}
 	if p.in.InFlight[ClusterStepID] {
 		p.plan.InFlight = 1
 		return
