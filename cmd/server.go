@@ -95,6 +95,8 @@ type ServerConfigFile struct {
 	Reconcile struct {
 		Interval string `yaml:"interval,omitempty"`
 		Disabled bool   `yaml:"disabled,omitempty"`
+		// HealthProbeInterval is the Talos-only health observer period ("0s" disables it).
+		HealthProbeInterval string `yaml:"health_probe_interval,omitempty"`
 	} `yaml:"reconcile,omitempty"`
 	Executor struct {
 		Mode     string `yaml:"mode"` // "local" | "grpc"
@@ -342,6 +344,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 		executorIssuer            string
 		executorSubject           string
 		reconcileInterval         time.Duration
+		healthProbeInterval       time.Duration
 		shutdownTimeout           time.Duration
 		shutdownDelay             time.Duration
 		reloadInterval            time.Duration
@@ -611,6 +614,20 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				// affect readiness (S-0013 R1).
 				bgTasks = append(bgTasks, versionSyncer.Run)
 			}
+			// Talos-only health observer and scrape-time rollout gauges run in every executor mode:
+			// observed state is Sigils-owned and never depends on the executor (S-0015 R1).
+			probeInterval, err := resolveDurationSetting(cmd.Flags().Changed("health-probe-interval"), healthProbeInterval,
+				fileCfg.Reconcile.HealthProbeInterval, "reconcile.health_probe_interval")
+			if err != nil {
+				_ = cleanupEnrichers()
+				return err
+			}
+			healthObserver := local.NewHealthObserver(st, km, nil, nil, rolloutMetrics)
+			healthObserver.SetLogger(logger)
+			bgTasks = append(bgTasks, func(bgCtx context.Context) error { return healthObserver.Run(bgCtx, probeInterval) })
+			if registry != nil {
+				versions.RegisterOrReuse(registry, rollout.NewCollector(st, logger))
+			}
 			logger.Info("version sync configured", "enabled", versionSyncer.Enabled(),
 				"interval", syncCfg.Interval.String(), "mirror", syncCfg.MirrorURL != "")
 			if mode == "grpc" {
@@ -798,6 +815,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 	cmd.Flags().StringVar(&executorSubject, "executor-subject", "", "Principal subject bound to operations dispatched to the remote executor (required when --executor=grpc)")
 	cmd.Flags().StringVar(&executorIssuer, "executor-issuer", "", "Principal issuer bound to operations dispatched to the remote executor (required when --executor=grpc)")
 	cmd.Flags().DurationVar(&reconcileInterval, "reconcile-interval", 30*time.Second, "Automatic reconciliation controller poll interval")
+	cmd.Flags().DurationVar(&healthProbeInterval, "health-probe-interval", time.Minute, "Talos-only machine health observer interval (0 disables)")
 	cmd.Flags().DurationVar(&shutdownTimeout, "shutdown-timeout", 25*time.Second, "Maximum time to drain in-flight requests during graceful shutdown")
 	cmd.Flags().DurationVar(&shutdownDelay, "shutdown-delay", 0, "Pre-shutdown drain delay after marking /readyz unready (e.g. 5s in Kubernetes)")
 	cmd.Flags().DurationVar(&reloadInterval, "reload-interval", 30*time.Second, "Fallback poll interval alongside fsnotify for config and TLS hot-reload (0 disables fallback polling)")

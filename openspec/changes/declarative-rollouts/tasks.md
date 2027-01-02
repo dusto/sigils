@@ -23,7 +23,7 @@ One PR per slice, stacked in order. Each slice ships the metrics for the code it
    ordering, nested levels and budgets, canary, violations as data, and the `failure_domain_kind` mapping.
    `RolloutService.PlanRollout` plus policy CRUD, `sigils rollout plan`, `sigils rollout-policy`. Adds
    `sigils_rollout_planner_duration_seconds`.
-7. [ ] Health observer: periodic Talos-only probe filling `machine_status` and observed versions. Adds the health and
+7. [x] Health observer: periodic Talos-only probe filling `machine_status` and observed versions. Adds the health and
    etcd-margin metrics.
 8. [ ] Rollout controller: drift detection, rollout creation, windows, wave stepping, catch-up hops holding one slot,
    soak, retries, blocked/paused/aborted rules, targeted artifact fetch, suppression, supersede-on-edit, lease, and

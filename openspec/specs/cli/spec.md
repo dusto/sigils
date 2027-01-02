@@ -45,7 +45,8 @@ ConnectRPC (`:9090`), optional separately bindable Boot HTTP (disabled by defaul
 enabled via `boot_http.enabled` / `--boot-http-listen`, default `:8888` when enabled),
 Metrics and Kubernetes probe endpoints (`:9001`), `--bootstrap` Day-0 laptop mode,
 `--tls-pqc-only`, `--tls-require-client-cert`, `executor: local | grpc`, Kubernetes
-lifecycle flags (`--shutdown-timeout`, `--shutdown-delay`, `--reload-interval`),
+lifecycle flags (`--shutdown-timeout`, `--shutdown-delay`, `--reload-interval`), the Talos-only
+health observer interval (`--health-probe-interval` / `reconcile.health_probe_interval`, default `1m`, `0` disables),
 environment variable fallbacks (`SIGILS_POSTGRES_DSN`, `SIGILS_SERVER_CONFIG`,
 `SIGILS_KEY_FILE`, `SIGILS_TLS_CERT`, `SIGILS_TLS_KEY`, `SIGILS_TLS_CLIENT_CA`),
 and cross-platform `fsnotify` + Unix `SIGHUP` hot-reload.
