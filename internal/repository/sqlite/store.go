@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,6 +29,9 @@ type Store struct {
 	tx      *sql.Tx
 	q       *sqlcgen.Queries
 	readQ   *sqlcgen.Queries
+	// versionSyncMu serializes version sync within this process; a SQLite database has a
+	// single writer process, so no cross-process lock is needed (S-0014).
+	versionSyncMu *sync.Mutex
 }
 
 // Open opens (and migrates) a pure-Go SQLite database in WAL mode with split read/write pools
@@ -73,10 +77,11 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 
 	return &Store{
-		writeDB: writeDB,
-		readDB:  readDB,
-		q:       sqlcgen.New(writeDB),
-		readQ:   sqlcgen.New(readDB),
+		writeDB:       writeDB,
+		readDB:        readDB,
+		q:             sqlcgen.New(writeDB),
+		readQ:         sqlcgen.New(readDB),
+		versionSyncMu: &sync.Mutex{},
 	}, nil
 }
 
@@ -249,11 +254,12 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx store.Store) error) error
 		return fmt.Errorf("begin sqlite tx: %w", err)
 	}
 	txStore := &Store{
-		writeDB: s.writeDB,
-		readDB:  s.readDB,
-		tx:      tx,
-		q:       sqlcgen.New(tx),
-		readQ:   sqlcgen.New(tx),
+		writeDB:       s.writeDB,
+		readDB:        s.readDB,
+		tx:            tx,
+		q:             sqlcgen.New(tx),
+		readQ:         sqlcgen.New(tx),
+		versionSyncMu: s.versionSyncMu,
 	}
 	if err := fn(txStore); err != nil {
 		_ = tx.Rollback()

@@ -3,9 +3,12 @@ package repository_test
 import (
 	"context"
 	"errors"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/dusto/sigils/internal/repository/postgres"
 	"github.com/dusto/sigils/internal/store"
 )
 
@@ -201,4 +204,64 @@ func runVersionInventoryContract(t *testing.T, newStore func(t *testing.T) store
 			t.Fatalf("runs after prune = %d, %v; want 2 (one per source)", len(left), err)
 		}
 	})
+
+	t.Run("VersionSyncLockIsExclusive", func(t *testing.T) {
+		s := newStore(t)
+		defer func() { _ = s.Close() }()
+		release, ok, err := s.TryVersionSyncLock(ctx)
+		if err != nil || !ok {
+			t.Fatalf("first TryVersionSyncLock = %v, %v; want acquired", ok, err)
+		}
+		_, ok2, err := s.TryVersionSyncLock(ctx)
+		if err != nil || ok2 {
+			t.Fatalf("second TryVersionSyncLock = %v, %v; want not acquired while held", ok2, err)
+		}
+		release()
+		release() // idempotent
+		release3, ok3, err := s.TryVersionSyncLock(ctx)
+		if err != nil || !ok3 {
+			t.Fatalf("TryVersionSyncLock after release = %v, %v; want acquired", ok3, err)
+		}
+		release3()
+	})
+}
+
+// TestPostgresVersionSyncLockAcrossReplicas verifies two independent pools (two replicas) cannot
+// both hold the version sync advisory lock (S-0013 R4 pattern).
+func TestPostgresVersionSyncLockAcrossReplicas(t *testing.T) {
+	dsn := os.Getenv("SIGILS_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SIGILS_TEST_POSTGRES_DSN not set")
+	}
+	ctx := context.Background()
+	open := func() *postgres.Store {
+		s, err := postgres.Open(ctx, postgres.OpenOptions{DSN: dsn, MaxConns: 1, AllowInsecurePlaintext: strings.Contains(dsn, "sslmode=disable")})
+		if err != nil {
+			t.Fatalf("postgres.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+	a, b := open(), open()
+	releaseA, ok, err := a.TryVersionSyncLock(ctx)
+	if err != nil || !ok {
+		t.Fatalf("replica A TryVersionSyncLock = %v, %v", ok, err)
+	}
+	defer releaseA()
+	// Readiness and inventory queries must keep working while upstream I/O
+	// holds the advisory lock, even with a single pooled connection (S-0013 R1).
+	probe, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := a.Ping(probe); err != nil {
+		t.Fatalf("replica A readiness during sync: %v", err)
+	}
+	if _, ok, err := b.TryVersionSyncLock(ctx); err != nil || ok {
+		t.Fatalf("replica B acquired the lock while A holds it (ok=%v, err=%v)", ok, err)
+	}
+	releaseA()
+	releaseB, ok, err := b.TryVersionSyncLock(ctx)
+	if err != nil || !ok {
+		t.Fatalf("replica B TryVersionSyncLock after A released = %v, %v", ok, err)
+	}
+	releaseB()
 }

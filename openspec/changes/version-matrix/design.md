@@ -81,13 +81,20 @@ them so operators can check which extensions and overlays a target release offer
 - Leadership: `Store.TryVersionSyncLock` uses `pg_try_advisory_lock` on a dedicated connection for PostgreSQL
   (same pattern as `S-0013 R4`) and an in-process mutex on SQLite. A replica that cannot take the lock records
   `result="skipped_locked"` in metrics only.
+- A replica that loses the lock re-reads the latest persisted runs so its timestamp gauges match
+  the leader's; alerts still aggregate with `max()` across replicas.
+- Outbound HTTPS uses `crypto.NewClientTLSConfig` (TLS 1.3, hybrid PQC preferred, strict with
+  `--tls-pqc-only`) per `S-0002 R1`; plain `http` is accepted only for loopback hosts. `versions.ca_file`
+  replaces the system roots for a private mirror.
 - Default changes caused by sync are audited with principal `system:version-sync` (`S-0009 R3`).
 - Sync never affects `/readyz` (`S-0013 R1`).
 
 ## Metrics
 
 All `sigils_` metrics from the plan's observability table, registered on the existing registry served on
-`:9001`. `sigils_version_sync_last_success_timestamp_seconds` / `last_attempt_timestamp_seconds` are rebuilt from
+`:9001`, plus `sigils_version_sync_enabled` (needed by the `VersionSyncNotRunning` alert). The
+`sigils_version_sync_errors_total` reason set gains `network` for transport failures that are neither
+timeouts nor TLS errors (e.g. connection refused). `sigils_version_sync_last_success_timestamp_seconds` / `last_attempt_timestamp_seconds` are rebuilt from
 `version_sync_runs` at startup. Alerts ship as `docs/operations/prometheus/version-sync-rules.yaml`.
 
 ## Rejected alternatives

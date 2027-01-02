@@ -247,3 +247,58 @@ func TestCheckVersionsReportsEachCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestVersionSyncRPCs(t *testing.T) {
+	ctx := context.Background()
+	st, url, tokens := newAuthedVersionServer(t)
+	admin, viewer := versionClientFor(url, tokens["admin"]), versionClientFor(url, tokens["viewer"])
+
+	if _, err := viewer.SyncVersions(ctx, connect.NewRequest(&sigilsv1.SyncVersionsRequest{})); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("viewer SyncVersions = %v, want PermissionDenied", err)
+	}
+	if _, err := admin.SyncVersions(ctx, connect.NewRequest(&sigilsv1.SyncVersionsRequest{DryRun: true})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("SyncVersions without a syncer = %v, want FailedPrecondition", err)
+	}
+
+	r, err := catalog.NewRelease(store.ReleaseKindTalos, "v1.14.10", store.ReleaseSourceSync)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.InsertRelease(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReplaceTalosReleaseArtifacts(ctx, "v1.14.10", []store.ReleaseArtifact{
+		{Kind: store.ArtifactKindExtension, Name: "siderolabs/iscsi-tools"},
+		{Kind: store.ArtifactKindOverlay, Name: "rpi_generic"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name     string
+		version  string
+		wantCode connect.Code
+	}{
+		{name: "known release with artifacts", version: "1.14.10"},
+		{name: "unknown release", version: "v1.14.77", wantCode: connect.CodeNotFound},
+		{name: "invalid version", version: "latest", wantCode: connect.CodeInvalidArgument},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, err := viewer.GetTalosRelease(ctx, connect.NewRequest(&sigilsv1.GetTalosReleaseRequest{Version: tt.version}))
+			if tt.wantCode != 0 {
+				if connect.CodeOf(err) != tt.wantCode {
+					t.Fatalf("code = %v (%v), want %v", connect.CodeOf(err), err, tt.wantCode)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := resp.Msg
+			if !m.GetRelease().GetSupported() || len(m.GetExtensions()) != 1 || len(m.GetOverlays()) != 1 ||
+				m.GetRelease().GetKubernetesRange().GetMaxMinor() != "v1.37" {
+				t.Fatalf("GetTalosRelease = %+v", m)
+			}
+		})
+	}
+}

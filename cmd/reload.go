@@ -124,28 +124,30 @@ type reloadControllerConfig struct {
 	InitialConfigRaw    []byte
 	InitialWatchedFiles map[string][]byte
 	BootstrapTokens     []auth.StaticBootstrapToken
-	Overrides           reloadCLIOverrides
-	ActiveExecutorMode  string
-	BootEnabled         bool
-	BootListen          string
-	Store               store.Store
-	CELEngine           *inventory.CELEngine
-	Chain               *auth.Chain
-	Authorizer          *auth.Authorizer
-	CredHandler         *api.CredentialHandler
-	EnricherRouter      *inventory.EnricherRouter
-	CleanupEnrichers    func() error
-	SubprocLifeCtx      context.Context
-	SubprocLifeCancel   context.CancelFunc
-	OpsHandler          *api.OperationsHandler
-	BootHandler         *boothttp.Handler
-	ReconcileUpdates    chan local.ReconcileSettings
-	TLSReloader         *sigilscrypto.ServerTLSReloader
-	ReloadInterval      time.Duration
-	Debounce            time.Duration
-	MaxDebounce         time.Duration
-	Logger              *slog.Logger
-	Registry            *prometheus.Registry
+	// Bootstrap is the --bootstrap flag; it relaxes versions.* URL validation to http://127.0.0.1.
+	Bootstrap          bool
+	Overrides          reloadCLIOverrides
+	ActiveExecutorMode string
+	BootEnabled        bool
+	BootListen         string
+	Store              store.Store
+	CELEngine          *inventory.CELEngine
+	Chain              *auth.Chain
+	Authorizer         *auth.Authorizer
+	CredHandler        *api.CredentialHandler
+	EnricherRouter     *inventory.EnricherRouter
+	CleanupEnrichers   func() error
+	SubprocLifeCtx     context.Context
+	SubprocLifeCancel  context.CancelFunc
+	OpsHandler         *api.OperationsHandler
+	BootHandler        *boothttp.Handler
+	ReconcileUpdates   chan local.ReconcileSettings
+	TLSReloader        *sigilscrypto.ServerTLSReloader
+	ReloadInterval     time.Duration
+	Debounce           time.Duration
+	MaxDebounce        time.Duration
+	Logger             *slog.Logger
+	Registry           *prometheus.Registry
 }
 
 // reloadController watches configuration and TLS/mTLS files using cross-platform fsnotify
@@ -520,6 +522,15 @@ func (rc *reloadController) reloadConfig(ctx context.Context, force, applyTLSOnU
 	}
 	if nextCfg.Server != rc.currentCfg.Server {
 		rc.logger.Warn("server lifecycle duration changes require server restart; keeping active lifecycle timings")
+	}
+	// Version sync settings are restart-only but validated now so a bad edit is caught before
+	// the next restart (S-0014).
+	if _, vErr := resolveVersionSyncConfig(nextCfg.Versions, rc.cfg.Bootstrap, false); vErr != nil {
+		rc.recordConfigError()
+		return false, vErr
+	}
+	if nextCfg.Versions != rc.currentCfg.Versions {
+		rc.logger.Warn("versions sync settings change requires server restart; keeping active sync configuration")
 	}
 
 	// 1. Validate reconcile settings using the same rules enforced at startup.

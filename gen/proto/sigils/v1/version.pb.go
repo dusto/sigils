@@ -9,6 +9,7 @@ package sigilsv1
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	durationpb "google.golang.org/protobuf/types/known/durationpb"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
 	sync "sync"
@@ -1179,11 +1180,601 @@ func (x *AddReleaseResponse) GetKubernetesRelease() *KubernetesRelease {
 	return nil
 }
 
+type SyncVersionsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Fetch and report what would be added without writing anything.
+	DryRun        bool `protobuf:"varint,1,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SyncVersionsRequest) Reset() {
+	*x = SyncVersionsRequest{}
+	mi := &file_sigils_v1_version_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SyncVersionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SyncVersionsRequest) ProtoMessage() {}
+
+func (x *SyncVersionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_version_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SyncVersionsRequest.ProtoReflect.Descriptor instead.
+func (*SyncVersionsRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_version_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *SyncVersionsRequest) GetDryRun() bool {
+	if x != nil {
+		return x.DryRun
+	}
+	return false
+}
+
+// VersionSyncRun is one attempt to sync releases from one upstream source.
+type VersionSyncRun struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// "image_factory", "github", "kubelet_registry", "dl_k8s_io", or "mirror".
+	Source string `protobuf:"bytes,1,opt,name=source,proto3" json:"source,omitempty"`
+	// "schedule" or "manual".
+	Trigger    string                 `protobuf:"bytes,2,opt,name=trigger,proto3" json:"trigger,omitempty"`
+	StartedAt  *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
+	FinishedAt *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=finished_at,json=finishedAt,proto3" json:"finished_at,omitempty"`
+	// "success", "partial", or "failed".
+	Result            string `protobuf:"bytes,5,opt,name=result,proto3" json:"result,omitempty"`
+	Error             string `protobuf:"bytes,6,opt,name=error,proto3" json:"error,omitempty"`
+	AddedCount        int32  `protobuf:"varint,7,opt,name=added_count,json=addedCount,proto3" json:"added_count,omitempty"`
+	AboveCeilingCount int32  `protobuf:"varint,8,opt,name=above_ceiling_count,json=aboveCeilingCount,proto3" json:"above_ceiling_count,omitempty"`
+	// Newly added versions (on a dry run: versions that would be added).
+	Discovered    []string `protobuf:"bytes,9,rep,name=discovered,proto3" json:"discovered,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VersionSyncRun) Reset() {
+	*x = VersionSyncRun{}
+	mi := &file_sigils_v1_version_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VersionSyncRun) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VersionSyncRun) ProtoMessage() {}
+
+func (x *VersionSyncRun) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_version_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VersionSyncRun.ProtoReflect.Descriptor instead.
+func (*VersionSyncRun) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_version_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *VersionSyncRun) GetSource() string {
+	if x != nil {
+		return x.Source
+	}
+	return ""
+}
+
+func (x *VersionSyncRun) GetTrigger() string {
+	if x != nil {
+		return x.Trigger
+	}
+	return ""
+}
+
+func (x *VersionSyncRun) GetStartedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.StartedAt
+	}
+	return nil
+}
+
+func (x *VersionSyncRun) GetFinishedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.FinishedAt
+	}
+	return nil
+}
+
+func (x *VersionSyncRun) GetResult() string {
+	if x != nil {
+		return x.Result
+	}
+	return ""
+}
+
+func (x *VersionSyncRun) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *VersionSyncRun) GetAddedCount() int32 {
+	if x != nil {
+		return x.AddedCount
+	}
+	return 0
+}
+
+func (x *VersionSyncRun) GetAboveCeilingCount() int32 {
+	if x != nil {
+		return x.AboveCeilingCount
+	}
+	return 0
+}
+
+func (x *VersionSyncRun) GetDiscovered() []string {
+	if x != nil {
+		return x.Discovered
+	}
+	return nil
+}
+
+type SyncVersionsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// True when another replica holds the sync lock.
+	Skipped        bool              `protobuf:"varint,1,opt,name=skipped,proto3" json:"skipped,omitempty"`
+	SkippedReason  string            `protobuf:"bytes,2,opt,name=skipped_reason,json=skippedReason,proto3" json:"skipped_reason,omitempty"`
+	DryRun         bool              `protobuf:"varint,3,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`
+	Runs           []*VersionSyncRun `protobuf:"bytes,4,rep,name=runs,proto3" json:"runs,omitempty"`
+	Defaults       *VersionDefaults  `protobuf:"bytes,5,opt,name=defaults,proto3" json:"defaults,omitempty"`
+	DefaultChanged bool              `protobuf:"varint,6,opt,name=default_changed,json=defaultChanged,proto3" json:"default_changed,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *SyncVersionsResponse) Reset() {
+	*x = SyncVersionsResponse{}
+	mi := &file_sigils_v1_version_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SyncVersionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SyncVersionsResponse) ProtoMessage() {}
+
+func (x *SyncVersionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_version_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SyncVersionsResponse.ProtoReflect.Descriptor instead.
+func (*SyncVersionsResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_version_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *SyncVersionsResponse) GetSkipped() bool {
+	if x != nil {
+		return x.Skipped
+	}
+	return false
+}
+
+func (x *SyncVersionsResponse) GetSkippedReason() string {
+	if x != nil {
+		return x.SkippedReason
+	}
+	return ""
+}
+
+func (x *SyncVersionsResponse) GetDryRun() bool {
+	if x != nil {
+		return x.DryRun
+	}
+	return false
+}
+
+func (x *SyncVersionsResponse) GetRuns() []*VersionSyncRun {
+	if x != nil {
+		return x.Runs
+	}
+	return nil
+}
+
+func (x *SyncVersionsResponse) GetDefaults() *VersionDefaults {
+	if x != nil {
+		return x.Defaults
+	}
+	return nil
+}
+
+func (x *SyncVersionsResponse) GetDefaultChanged() bool {
+	if x != nil {
+		return x.DefaultChanged
+	}
+	return false
+}
+
+type GetSyncStatusRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetSyncStatusRequest) Reset() {
+	*x = GetSyncStatusRequest{}
+	mi := &file_sigils_v1_version_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetSyncStatusRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetSyncStatusRequest) ProtoMessage() {}
+
+func (x *GetSyncStatusRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_version_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetSyncStatusRequest.ProtoReflect.Descriptor instead.
+func (*GetSyncStatusRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_version_proto_rawDescGZIP(), []int{19}
+}
+
+type SourceSyncStatus struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Source        string                 `protobuf:"bytes,1,opt,name=source,proto3" json:"source,omitempty"`
+	LastRun       *VersionSyncRun        `protobuf:"bytes,2,opt,name=last_run,json=lastRun,proto3" json:"last_run,omitempty"`
+	LastSuccessAt *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=last_success_at,json=lastSuccessAt,proto3" json:"last_success_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SourceSyncStatus) Reset() {
+	*x = SourceSyncStatus{}
+	mi := &file_sigils_v1_version_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SourceSyncStatus) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SourceSyncStatus) ProtoMessage() {}
+
+func (x *SourceSyncStatus) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_version_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SourceSyncStatus.ProtoReflect.Descriptor instead.
+func (*SourceSyncStatus) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_version_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *SourceSyncStatus) GetSource() string {
+	if x != nil {
+		return x.Source
+	}
+	return ""
+}
+
+func (x *SourceSyncStatus) GetLastRun() *VersionSyncRun {
+	if x != nil {
+		return x.LastRun
+	}
+	return nil
+}
+
+func (x *SourceSyncStatus) GetLastSuccessAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LastSuccessAt
+	}
+	return nil
+}
+
+type GetSyncStatusResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Whether scheduled syncs run (versions.sync_interval > 0).
+	Enabled  bool                 `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	Interval *durationpb.Duration `protobuf:"bytes,2,opt,name=interval,proto3" json:"interval,omitempty"`
+	// Next scheduled run on the replica that served this request.
+	NextRunAt     *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=next_run_at,json=nextRunAt,proto3" json:"next_run_at,omitempty"`
+	Sources       []*SourceSyncStatus    `protobuf:"bytes,4,rep,name=sources,proto3" json:"sources,omitempty"`
+	MirrorUrl     string                 `protobuf:"bytes,5,opt,name=mirror_url,json=mirrorUrl,proto3" json:"mirror_url,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetSyncStatusResponse) Reset() {
+	*x = GetSyncStatusResponse{}
+	mi := &file_sigils_v1_version_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetSyncStatusResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetSyncStatusResponse) ProtoMessage() {}
+
+func (x *GetSyncStatusResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_version_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetSyncStatusResponse.ProtoReflect.Descriptor instead.
+func (*GetSyncStatusResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_version_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *GetSyncStatusResponse) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *GetSyncStatusResponse) GetInterval() *durationpb.Duration {
+	if x != nil {
+		return x.Interval
+	}
+	return nil
+}
+
+func (x *GetSyncStatusResponse) GetNextRunAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.NextRunAt
+	}
+	return nil
+}
+
+func (x *GetSyncStatusResponse) GetSources() []*SourceSyncStatus {
+	if x != nil {
+		return x.Sources
+	}
+	return nil
+}
+
+func (x *GetSyncStatusResponse) GetMirrorUrl() string {
+	if x != nil {
+		return x.MirrorUrl
+	}
+	return ""
+}
+
+// ReleaseArtifact is an Image Factory system extension or overlay available for a Talos release.
+type ReleaseArtifact struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Ref           string                 `protobuf:"bytes,2,opt,name=ref,proto3" json:"ref,omitempty"`
+	Digest        string                 `protobuf:"bytes,3,opt,name=digest,proto3" json:"digest,omitempty"`
+	Description   string                 `protobuf:"bytes,4,opt,name=description,proto3" json:"description,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReleaseArtifact) Reset() {
+	*x = ReleaseArtifact{}
+	mi := &file_sigils_v1_version_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReleaseArtifact) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReleaseArtifact) ProtoMessage() {}
+
+func (x *ReleaseArtifact) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_version_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReleaseArtifact.ProtoReflect.Descriptor instead.
+func (*ReleaseArtifact) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_version_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *ReleaseArtifact) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ReleaseArtifact) GetRef() string {
+	if x != nil {
+		return x.Ref
+	}
+	return ""
+}
+
+func (x *ReleaseArtifact) GetDigest() string {
+	if x != nil {
+		return x.Digest
+	}
+	return ""
+}
+
+func (x *ReleaseArtifact) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+type GetTalosReleaseRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Version       string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetTalosReleaseRequest) Reset() {
+	*x = GetTalosReleaseRequest{}
+	mi := &file_sigils_v1_version_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetTalosReleaseRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetTalosReleaseRequest) ProtoMessage() {}
+
+func (x *GetTalosReleaseRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_version_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetTalosReleaseRequest.ProtoReflect.Descriptor instead.
+func (*GetTalosReleaseRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_version_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *GetTalosReleaseRequest) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+type GetTalosReleaseResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Release       *TalosRelease          `protobuf:"bytes,1,opt,name=release,proto3" json:"release,omitempty"`
+	Extensions    []*ReleaseArtifact     `protobuf:"bytes,2,rep,name=extensions,proto3" json:"extensions,omitempty"`
+	Overlays      []*ReleaseArtifact     `protobuf:"bytes,3,rep,name=overlays,proto3" json:"overlays,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetTalosReleaseResponse) Reset() {
+	*x = GetTalosReleaseResponse{}
+	mi := &file_sigils_v1_version_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetTalosReleaseResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetTalosReleaseResponse) ProtoMessage() {}
+
+func (x *GetTalosReleaseResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_version_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetTalosReleaseResponse.ProtoReflect.Descriptor instead.
+func (*GetTalosReleaseResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_version_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *GetTalosReleaseResponse) GetRelease() *TalosRelease {
+	if x != nil {
+		return x.Release
+	}
+	return nil
+}
+
+func (x *GetTalosReleaseResponse) GetExtensions() []*ReleaseArtifact {
+	if x != nil {
+		return x.Extensions
+	}
+	return nil
+}
+
+func (x *GetTalosReleaseResponse) GetOverlays() []*ReleaseArtifact {
+	if x != nil {
+		return x.Overlays
+	}
+	return nil
+}
+
 var File_sigils_v1_version_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_version_proto_rawDesc = "" +
 	"\n" +
-	"\x17sigils/v1/version.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"K\n" +
+	"\x17sigils/v1/version.proto\x12\tsigils.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"K\n" +
 	"\x0fKubernetesRange\x12\x1b\n" +
 	"\tmin_minor\x18\x01 \x01(\tR\bminMinor\x12\x1b\n" +
 	"\tmax_minor\x18\x02 \x01(\tR\bmaxMinor\"\xeb\x02\n" +
@@ -1263,7 +1854,56 @@ const file_sigils_v1_version_proto_rawDesc = "" +
 	"\x12AddReleaseResponse\x12\x14\n" +
 	"\x05added\x18\x01 \x01(\bR\x05added\x12<\n" +
 	"\rtalos_release\x18\x02 \x01(\v2\x17.sigils.v1.TalosReleaseR\ftalosRelease\x12K\n" +
-	"\x12kubernetes_release\x18\x03 \x01(\v2\x1c.sigils.v1.KubernetesReleaseR\x11kubernetesRelease*`\n" +
+	"\x12kubernetes_release\x18\x03 \x01(\v2\x1c.sigils.v1.KubernetesReleaseR\x11kubernetesRelease\".\n" +
+	"\x13SyncVersionsRequest\x12\x17\n" +
+	"\adry_run\x18\x01 \x01(\bR\x06dryRun\"\xd9\x02\n" +
+	"\x0eVersionSyncRun\x12\x16\n" +
+	"\x06source\x18\x01 \x01(\tR\x06source\x12\x18\n" +
+	"\atrigger\x18\x02 \x01(\tR\atrigger\x129\n" +
+	"\n" +
+	"started_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\tstartedAt\x12;\n" +
+	"\vfinished_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"finishedAt\x12\x16\n" +
+	"\x06result\x18\x05 \x01(\tR\x06result\x12\x14\n" +
+	"\x05error\x18\x06 \x01(\tR\x05error\x12\x1f\n" +
+	"\vadded_count\x18\a \x01(\x05R\n" +
+	"addedCount\x12.\n" +
+	"\x13above_ceiling_count\x18\b \x01(\x05R\x11aboveCeilingCount\x12\x1e\n" +
+	"\n" +
+	"discovered\x18\t \x03(\tR\n" +
+	"discovered\"\x80\x02\n" +
+	"\x14SyncVersionsResponse\x12\x18\n" +
+	"\askipped\x18\x01 \x01(\bR\askipped\x12%\n" +
+	"\x0eskipped_reason\x18\x02 \x01(\tR\rskippedReason\x12\x17\n" +
+	"\adry_run\x18\x03 \x01(\bR\x06dryRun\x12-\n" +
+	"\x04runs\x18\x04 \x03(\v2\x19.sigils.v1.VersionSyncRunR\x04runs\x126\n" +
+	"\bdefaults\x18\x05 \x01(\v2\x1a.sigils.v1.VersionDefaultsR\bdefaults\x12'\n" +
+	"\x0fdefault_changed\x18\x06 \x01(\bR\x0edefaultChanged\"\x16\n" +
+	"\x14GetSyncStatusRequest\"\xa4\x01\n" +
+	"\x10SourceSyncStatus\x12\x16\n" +
+	"\x06source\x18\x01 \x01(\tR\x06source\x124\n" +
+	"\blast_run\x18\x02 \x01(\v2\x19.sigils.v1.VersionSyncRunR\alastRun\x12B\n" +
+	"\x0flast_success_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\rlastSuccessAt\"\xfa\x01\n" +
+	"\x15GetSyncStatusResponse\x12\x18\n" +
+	"\aenabled\x18\x01 \x01(\bR\aenabled\x125\n" +
+	"\binterval\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\binterval\x12:\n" +
+	"\vnext_run_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\tnextRunAt\x125\n" +
+	"\asources\x18\x04 \x03(\v2\x1b.sigils.v1.SourceSyncStatusR\asources\x12\x1d\n" +
+	"\n" +
+	"mirror_url\x18\x05 \x01(\tR\tmirrorUrl\"q\n" +
+	"\x0fReleaseArtifact\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x10\n" +
+	"\x03ref\x18\x02 \x01(\tR\x03ref\x12\x16\n" +
+	"\x06digest\x18\x03 \x01(\tR\x06digest\x12 \n" +
+	"\vdescription\x18\x04 \x01(\tR\vdescription\"2\n" +
+	"\x16GetTalosReleaseRequest\x12\x18\n" +
+	"\aversion\x18\x01 \x01(\tR\aversion\"\xc0\x01\n" +
+	"\x17GetTalosReleaseResponse\x121\n" +
+	"\arelease\x18\x01 \x01(\v2\x17.sigils.v1.TalosReleaseR\arelease\x12:\n" +
+	"\n" +
+	"extensions\x18\x02 \x03(\v2\x1a.sigils.v1.ReleaseArtifactR\n" +
+	"extensions\x126\n" +
+	"\boverlays\x18\x03 \x03(\v2\x1a.sigils.v1.ReleaseArtifactR\boverlays*`\n" +
 	"\vReleaseKind\x12\x1c\n" +
 	"\x18RELEASE_KIND_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12RELEASE_KIND_TALOS\x10\x01\x12\x1b\n" +
@@ -1271,7 +1911,7 @@ const file_sigils_v1_version_proto_rawDesc = "" +
 	"\x12VersionDefaultMode\x12$\n" +
 	" VERSION_DEFAULT_MODE_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bVERSION_DEFAULT_MODE_LATEST\x10\x01\x12\x1f\n" +
-	"\x1bVERSION_DEFAULT_MODE_PINNED\x10\x022\xc7\x04\n" +
+	"\x1bVERSION_DEFAULT_MODE_PINNED\x10\x022\x91\a\n" +
 	"\x0eVersionService\x12d\n" +
 	"\fListVersions\x12\x1e.sigils.v1.ListVersionsRequest\x1a\x1f.sigils.v1.ListVersionsResponse\"\x13\x8a\xb5\x18\x0f\x10\x01\x18\x01 \x01*\aversion\x12g\n" +
 	"\rCheckVersions\x12\x1f.sigils.v1.CheckVersionsRequest\x1a .sigils.v1.CheckVersionsResponse\"\x13\x8a\xb5\x18\x0f\x10\x01\x18\x01 \x01*\aversion\x12\x7f\n" +
@@ -1280,7 +1920,12 @@ const file_sigils_v1_version_proto_rawDesc = "" +
 	"\x01\x01 \x02*\x10version_defaults\x12e\n" +
 	"\n" +
 	"AddRelease\x12\x1c.sigils.v1.AddReleaseRequest\x1a\x1d.sigils.v1.AddReleaseResponse\"\x1a\x8a\xb5\x18\x16\n" +
-	"\x01\x01 \x02*\x0fversion_releaseB\x98\x01\n" +
+	"\x01\x01 \x02*\x0fversion_release\x12h\n" +
+	"\fSyncVersions\x12\x1e.sigils.v1.SyncVersionsRequest\x1a\x1f.sigils.v1.SyncVersionsResponse\"\x17\x8a\xb5\x18\x13\n" +
+	"\x01\x01 \x02*\fversion_sync\x12o\n" +
+	"\rGetSyncStatus\x12\x1f.sigils.v1.GetSyncStatusRequest\x1a .sigils.v1.GetSyncStatusResponse\"\x1b\x8a\xb5\x18\x17\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\fversion_sync\x12m\n" +
+	"\x0fGetTalosRelease\x12!.sigils.v1.GetTalosReleaseRequest\x1a\".sigils.v1.GetTalosReleaseResponse\"\x13\x8a\xb5\x18\x0f\x10\x01\x18\x01 \x01*\aversionB\x98\x01\n" +
 	"\rcom.sigils.v1B\fVersionProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -1297,7 +1942,7 @@ func file_sigils_v1_version_proto_rawDescGZIP() []byte {
 }
 
 var file_sigils_v1_version_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_sigils_v1_version_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_sigils_v1_version_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
 var file_sigils_v1_version_proto_goTypes = []any{
 	(ReleaseKind)(0),                   // 0: sigils.v1.ReleaseKind
 	(VersionDefaultMode)(0),            // 1: sigils.v1.VersionDefaultMode
@@ -1317,16 +1962,26 @@ var file_sigils_v1_version_proto_goTypes = []any{
 	(*SetDefaultVersionsResponse)(nil), // 15: sigils.v1.SetDefaultVersionsResponse
 	(*AddReleaseRequest)(nil),          // 16: sigils.v1.AddReleaseRequest
 	(*AddReleaseResponse)(nil),         // 17: sigils.v1.AddReleaseResponse
-	(*timestamppb.Timestamp)(nil),      // 18: google.protobuf.Timestamp
+	(*SyncVersionsRequest)(nil),        // 18: sigils.v1.SyncVersionsRequest
+	(*VersionSyncRun)(nil),             // 19: sigils.v1.VersionSyncRun
+	(*SyncVersionsResponse)(nil),       // 20: sigils.v1.SyncVersionsResponse
+	(*GetSyncStatusRequest)(nil),       // 21: sigils.v1.GetSyncStatusRequest
+	(*SourceSyncStatus)(nil),           // 22: sigils.v1.SourceSyncStatus
+	(*GetSyncStatusResponse)(nil),      // 23: sigils.v1.GetSyncStatusResponse
+	(*ReleaseArtifact)(nil),            // 24: sigils.v1.ReleaseArtifact
+	(*GetTalosReleaseRequest)(nil),     // 25: sigils.v1.GetTalosReleaseRequest
+	(*GetTalosReleaseResponse)(nil),    // 26: sigils.v1.GetTalosReleaseResponse
+	(*timestamppb.Timestamp)(nil),      // 27: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),        // 28: google.protobuf.Duration
 }
 var file_sigils_v1_version_proto_depIdxs = []int32{
-	18, // 0: sigils.v1.TalosRelease.released_at:type_name -> google.protobuf.Timestamp
-	18, // 1: sigils.v1.TalosRelease.discovered_at:type_name -> google.protobuf.Timestamp
+	27, // 0: sigils.v1.TalosRelease.released_at:type_name -> google.protobuf.Timestamp
+	27, // 1: sigils.v1.TalosRelease.discovered_at:type_name -> google.protobuf.Timestamp
 	2,  // 2: sigils.v1.TalosRelease.kubernetes_range:type_name -> sigils.v1.KubernetesRange
-	18, // 3: sigils.v1.KubernetesRelease.released_at:type_name -> google.protobuf.Timestamp
-	18, // 4: sigils.v1.KubernetesRelease.discovered_at:type_name -> google.protobuf.Timestamp
+	27, // 3: sigils.v1.KubernetesRelease.released_at:type_name -> google.protobuf.Timestamp
+	27, // 4: sigils.v1.KubernetesRelease.discovered_at:type_name -> google.protobuf.Timestamp
 	1,  // 5: sigils.v1.VersionDefaults.mode:type_name -> sigils.v1.VersionDefaultMode
-	18, // 6: sigils.v1.VersionDefaults.updated_at:type_name -> google.protobuf.Timestamp
+	27, // 6: sigils.v1.VersionDefaults.updated_at:type_name -> google.protobuf.Timestamp
 	3,  // 7: sigils.v1.ListVersionsResponse.talos_releases:type_name -> sigils.v1.TalosRelease
 	4,  // 8: sigils.v1.ListVersionsResponse.kubernetes_releases:type_name -> sigils.v1.KubernetesRelease
 	5,  // 9: sigils.v1.ListVersionsResponse.sdk:type_name -> sigils.v1.VersionSdkInfo
@@ -1336,24 +1991,42 @@ var file_sigils_v1_version_proto_depIdxs = []int32{
 	1,  // 13: sigils.v1.SetDefaultVersionsRequest.mode:type_name -> sigils.v1.VersionDefaultMode
 	6,  // 14: sigils.v1.SetDefaultVersionsResponse.defaults:type_name -> sigils.v1.VersionDefaults
 	0,  // 15: sigils.v1.AddReleaseRequest.kind:type_name -> sigils.v1.ReleaseKind
-	18, // 16: sigils.v1.AddReleaseRequest.released_at:type_name -> google.protobuf.Timestamp
+	27, // 16: sigils.v1.AddReleaseRequest.released_at:type_name -> google.protobuf.Timestamp
 	3,  // 17: sigils.v1.AddReleaseResponse.talos_release:type_name -> sigils.v1.TalosRelease
 	4,  // 18: sigils.v1.AddReleaseResponse.kubernetes_release:type_name -> sigils.v1.KubernetesRelease
-	7,  // 19: sigils.v1.VersionService.ListVersions:input_type -> sigils.v1.ListVersionsRequest
-	9,  // 20: sigils.v1.VersionService.CheckVersions:input_type -> sigils.v1.CheckVersionsRequest
-	12, // 21: sigils.v1.VersionService.GetDefaultVersions:input_type -> sigils.v1.GetDefaultVersionsRequest
-	14, // 22: sigils.v1.VersionService.SetDefaultVersions:input_type -> sigils.v1.SetDefaultVersionsRequest
-	16, // 23: sigils.v1.VersionService.AddRelease:input_type -> sigils.v1.AddReleaseRequest
-	8,  // 24: sigils.v1.VersionService.ListVersions:output_type -> sigils.v1.ListVersionsResponse
-	11, // 25: sigils.v1.VersionService.CheckVersions:output_type -> sigils.v1.CheckVersionsResponse
-	13, // 26: sigils.v1.VersionService.GetDefaultVersions:output_type -> sigils.v1.GetDefaultVersionsResponse
-	15, // 27: sigils.v1.VersionService.SetDefaultVersions:output_type -> sigils.v1.SetDefaultVersionsResponse
-	17, // 28: sigils.v1.VersionService.AddRelease:output_type -> sigils.v1.AddReleaseResponse
-	24, // [24:29] is the sub-list for method output_type
-	19, // [19:24] is the sub-list for method input_type
-	19, // [19:19] is the sub-list for extension type_name
-	19, // [19:19] is the sub-list for extension extendee
-	0,  // [0:19] is the sub-list for field type_name
+	27, // 19: sigils.v1.VersionSyncRun.started_at:type_name -> google.protobuf.Timestamp
+	27, // 20: sigils.v1.VersionSyncRun.finished_at:type_name -> google.protobuf.Timestamp
+	19, // 21: sigils.v1.SyncVersionsResponse.runs:type_name -> sigils.v1.VersionSyncRun
+	6,  // 22: sigils.v1.SyncVersionsResponse.defaults:type_name -> sigils.v1.VersionDefaults
+	19, // 23: sigils.v1.SourceSyncStatus.last_run:type_name -> sigils.v1.VersionSyncRun
+	27, // 24: sigils.v1.SourceSyncStatus.last_success_at:type_name -> google.protobuf.Timestamp
+	28, // 25: sigils.v1.GetSyncStatusResponse.interval:type_name -> google.protobuf.Duration
+	27, // 26: sigils.v1.GetSyncStatusResponse.next_run_at:type_name -> google.protobuf.Timestamp
+	22, // 27: sigils.v1.GetSyncStatusResponse.sources:type_name -> sigils.v1.SourceSyncStatus
+	3,  // 28: sigils.v1.GetTalosReleaseResponse.release:type_name -> sigils.v1.TalosRelease
+	24, // 29: sigils.v1.GetTalosReleaseResponse.extensions:type_name -> sigils.v1.ReleaseArtifact
+	24, // 30: sigils.v1.GetTalosReleaseResponse.overlays:type_name -> sigils.v1.ReleaseArtifact
+	7,  // 31: sigils.v1.VersionService.ListVersions:input_type -> sigils.v1.ListVersionsRequest
+	9,  // 32: sigils.v1.VersionService.CheckVersions:input_type -> sigils.v1.CheckVersionsRequest
+	12, // 33: sigils.v1.VersionService.GetDefaultVersions:input_type -> sigils.v1.GetDefaultVersionsRequest
+	14, // 34: sigils.v1.VersionService.SetDefaultVersions:input_type -> sigils.v1.SetDefaultVersionsRequest
+	16, // 35: sigils.v1.VersionService.AddRelease:input_type -> sigils.v1.AddReleaseRequest
+	18, // 36: sigils.v1.VersionService.SyncVersions:input_type -> sigils.v1.SyncVersionsRequest
+	21, // 37: sigils.v1.VersionService.GetSyncStatus:input_type -> sigils.v1.GetSyncStatusRequest
+	25, // 38: sigils.v1.VersionService.GetTalosRelease:input_type -> sigils.v1.GetTalosReleaseRequest
+	8,  // 39: sigils.v1.VersionService.ListVersions:output_type -> sigils.v1.ListVersionsResponse
+	11, // 40: sigils.v1.VersionService.CheckVersions:output_type -> sigils.v1.CheckVersionsResponse
+	13, // 41: sigils.v1.VersionService.GetDefaultVersions:output_type -> sigils.v1.GetDefaultVersionsResponse
+	15, // 42: sigils.v1.VersionService.SetDefaultVersions:output_type -> sigils.v1.SetDefaultVersionsResponse
+	17, // 43: sigils.v1.VersionService.AddRelease:output_type -> sigils.v1.AddReleaseResponse
+	20, // 44: sigils.v1.VersionService.SyncVersions:output_type -> sigils.v1.SyncVersionsResponse
+	23, // 45: sigils.v1.VersionService.GetSyncStatus:output_type -> sigils.v1.GetSyncStatusResponse
+	26, // 46: sigils.v1.VersionService.GetTalosRelease:output_type -> sigils.v1.GetTalosReleaseResponse
+	39, // [39:47] is the sub-list for method output_type
+	31, // [31:39] is the sub-list for method input_type
+	31, // [31:31] is the sub-list for extension type_name
+	31, // [31:31] is the sub-list for extension extendee
+	0,  // [0:31] is the sub-list for field type_name
 }
 
 func init() { file_sigils_v1_version_proto_init() }
@@ -1368,7 +2041,7 @@ func file_sigils_v1_version_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sigils_v1_version_proto_rawDesc), len(file_sigils_v1_version_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   16,
+			NumMessages:   25,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

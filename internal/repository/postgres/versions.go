@@ -3,8 +3,11 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/dusto/sigils/internal/repository/postgres/sqlcgen"
@@ -247,4 +250,40 @@ func (s *Store) PruneVersionSyncRuns(ctx context.Context, source string, keep in
 	keep = max(0, min(keep, 1<<31-1))
 	n, err := s.q.PruneVersionSyncRuns(ctx, sqlcgen.PruneVersionSyncRunsParams{Source: source, KeepCount: int32(keep)}) //nolint:gosec // clamped
 	return n, mapErr(err)
+}
+
+// postgresVersionSyncAdvisoryLockID is a fixed session advisory lock key ("SIGILSVS") so only
+// one replica runs each version sync (same pattern as S-0013 R4 migrations).
+const postgresVersionSyncAdvisoryLockID int64 = 0x534947494c535653
+
+// TryVersionSyncLock implements store.Store with pg_try_advisory_lock held on a dedicated
+// connection until the returned release function runs. Keep that session outside
+// the pool so even a one-connection pool can serve readiness and inventory queries.
+func (s *Store) TryVersionSyncLock(ctx context.Context) (func(), bool, error) {
+	conn, err := pgx.ConnectConfig(ctx, s.pool.Config().ConnConfig)
+	if err != nil {
+		return func() {}, false, fmt.Errorf("acquire postgres connection for version sync lock: %w", err)
+	}
+	closeSession := func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = conn.Close(closeCtx)
+	}
+	var ok bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, postgresVersionSyncAdvisoryLockID).Scan(&ok); err != nil {
+		closeSession()
+		return func() {}, false, fmt.Errorf("try version sync advisory lock: %w", err)
+	}
+	if !ok {
+		closeSession()
+		return func() {}, false, nil
+	}
+	return sync.OnceFunc(func() {
+		defer closeSession()
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		// Wait for the unlock acknowledgment before another replica tries.
+		// Closing the session also releases the lock if this call fails.
+		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, postgresVersionSyncAdvisoryLockID)
+	}), true, nil
 }

@@ -10,7 +10,7 @@
    (`S-0003 R3`, `S-0012 R1`, `S-0014 R4`).
 4. [x] Wire checks into `CreateCluster`, `ImportCluster`, `UpdateCluster`, `UpgradeTalos`, and
    `UpgradeKubernetes`; drop the hardcoded literals.
-5. [ ] Phase 2 sync: releases and Image Factory data, `SyncVersions`, `GetSyncStatus`, `GetTalosRelease`,
+5. [x] Phase 2 sync: releases and Image Factory data, `SyncVersions`, `GetSyncStatus`, `GetTalosRelease`,
    advisory-lock leadership, all sync metrics, example `PrometheusRule`. Tests use `httptest` upstreams (success,
    429, malformed payload, above-ceiling release) and assert metric deltas with `prometheus/testutil`
    (`S-0008 R1`, `S-0013 R1`, `S-0013 R4`).

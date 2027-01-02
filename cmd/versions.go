@@ -109,8 +109,60 @@ func newVersionsCmd(gf *globalFlags) *cobra.Command {
 	checkCmd.Flags().StringVar(&curK8s, "current-kubernetes", "", "Cluster's current Kubernetes version (checks a Kubernetes upgrade)")
 	vCmd.AddCommand(checkCmd)
 
-	vCmd.AddCommand(newVersionsDefaultCmd(gf), newVersionsAddReleaseCmd(gf))
+	vCmd.AddCommand(newVersionsDefaultCmd(gf), newVersionsAddReleaseCmd(gf), newVersionsSyncCmd(gf))
+	vCmd.AddCommand(&cobra.Command{
+		Use:   "release <talos-version>",
+		Short: "Show a Talos release with its SDK support and Image Factory extensions/overlays",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cli, err := versionClient(gf)
+			if err != nil {
+				return err
+			}
+			resp, err := cli.GetTalosRelease(cmd.Context(), connect.NewRequest(&sigilsv1.GetTalosReleaseRequest{Version: args[0]}))
+			if err != nil {
+				return err
+			}
+			return printProto(cmd, resp.Msg)
+		},
+	})
 	return vCmd
+}
+
+func newVersionsSyncCmd(gf *globalFlags) *cobra.Command {
+	var dryRun bool
+	syncCmd := &cobra.Command{
+		Use:   "sync",
+		Short: "Sync Talos/Kubernetes releases from upstream (or the configured mirror) now",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cli, err := versionClient(gf)
+			if err != nil {
+				return err
+			}
+			resp, err := cli.SyncVersions(cmd.Context(), connect.NewRequest(&sigilsv1.SyncVersionsRequest{DryRun: dryRun}))
+			if err != nil {
+				return err
+			}
+			return printProto(cmd, resp.Msg)
+		},
+	}
+	syncCmd.Flags().BoolVar(&dryRun, "dry-run", false, "Report what would be added without writing anything")
+	syncCmd.AddCommand(&cobra.Command{
+		Use:   "status",
+		Short: "Show the last sync run per source, the schedule, and whether sync is enabled",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cli, err := versionClient(gf)
+			if err != nil {
+				return err
+			}
+			resp, err := cli.GetSyncStatus(cmd.Context(), connect.NewRequest(&sigilsv1.GetSyncStatusRequest{}))
+			if err != nil {
+				return err
+			}
+			return printProto(cmd, resp.Msg)
+		},
+	})
+	return syncCmd
 }
 
 func newVersionsDefaultCmd(gf *globalFlags) *cobra.Command {

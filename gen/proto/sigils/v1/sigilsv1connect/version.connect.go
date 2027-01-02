@@ -48,6 +48,15 @@ const (
 	// VersionServiceAddReleaseProcedure is the fully-qualified name of the VersionService's AddRelease
 	// RPC.
 	VersionServiceAddReleaseProcedure = "/sigils.v1.VersionService/AddRelease"
+	// VersionServiceSyncVersionsProcedure is the fully-qualified name of the VersionService's
+	// SyncVersions RPC.
+	VersionServiceSyncVersionsProcedure = "/sigils.v1.VersionService/SyncVersions"
+	// VersionServiceGetSyncStatusProcedure is the fully-qualified name of the VersionService's
+	// GetSyncStatus RPC.
+	VersionServiceGetSyncStatusProcedure = "/sigils.v1.VersionService/GetSyncStatus"
+	// VersionServiceGetTalosReleaseProcedure is the fully-qualified name of the VersionService's
+	// GetTalosRelease RPC.
+	VersionServiceGetTalosReleaseProcedure = "/sigils.v1.VersionService/GetTalosRelease"
 )
 
 // VersionServiceClient is a client for the sigils.v1.VersionService service.
@@ -57,6 +66,9 @@ type VersionServiceClient interface {
 	GetDefaultVersions(context.Context, *connect.Request[v1.GetDefaultVersionsRequest]) (*connect.Response[v1.GetDefaultVersionsResponse], error)
 	SetDefaultVersions(context.Context, *connect.Request[v1.SetDefaultVersionsRequest]) (*connect.Response[v1.SetDefaultVersionsResponse], error)
 	AddRelease(context.Context, *connect.Request[v1.AddReleaseRequest]) (*connect.Response[v1.AddReleaseResponse], error)
+	SyncVersions(context.Context, *connect.Request[v1.SyncVersionsRequest]) (*connect.Response[v1.SyncVersionsResponse], error)
+	GetSyncStatus(context.Context, *connect.Request[v1.GetSyncStatusRequest]) (*connect.Response[v1.GetSyncStatusResponse], error)
+	GetTalosRelease(context.Context, *connect.Request[v1.GetTalosReleaseRequest]) (*connect.Response[v1.GetTalosReleaseResponse], error)
 }
 
 // NewVersionServiceClient constructs a client for the sigils.v1.VersionService service. By default,
@@ -100,6 +112,24 @@ func NewVersionServiceClient(httpClient connect.HTTPClient, baseURL string, opts
 			connect.WithSchema(versionServiceMethods.ByName("AddRelease")),
 			connect.WithClientOptions(opts...),
 		),
+		syncVersions: connect.NewClient[v1.SyncVersionsRequest, v1.SyncVersionsResponse](
+			httpClient,
+			baseURL+VersionServiceSyncVersionsProcedure,
+			connect.WithSchema(versionServiceMethods.ByName("SyncVersions")),
+			connect.WithClientOptions(opts...),
+		),
+		getSyncStatus: connect.NewClient[v1.GetSyncStatusRequest, v1.GetSyncStatusResponse](
+			httpClient,
+			baseURL+VersionServiceGetSyncStatusProcedure,
+			connect.WithSchema(versionServiceMethods.ByName("GetSyncStatus")),
+			connect.WithClientOptions(opts...),
+		),
+		getTalosRelease: connect.NewClient[v1.GetTalosReleaseRequest, v1.GetTalosReleaseResponse](
+			httpClient,
+			baseURL+VersionServiceGetTalosReleaseProcedure,
+			connect.WithSchema(versionServiceMethods.ByName("GetTalosRelease")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -110,6 +140,9 @@ type versionServiceClient struct {
 	getDefaultVersions *connect.Client[v1.GetDefaultVersionsRequest, v1.GetDefaultVersionsResponse]
 	setDefaultVersions *connect.Client[v1.SetDefaultVersionsRequest, v1.SetDefaultVersionsResponse]
 	addRelease         *connect.Client[v1.AddReleaseRequest, v1.AddReleaseResponse]
+	syncVersions       *connect.Client[v1.SyncVersionsRequest, v1.SyncVersionsResponse]
+	getSyncStatus      *connect.Client[v1.GetSyncStatusRequest, v1.GetSyncStatusResponse]
+	getTalosRelease    *connect.Client[v1.GetTalosReleaseRequest, v1.GetTalosReleaseResponse]
 }
 
 // ListVersions calls sigils.v1.VersionService.ListVersions.
@@ -137,6 +170,21 @@ func (c *versionServiceClient) AddRelease(ctx context.Context, req *connect.Requ
 	return c.addRelease.CallUnary(ctx, req)
 }
 
+// SyncVersions calls sigils.v1.VersionService.SyncVersions.
+func (c *versionServiceClient) SyncVersions(ctx context.Context, req *connect.Request[v1.SyncVersionsRequest]) (*connect.Response[v1.SyncVersionsResponse], error) {
+	return c.syncVersions.CallUnary(ctx, req)
+}
+
+// GetSyncStatus calls sigils.v1.VersionService.GetSyncStatus.
+func (c *versionServiceClient) GetSyncStatus(ctx context.Context, req *connect.Request[v1.GetSyncStatusRequest]) (*connect.Response[v1.GetSyncStatusResponse], error) {
+	return c.getSyncStatus.CallUnary(ctx, req)
+}
+
+// GetTalosRelease calls sigils.v1.VersionService.GetTalosRelease.
+func (c *versionServiceClient) GetTalosRelease(ctx context.Context, req *connect.Request[v1.GetTalosReleaseRequest]) (*connect.Response[v1.GetTalosReleaseResponse], error) {
+	return c.getTalosRelease.CallUnary(ctx, req)
+}
+
 // VersionServiceHandler is an implementation of the sigils.v1.VersionService service.
 type VersionServiceHandler interface {
 	ListVersions(context.Context, *connect.Request[v1.ListVersionsRequest]) (*connect.Response[v1.ListVersionsResponse], error)
@@ -144,6 +192,9 @@ type VersionServiceHandler interface {
 	GetDefaultVersions(context.Context, *connect.Request[v1.GetDefaultVersionsRequest]) (*connect.Response[v1.GetDefaultVersionsResponse], error)
 	SetDefaultVersions(context.Context, *connect.Request[v1.SetDefaultVersionsRequest]) (*connect.Response[v1.SetDefaultVersionsResponse], error)
 	AddRelease(context.Context, *connect.Request[v1.AddReleaseRequest]) (*connect.Response[v1.AddReleaseResponse], error)
+	SyncVersions(context.Context, *connect.Request[v1.SyncVersionsRequest]) (*connect.Response[v1.SyncVersionsResponse], error)
+	GetSyncStatus(context.Context, *connect.Request[v1.GetSyncStatusRequest]) (*connect.Response[v1.GetSyncStatusResponse], error)
+	GetTalosRelease(context.Context, *connect.Request[v1.GetTalosReleaseRequest]) (*connect.Response[v1.GetTalosReleaseResponse], error)
 }
 
 // NewVersionServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -183,6 +234,24 @@ func NewVersionServiceHandler(svc VersionServiceHandler, opts ...connect.Handler
 		connect.WithSchema(versionServiceMethods.ByName("AddRelease")),
 		connect.WithHandlerOptions(opts...),
 	)
+	versionServiceSyncVersionsHandler := connect.NewUnaryHandler(
+		VersionServiceSyncVersionsProcedure,
+		svc.SyncVersions,
+		connect.WithSchema(versionServiceMethods.ByName("SyncVersions")),
+		connect.WithHandlerOptions(opts...),
+	)
+	versionServiceGetSyncStatusHandler := connect.NewUnaryHandler(
+		VersionServiceGetSyncStatusProcedure,
+		svc.GetSyncStatus,
+		connect.WithSchema(versionServiceMethods.ByName("GetSyncStatus")),
+		connect.WithHandlerOptions(opts...),
+	)
+	versionServiceGetTalosReleaseHandler := connect.NewUnaryHandler(
+		VersionServiceGetTalosReleaseProcedure,
+		svc.GetTalosRelease,
+		connect.WithSchema(versionServiceMethods.ByName("GetTalosRelease")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/sigils.v1.VersionService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case VersionServiceListVersionsProcedure:
@@ -195,6 +264,12 @@ func NewVersionServiceHandler(svc VersionServiceHandler, opts ...connect.Handler
 			versionServiceSetDefaultVersionsHandler.ServeHTTP(w, r)
 		case VersionServiceAddReleaseProcedure:
 			versionServiceAddReleaseHandler.ServeHTTP(w, r)
+		case VersionServiceSyncVersionsProcedure:
+			versionServiceSyncVersionsHandler.ServeHTTP(w, r)
+		case VersionServiceGetSyncStatusProcedure:
+			versionServiceGetSyncStatusHandler.ServeHTTP(w, r)
+		case VersionServiceGetTalosReleaseProcedure:
+			versionServiceGetTalosReleaseHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -222,4 +297,16 @@ func (UnimplementedVersionServiceHandler) SetDefaultVersions(context.Context, *c
 
 func (UnimplementedVersionServiceHandler) AddRelease(context.Context, *connect.Request[v1.AddReleaseRequest]) (*connect.Response[v1.AddReleaseResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.VersionService.AddRelease is not implemented"))
+}
+
+func (UnimplementedVersionServiceHandler) SyncVersions(context.Context, *connect.Request[v1.SyncVersionsRequest]) (*connect.Response[v1.SyncVersionsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.VersionService.SyncVersions is not implemented"))
+}
+
+func (UnimplementedVersionServiceHandler) GetSyncStatus(context.Context, *connect.Request[v1.GetSyncStatusRequest]) (*connect.Response[v1.GetSyncStatusResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.VersionService.GetSyncStatus is not implemented"))
+}
+
+func (UnimplementedVersionServiceHandler) GetTalosRelease(context.Context, *connect.Request[v1.GetTalosReleaseRequest]) (*connect.Response[v1.GetTalosReleaseResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.VersionService.GetTalosRelease is not implemented"))
 }

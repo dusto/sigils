@@ -131,4 +131,8 @@ type Store interface {
 	ListLatestVersionSyncRuns(ctx context.Context, result string) ([]*VersionSyncRun, error)
 	// PruneVersionSyncRuns keeps only the newest keep runs for source.
 	PruneVersionSyncRuns(ctx context.Context, source string, keep int) (int64, error)
+	// TryVersionSyncLock takes the cluster-wide version sync lock without waiting (a PostgreSQL
+	// advisory lock, or an in-process lock for SQLite). When acquired is true the caller must
+	// call release exactly once; release is always non-nil.
+	TryVersionSyncLock(ctx context.Context) (release func(), acquired bool, err error)
 }

@@ -58,6 +58,8 @@ type Dependencies struct {
 	// VersionCatalog answers release-inventory and default-version questions; support checks
 	// always come from the compiled Talos SDK (S-0014 R1). Built without metrics when nil.
 	VersionCatalog *catalog.Catalog
+	// VersionSyncer runs upstream release sync for SyncVersions / GetSyncStatus (optional).
+	VersionSyncer *catalog.Syncer
 }
 
 // NewServices constructs the control-plane ConnectRPC handlers.
@@ -97,7 +99,7 @@ func NewServices(deps Dependencies) *Services {
 		Config:     cfgHandler,
 		State:      stateHandler,
 		Operations: opsHandler,
-		Version:    NewVersionHandler(deps.VersionCatalog),
+		Version:    NewVersionHandler(deps.VersionCatalog, deps.VersionSyncer),
 		Auth:       deps.AuthHandler,
 		Credential: deps.CredHandler,
 	}

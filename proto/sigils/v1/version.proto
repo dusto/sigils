@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package sigils.v1;
 
+import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "sigils/v1/options.proto";
 
@@ -147,6 +148,74 @@ message AddReleaseResponse {
   KubernetesRelease kubernetes_release = 3;
 }
 
+message SyncVersionsRequest {
+  // Fetch and report what would be added without writing anything.
+  bool dry_run = 1;
+}
+
+// VersionSyncRun is one attempt to sync releases from one upstream source.
+message VersionSyncRun {
+  // "image_factory", "github", "kubelet_registry", "dl_k8s_io", or "mirror".
+  string source = 1;
+  // "schedule" or "manual".
+  string trigger = 2;
+  google.protobuf.Timestamp started_at = 3;
+  google.protobuf.Timestamp finished_at = 4;
+  // "success", "partial", or "failed".
+  string result = 5;
+  string error = 6;
+  int32 added_count = 7;
+  int32 above_ceiling_count = 8;
+  // Newly added versions (on a dry run: versions that would be added).
+  repeated string discovered = 9;
+}
+
+message SyncVersionsResponse {
+  // True when another replica holds the sync lock.
+  bool skipped = 1;
+  string skipped_reason = 2;
+  bool dry_run = 3;
+  repeated VersionSyncRun runs = 4;
+  VersionDefaults defaults = 5;
+  bool default_changed = 6;
+}
+
+message GetSyncStatusRequest {}
+
+message SourceSyncStatus {
+  string source = 1;
+  VersionSyncRun last_run = 2;
+  google.protobuf.Timestamp last_success_at = 3;
+}
+
+message GetSyncStatusResponse {
+  // Whether scheduled syncs run (versions.sync_interval > 0).
+  bool enabled = 1;
+  google.protobuf.Duration interval = 2;
+  // Next scheduled run on the replica that served this request.
+  google.protobuf.Timestamp next_run_at = 3;
+  repeated SourceSyncStatus sources = 4;
+  string mirror_url = 5;
+}
+
+// ReleaseArtifact is an Image Factory system extension or overlay available for a Talos release.
+message ReleaseArtifact {
+  string name = 1;
+  string ref = 2;
+  string digest = 3;
+  string description = 4;
+}
+
+message GetTalosReleaseRequest {
+  string version = 1;
+}
+
+message GetTalosReleaseResponse {
+  TalosRelease release = 1;
+  repeated ReleaseArtifact extensions = 2;
+  repeated ReleaseArtifact overlays = 3;
+}
+
 service VersionService {
   rpc ListVersions(ListVersionsRequest) returns (ListVersionsResponse) {
     option (sigils.v1.rpc_auth) = {
@@ -186,6 +255,30 @@ service VersionService {
       read_only: false
       audit_policy: AUDIT_POLICY_ALWAYS
       resource_type: "version_release"
+    };
+  }
+  rpc SyncVersions(SyncVersionsRequest) returns (SyncVersionsResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "version_sync"
+    };
+  }
+  rpc GetSyncStatus(GetSyncStatusRequest) returns (GetSyncStatusResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "version_sync"
+    };
+  }
+  rpc GetTalosRelease(GetTalosReleaseRequest) returns (GetTalosReleaseResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allow_any_authenticated: true
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "version"
     };
   }
 }
