@@ -19,9 +19,9 @@ Kubernetes range for that Talos minor. Persisted data SHALL NOT change the resul
 The system SHALL keep a release inventory of Talos and Kubernetes patch releases (`source` = `seed`, `sync`, or
 `manual`), seeded at startup with the SDK's Talos version, the SDK's default Kubernetes version, and every existing
 cluster's versions, and a global default that either follows the newest supported pair (`latest`) or is pinned by
-an administrator (`pinned`). A pinned default SHALL be re-checked against the SDK on every use and fail loudly when
-no longer supported. When the inventory holds a synced release in a minor, a requested version in that minor that
-is not in the inventory SHALL be rejected with `CodeFailedPrecondition`.
+an administrator (`pinned`). When the inventory holds a synced release in a minor, a requested version in that
+minor that is not in the inventory SHALL be rejected with `CodeFailedPrecondition`. A pinned default SHALL be
+re-checked against the SDK and the inventory on every use and fail loudly when it no longer passes.
 (Constrained by: `S-0001 R1`, `S-0001 R2`, `S-0014 R1`, `S-0014 R4`)
 
 #### Scenario: Latest default follows new releases

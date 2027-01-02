@@ -16,6 +16,8 @@ import (
 	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
+	"github.com/dusto/sigils/internal/versions"
+	"github.com/dusto/sigils/internal/versions/catalog"
 )
 
 // Services groups all ConnectRPC control-plane service handlers.
@@ -30,6 +32,7 @@ type Services struct {
 	Config     *ConfigHandler
 	State      *StateHandler
 	Operations *OperationsHandler
+	Version    *VersionHandler
 
 	// Optional handlers registered when wired (Phase 3 Auth & Credentials).
 	Auth       sigilsv1connect.AuthServiceHandler
@@ -52,6 +55,9 @@ type Dependencies struct {
 	OpAccess         OpAccessFunc
 	AuthHandler      sigilsv1connect.AuthServiceHandler
 	CredHandler      sigilsv1connect.CredentialServiceHandler
+	// VersionCatalog answers release-inventory and default-version questions; support checks
+	// always come from the compiled Talos SDK (S-0014 R1). Built without metrics when nil.
+	VersionCatalog *catalog.Catalog
 }
 
 // NewServices constructs the control-plane ConnectRPC handlers.
@@ -61,6 +67,9 @@ func NewServices(deps Dependencies) *Services {
 	}
 	if deps.StateManager == nil {
 		deps.StateManager = state.NewManager(deps.Store, deps.KeyManager, nil)
+	}
+	if deps.VersionCatalog == nil {
+		deps.VersionCatalog = catalog.New(deps.Store, versions.NewChecker(nil), nil)
 	}
 	if deps.EnricherRouter == nil {
 		deps.EnricherRouter = inventory.NewEnricherRouter(deps.Store, deps.CELEngine)
@@ -83,6 +92,7 @@ func NewServices(deps Dependencies) *Services {
 		Config:     cfgHandler,
 		State:      NewStateHandler(deps.StateManager, deps.KeyManager),
 		Operations: opsHandler,
+		Version:    NewVersionHandler(deps.VersionCatalog),
 		Auth:       deps.AuthHandler,
 		Credential: deps.CredHandler,
 	}
@@ -149,6 +159,7 @@ func NewMuxWithOptions(svcs *Services, muxOpts MuxOptions, opts ...connect.Handl
 		sigilsv1connect.ConfigServiceName,
 		sigilsv1connect.StateServiceName,
 		sigilsv1connect.OperationsServiceName,
+		sigilsv1connect.VersionServiceName,
 	}
 
 	mux.Handle(sigilsv1connect.NewTopologyServiceHandler(svcs.Topology, opts...))
@@ -161,6 +172,7 @@ func NewMuxWithOptions(svcs *Services, muxOpts MuxOptions, opts ...connect.Handl
 	mux.Handle(sigilsv1connect.NewConfigServiceHandler(svcs.Config, opts...))
 	mux.Handle(sigilsv1connect.NewStateServiceHandler(svcs.State, opts...))
 	mux.Handle(sigilsv1connect.NewOperationsServiceHandler(svcs.Operations, opts...))
+	mux.Handle(sigilsv1connect.NewVersionServiceHandler(svcs.Version, opts...))
 
 	if svcs.Auth != nil {
 		mux.Handle(sigilsv1connect.NewAuthServiceHandler(svcs.Auth, opts...))

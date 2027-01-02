@@ -10,6 +10,7 @@ import (
 
 	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
 	"github.com/dusto/sigils/internal/store"
+	"github.com/dusto/sigils/internal/versions"
 )
 
 func toConnectErr(err error) error {
@@ -18,6 +19,9 @@ func toConnectErr(err error) error {
 	}
 	if _, ok := errors.AsType[*connect.Error](err); ok {
 		return err
+	}
+	if ce, ok := errors.AsType[*versions.CheckError](err); ok {
+		return connect.NewError(ce.Code(), err)
 	}
 	switch {
 	case errors.Is(err, store.ErrNotFound):

@@ -38,6 +38,7 @@ func NewRoot(logger *slog.Logger, registry *prometheus.Registry) *cobra.Command 
 		newKubeconfigCmd(gf),
 		newExecCredentialCmd(gf),
 		newAuthCmd(gf),
+		newVersionsCmd(gf),
 	)
 	return root
 }

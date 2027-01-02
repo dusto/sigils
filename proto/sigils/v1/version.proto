@@ -1,0 +1,191 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+import "google/protobuf/timestamp.proto";
+import "sigils/v1/options.proto";
+
+// ReleaseKind identifies a Talos or Kubernetes release in the version inventory (S-0014).
+enum ReleaseKind {
+  RELEASE_KIND_UNSPECIFIED = 0;
+  RELEASE_KIND_TALOS = 1;
+  RELEASE_KIND_KUBERNETES = 2;
+}
+
+// VersionDefaultMode selects how the global default version pair is chosen.
+enum VersionDefaultMode {
+  VERSION_DEFAULT_MODE_UNSPECIFIED = 0;
+  // Follow the newest Talos release at or below the SDK ceiling and the newest Kubernetes
+  // release supported with it.
+  VERSION_DEFAULT_MODE_LATEST = 1;
+  // Use an administrator-pinned pair, re-checked against the SDK on every use (S-0014 R4).
+  VERSION_DEFAULT_MODE_PINNED = 2;
+}
+
+// KubernetesRange is the inclusive range of Kubernetes minors the compiled Talos SDK supports
+// with one Talos minor (e.g. "v1.32" to "v1.37").
+message KubernetesRange {
+  string min_minor = 1;
+  string max_minor = 2;
+}
+
+message TalosRelease {
+  string version = 1;
+  string minor = 2;
+  // "seed", "sync", or "manual".
+  string source = 3;
+  google.protobuf.Timestamp released_at = 4;
+  google.protobuf.Timestamp discovered_at = 5;
+  // True when the compiled SDK supports this Talos minor.
+  bool supported = 6;
+  // True when the release is newer than the SDK ceiling and needs a newer Sigils release (S-0014 R3).
+  bool needs_sigils_upgrade = 7;
+  // Kubernetes minors supported with this release's Talos minor (unset when unsupported).
+  KubernetesRange kubernetes_range = 8;
+}
+
+message KubernetesRelease {
+  string version = 1;
+  string minor = 2;
+  string source = 3;
+  google.protobuf.Timestamp released_at = 4;
+  google.protobuf.Timestamp discovered_at = 5;
+  // Talos minors (e.g. "v1.14") whose SDK range includes this Kubernetes minor.
+  repeated string supported_talos_minors = 6;
+}
+
+message VersionSdkInfo {
+  // Talos machinery SDK version this build was compiled with.
+  string sdk_version = 1;
+  // Newest Talos minor this build supports (e.g. "v1.14").
+  string talos_ceiling = 2;
+  repeated string supported_talos_minors = 3;
+}
+
+message VersionDefaults {
+  VersionDefaultMode mode = 1;
+  // Stored pair when mode is PINNED.
+  string pinned_talos_version = 2;
+  string pinned_kubernetes_version = 3;
+  // Pair new clusters get when they omit versions (empty when not resolvable).
+  string talos_version = 4;
+  string kubernetes_version = 5;
+  // False when the default cannot be used (e.g. a stale pin after an SDK bump).
+  bool valid = 6;
+  string error = 7;
+  string error_reason = 8;
+  string updated_by = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message ListVersionsRequest {}
+
+message ListVersionsResponse {
+  repeated TalosRelease talos_releases = 1;
+  repeated KubernetesRelease kubernetes_releases = 2;
+  VersionSdkInfo sdk = 3;
+  VersionDefaults defaults = 4;
+  // Known Talos releases above the SDK ceiling ("available, needs Sigils upgrade").
+  repeated string needs_sigils_upgrade = 5;
+}
+
+// CheckVersionsRequest dry-runs the same checks CreateCluster and the upgrade RPCs perform.
+// talos_version + kubernetes_version checks the pair; adding current_talos_version checks a Talos
+// upgrade and adding current_kubernetes_version checks a Kubernetes upgrade.
+message CheckVersionsRequest {
+  string talos_version = 1;
+  string kubernetes_version = 2;
+  string current_talos_version = 3;
+  string current_kubernetes_version = 4;
+}
+
+message VersionCheckResult {
+  // "pair", "talos_upgrade", or "k8s_upgrade".
+  string check = 1;
+  bool ok = 2;
+  // Rejection reason (e.g. "k8s_out_of_range", "minor_skip", "upgrade_other_first").
+  string reason = 3;
+  string message = 4;
+  string talos_version = 5;
+  string kubernetes_version = 6;
+}
+
+message CheckVersionsResponse {
+  bool ok = 1;
+  repeated VersionCheckResult results = 2;
+}
+
+message GetDefaultVersionsRequest {}
+
+message GetDefaultVersionsResponse {
+  VersionDefaults defaults = 1;
+}
+
+message SetDefaultVersionsRequest {
+  VersionDefaultMode mode = 1;
+  // Required when mode is PINNED.
+  string talos_version = 2;
+  string kubernetes_version = 3;
+}
+
+message SetDefaultVersionsResponse {
+  VersionDefaults defaults = 1;
+}
+
+// AddReleaseRequest records a release manually (e.g. air-gapped installs). It cannot make an
+// SDK-unsupported release usable (S-0014 R1).
+message AddReleaseRequest {
+  ReleaseKind kind = 1;
+  string version = 2;
+  google.protobuf.Timestamp released_at = 3;
+}
+
+message AddReleaseResponse {
+  // False when the release was already known.
+  bool added = 1;
+  TalosRelease talos_release = 2;
+  KubernetesRelease kubernetes_release = 3;
+}
+
+service VersionService {
+  rpc ListVersions(ListVersionsRequest) returns (ListVersionsResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allow_any_authenticated: true
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "version"
+    };
+  }
+  rpc CheckVersions(CheckVersionsRequest) returns (CheckVersionsResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allow_any_authenticated: true
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "version"
+    };
+  }
+  rpc GetDefaultVersions(GetDefaultVersionsRequest) returns (GetDefaultVersionsResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allow_any_authenticated: true
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "version_defaults"
+    };
+  }
+  rpc SetDefaultVersions(SetDefaultVersionsRequest) returns (SetDefaultVersionsResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "version_defaults"
+    };
+  }
+  rpc AddRelease(AddReleaseRequest) returns (AddReleaseResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "version_release"
+    };
+  }
+}
