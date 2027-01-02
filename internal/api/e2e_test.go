@@ -252,7 +252,7 @@ func TestPhase5EndToEndChainedEnrichmentCELStage2AndFailureDomainUpgrade(t *test
 		t.Fatalf("expected standard worker to use base schematic on v1.14.9, got %q", recorder.upgradeImgs["10.0.2.1"])
 	}
 
-	// 5. Orchestrated Kubernetes upgrade updates cluster.kubernetes_version.
+	// 5. Orchestrated Kubernetes upgrade records observed versions; desired stays IaC-owned (S-0015 R1).
 	if _, err := opsCli.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{
 		ClusterId:        clusterID,
 		TargetK8SVersion: "v1.33.1",
@@ -260,8 +260,8 @@ func TestPhase5EndToEndChainedEnrichmentCELStage2AndFailureDomainUpgrade(t *test
 		t.Fatalf("UpgradeKubernetes: %v", err)
 	}
 	gotC, _ := clusterCli.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: clusterID}))
-	if gotC.Msg.GetCluster().GetKubernetesVersion() != "v1.33.1" || gotC.Msg.GetCluster().GetTalosVersion() != "v1.14.9" {
-		t.Fatalf("expected upgraded cluster versions v1.14.9 / v1.33.1, got %s / %s",
+	if gotC.Msg.GetCluster().GetKubernetesVersion() != "v1.33.0" || gotC.Msg.GetCluster().GetTalosVersion() != "v1.14.0" {
+		t.Fatalf("expected desired cluster versions v1.14.0 / v1.33.0 untouched, got %s / %s",
 			gotC.Msg.GetCluster().GetTalosVersion(), gotC.Msg.GetCluster().GetKubernetesVersion())
 	}
 }

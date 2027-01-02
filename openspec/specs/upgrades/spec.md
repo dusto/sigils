@@ -37,25 +37,25 @@ parallel; after a failure no further worker starts.
 ### Requirement: Orchestrated Kubernetes upgrades
 The system SHALL expose `OperationsService.UpgradeKubernetes` to execute the Talos
 `upgrade-k8s` workflow (preflight → control-plane manifests → kubelet rollout →
-cluster addons) and atomically update `cluster.kubernetes_version` upon verified
-completion across both callback (`ReportOperationProgress`) and executor-polling
-(`GetOperation`) finalization paths.
+cluster addons) and, upon verified completion, record `observed_k8s_version` on every
+machine the operation covered, across both callback (`ReportOperationProgress`) and
+executor-polling (`GetOperation`) finalization paths. Finished upgrades SHALL NOT write the
+cluster's desired `kubernetes_version` or `talos_version`.
+(Constrained by: `S-0015 R1`)
 
 #### Scenario: Successful Kubernetes upgrade
 - **WHEN** `UpgradeKubernetes` runs for a healthy cluster targeting a supported Kubernetes version
-- **THEN** preflight, control-plane, kubelet, and addon stages complete in order and `cluster.kubernetes_version` is updated transactionally regardless of whether completion is observed via callback or executor status polling
+- **THEN** preflight, control-plane, kubelet, and addon stages complete in order and every covered machine's `observed_k8s_version` is recorded transactionally regardless of whether completion is observed via callback or executor status polling, while `cluster.kubernetes_version` keeps the value last applied through the API
 
 ### Requirement: Upgrade path validation
 The system SHALL validate `UpgradeTalos` and `UpgradeKubernetes` targets before planning or dispatching any
 operation: the target SHALL be at most one minor away from the cluster's current version (no Kubernetes
 downgrade across minors), SHALL satisfy the SDK's upgrade path, and SHALL remain compatible with the cluster's
-other component version, with errors telling the caller which component to upgrade first. Whichever path records
-a finished upgrade (API finalization or the local executor) SHALL re-check the resulting pair against the cluster's
-current version of the other component and write the new version only if neither version changed since that
-check; it SHALL NOT persist a pair the SDK rejects. A rejected pair SHALL fail the operation with the SDK
-rejection and record `version_rejected` in its progress, whichever executor ran it, and active
-`WatchOperation` streams SHALL end with that `FAILED` status rather than the executor's reported step status.
-(Constrained by: `S-0014 R1`, `S-0014 R2`, `S-0014 R3`)
+other component version, with errors telling the caller which component to upgrade first. Finished upgrades
+SHALL record observed versions only: a finished Talos upgrade records each machine's `observed_talos_version`
+from its own report, and no path (API finalization or the local executor) SHALL write the cluster's desired
+versions or re-check the pair at finalization, whichever executor ran the operation.
+(Constrained by: `S-0014 R1`, `S-0014 R2`, `S-0014 R3`, `S-0015 R1`)
 
 #### Scenario: Minor skip rejected
 - **WHEN** `UpgradeTalos` targets `v1.14.9` on a cluster running Talos `v1.12.4`
@@ -77,14 +77,6 @@ rejection and record `version_rejected` in its progress, whichever executor ran 
 - **WHEN** `UpgradeTalos` targets `v1.14.9` on a cluster running Talos `v1.14.2` with a supported Kubernetes version
 - **THEN** the check passes and the upgrade is planned
 
-#### Scenario: The other component moved during the upgrade
-- **WHEN** an `UpgradeKubernetes` operation to `v1.37.1` finishes on every node after the cluster's Talos version changed to `v1.13.5` (supports Kubernetes up to `v1.36`)
-- **THEN** `cluster.kubernetes_version` keeps its previous value and the operation is `FAILED` with the SDK rejection and `version_rejected` in its progress, for both the local and a remote executor
-
-#### Scenario: Last machine report completes a rejected local upgrade
-- **WHEN** the local executor reports the last machine of an `UpgradeTalos` operation to `v1.13.5` as succeeded after the cluster's Kubernetes version changed to `v1.37.1`
-- **THEN** `GetOperation`, the stored operation, and the terminal event of an active `WatchOperation` stream all show `FAILED`, and `cluster.talos_version` keeps its previous value
-
-#### Scenario: Local Kubernetes upgrade rejected after a Talos downgrade
-- **WHEN** a Talos downgrade to `v1.13.5` completes while a local `UpgradeKubernetes` operation to `v1.37.1` runs
-- **THEN** the Kubernetes operation is `FAILED` with `version_rejected` in its progress, and `cluster.kubernetes_version` keeps its previous value
+#### Scenario: Finished upgrades leave desired versions alone
+- **WHEN** a local or remote `UpgradeTalos` to `v1.14.1` or `UpgradeKubernetes` to `v1.37.1` succeeds on every machine
+- **THEN** the operation is `SUCCEEDED`, the machines report the new observed version, and `cluster.talos_version` / `kubernetes_version` keep the values last applied through the API

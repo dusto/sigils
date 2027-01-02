@@ -532,24 +532,6 @@ func (s *Store) UpdateCluster(ctx context.Context, c *store.Cluster) error {
 	return mapRowsErr(rows, err)
 }
 
-// CompareAndSwapClusterVersions implements store.Store.
-func (s *Store) CompareAndSwapClusterVersions(ctx context.Context, clusterID string, expected, next store.ClusterVersions) (bool, error) {
-	const query = `UPDATE clusters SET talos_version = $1, kubernetes_version = $2, revision = revision + 1, updated_at = $3
-WHERE id = $4 AND talos_version = $5 AND kubernetes_version = $6`
-	args := []any{next.Talos, next.Kubernetes, toPGTimestamp(time.Now().UTC()), clusterID, expected.Talos, expected.Kubernetes}
-	var tag pgconn.CommandTag
-	var err error
-	if s.tx != nil {
-		tag, err = s.tx.Exec(ctx, query, args...)
-	} else {
-		tag, err = s.pool.Exec(ctx, query, args...)
-	}
-	if err != nil {
-		return false, mapErr(err)
-	}
-	return tag.RowsAffected() > 0, nil
-}
-
 // DeleteCluster implements store.Store.
 func (s *Store) DeleteCluster(ctx context.Context, id string) error {
 	rows, err := s.q.DeleteCluster(ctx, id)
