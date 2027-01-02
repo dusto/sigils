@@ -32,11 +32,14 @@ import (
 	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
+	"github.com/dusto/sigils/internal/versions"
+	"github.com/dusto/sigils/internal/versions/catalog"
 )
 
 // SigilsOptions configures a live in-process Sigils control plane.
 type SigilsOptions struct {
-	Store       string // "sqlite" | "postgres"
+	VersionSync *catalog.SyncConfig // Optional local version mirror for manual sync tests.
+	Store       string              // "sqlite" | "postgres"
 	PostgresDSN string
 	// Enrichers is the ordered built-in enricher chain (S-0008 R2).
 	Enrichers []inventory.Enricher
@@ -50,6 +53,7 @@ type SigilsOptions struct {
 // local.Executor backed by the live TalosNodeClient) plus generated ConnectRPC clients.
 type Sigils struct {
 	URL        string
+	Registry   *prometheus.Registry
 	Token      string
 	Store      store.Store
 	KeyManager sigilscrypto.KeyManager
@@ -59,6 +63,7 @@ type Sigils struct {
 	// tests drive deterministic sweeps via ReconcileAllOnce / ReconcileMachineOnce.
 	Reconciler *local.ReconcileController
 
+	Versions    sigilsv1connect.VersionServiceClient
 	Clusters    sigilsv1connect.ClusterServiceClient
 	Machines    sigilsv1connect.MachineServiceClient
 	Patches     sigilsv1connect.PatchServiceClient
@@ -89,7 +94,7 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 			cancel()
 			t.Fatalf("postgres.Open: %v", pErr)
 		}
-		if _, tErr := pg.Pool().Exec(ctx, `TRUNCATE TABLE audit_events, operations, cluster_access_policies, service_tokens, patch_bindings, patches, schematic_rules, label_rules, machine_topology_links, machine_identifiers, machines, machine_pools, clusters, topology_nodes CASCADE`); tErr != nil {
+		if _, tErr := pg.Pool().Exec(ctx, `TRUNCATE TABLE version_sync_runs, version_defaults, talos_release_artifacts, talos_releases, kubernetes_releases, audit_events, operations, cluster_access_policies, service_tokens, patch_bindings, patches, schematic_rules, label_rules, machine_topology_links, machine_identifiers, machines, machine_pools, clusters, topology_nodes CASCADE`); tErr != nil {
 			_ = pg.Close()
 			cancel()
 			t.Fatalf("truncate postgres integration tables: %v", tErr)
@@ -118,6 +123,23 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 	}
 	logger := slog.New(slog.NewTextHandler(testLogWriter{t}, &slog.HandlerOptions{Level: slog.LevelWarn}))
 
+	registry := prometheus.NewRegistry()
+	seeded, err := catalog.Seed(ctx, st, logger)
+	if err != nil {
+		cancel()
+		t.Fatalf("seed version inventory: %v", err)
+	}
+	metrics := catalog.NewMetrics(registry)
+	releases := catalog.New(st, versions.NewChecker(versions.NewMetrics(registry)), metrics)
+	if _, err := releases.NoteSeed(ctx, seeded); err != nil {
+		cancel()
+		t.Fatalf("resolve default versions: %v", err)
+	}
+	audit := auth.NewAuditLogger(st, logger)
+	var syncer *catalog.Syncer
+	if opts.VersionSync != nil {
+		syncer = catalog.NewSyncer(releases, *opts.VersionSync, metrics, logger, audit.Record)
+	}
 	talosEng := talos.NewEngine(st, km)
 	authz, err := auth.NewAuthorizer(st, nil)
 	if err != nil {
@@ -127,6 +149,8 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 	router := inventory.NewEnricherRouter(st, celEng, opts.Enrichers...)
 	stateMgr := state.NewManager(st, km, nil)
 	svcs := api.NewServices(api.Dependencies{
+		VersionCatalog: releases,
+		VersionSyncer:  syncer,
 		Store:          st,
 		KeyManager:     km,
 		CELEngine:      celEng,
@@ -175,7 +199,7 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 		cancel()
 		t.Fatalf("auth.NewChain: %v", err)
 	}
-	interceptor, err := auth.NewConnectInterceptor(chain, authz, auth.NewAuditLogger(st, logger))
+	interceptor, err := auth.NewConnectInterceptor(chain, authz, audit)
 	if err != nil {
 		cancel()
 		t.Fatalf("auth.NewConnectInterceptor: %v", err)
@@ -190,7 +214,7 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 		HandlerOpts:      []connect.HandlerOption{connect.WithInterceptors(interceptor)},
 		BootHTTP:         opts.BootHTTP,
 		Logger:           logger,
-		Registry:         prometheus.NewRegistry(),
+		Registry:         registry,
 	}, st, svcs, talosEng)
 	if err != nil {
 		cancel()
@@ -211,6 +235,7 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 	})
 
 	s := &Sigils{
+		Registry:   registry,
 		URL:        "http://" + addr,
 		Token:      rawToken,
 		Store:      st,
@@ -221,6 +246,7 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 	}
 	httpClient := newH2CClient()
 	clientOpts := []connect.ClientOption{connect.WithInterceptors(bearerInterceptor(rawToken))}
+	s.Versions = sigilsv1connect.NewVersionServiceClient(httpClient, s.URL, clientOpts...)
 	s.Clusters = sigilsv1connect.NewClusterServiceClient(httpClient, s.URL, clientOpts...)
 	s.Machines = sigilsv1connect.NewMachineServiceClient(httpClient, s.URL, clientOpts...)
 	s.Patches = sigilsv1connect.NewPatchServiceClient(httpClient, s.URL, clientOpts...)
