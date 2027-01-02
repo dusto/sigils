@@ -3,8 +3,8 @@
 One PR per slice, stacked in order. Each slice ships the metrics for the code it adds and folds its spec deltas into
 `openspec/specs/` (`S-0010 R4`).
 
-1. [ ] ADR `S-0015` plus the regenerated index, and this OpenSpec change.
-2. [ ] Executor fix: `runUpgradeTalos` upgrades exactly `req.machine_ids` (control plane serially first) and honors
+1. [x] ADR `S-0015` plus the regenerated index, and this OpenSpec change.
+2. [x] Executor fix: `runUpgradeTalos` upgrades exactly `req.machine_ids` (control plane serially first) and honors
    `max_concurrency_per_domain` inside each failure-domain wave. Adds `sigils_rollout_machine_upgrade_duration_seconds`
    and `sigils_rollout_machine_attempts_total`.
 3. [ ] Schema `0005_rollouts` on both backends (`S-0001 R1`, `S-0001 R2`): `machine_status`, `cluster_status`,

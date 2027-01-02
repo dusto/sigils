@@ -28,6 +28,7 @@ import (
 	"github.com/dusto/sigils/internal/reconcile/local"
 	"github.com/dusto/sigils/internal/repository/postgres"
 	"github.com/dusto/sigils/internal/repository/sqlite"
+	"github.com/dusto/sigils/internal/rollout"
 	"github.com/dusto/sigils/internal/server"
 	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
@@ -519,6 +520,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			versionChecker := versions.NewChecker(versions.NewMetrics(registry))
 			catalogMetrics := catalog.NewMetrics(registry)
 			versionCatalog := catalog.New(st, versionChecker, catalogMetrics)
+			rolloutMetrics := rollout.NewMetrics(registry)
 			if _, err := versionCatalog.NoteSeed(ctx, seedRes); err != nil {
 				return fmt.Errorf("resolve default versions: %w", err)
 			}
@@ -641,6 +643,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 					}))
 					return err
 				})
+				localExec.SetMetrics(rolloutMetrics)
 				svcs.Operations.ConfigureExecutor(localExec, false, execIssuer, execSubject)
 				if err := localExec.RecoverOrphanedOperations(ctx); err != nil {
 					logger.Warn("failed to recover orphaned local operations on startup", "error", err)

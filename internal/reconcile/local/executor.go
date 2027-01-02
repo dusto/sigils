@@ -15,6 +15,7 @@ import (
 	pluginv1 "github.com/dusto/sigils/gen/proto/sigils/plugin/v1"
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
 	"github.com/dusto/sigils/internal/inventory"
+	"github.com/dusto/sigils/internal/rollout"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
 	"github.com/dusto/sigils/internal/versions"
@@ -46,6 +47,7 @@ type Executor struct {
 	engine     *talos.Engine
 	nodeClient NodeClient
 	reporter   ProgressReporter
+	metrics    *rollout.Metrics
 
 	mu                sync.RWMutex
 	statuses          map[string]*pluginv1.OperationStatus
@@ -76,6 +78,9 @@ func NewExecutor(s store.Store, km sigilscrypto.KeyManager, signer sigilscrypto.
 		staleOpTimeout:    defaultStaleApplyingTimeout,
 	}
 }
+
+// SetMetrics configures the rollout metrics recorded for machine upgrades (nil disables them).
+func (e *Executor) SetMetrics(m *rollout.Metrics) { e.metrics = m }
 
 // SetSyncMode forces operations to finish before StartOperation returns (useful for deterministic testing).
 func (e *Executor) SetSyncMode(syncMode bool) { e.syncMode = syncMode }
@@ -1160,10 +1165,13 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 	return nil
 }
 
-// runUpgradeTalos upgrades control-plane nodes strictly one-by-one and workers one failure-domain wave at a time.
-// cluster.TalosVersion is updated atomically via CompareAndSwap ONLY after every node completes and verifies,
-// so failed, cancelled, or overlapping rollouts never publish an unverified version or roll back another
-// rollout's recorded version.
+// runUpgradeTalos upgrades exactly the machines in req.machine_ids (every cluster machine when the
+// list is empty, for older callers): control-plane nodes strictly one by one first, then workers one
+// failure-domain wave at a time with up to max_concurrency_per_domain workers of a wave in parallel.
+// Wave planning beyond that lives in Sigils core; the executor only follows the machine set and
+// targets it is given (S-0015 R3). cluster.TalosVersion is updated atomically via CompareAndSwap ONLY
+// after every node completes and verifies, so failed, cancelled, or overlapping rollouts never
+// publish an unverified version or roll back another rollout's recorded version.
 func (e *Executor) runUpgradeTalos(ctx context.Context, req *pluginv1.StartOperationRequest) error {
 	cluster, err := e.store.GetCluster(ctx, req.GetClusterId())
 	if err != nil {
@@ -1172,24 +1180,30 @@ func (e *Executor) runUpgradeTalos(ctx context.Context, req *pluginv1.StartOpera
 	prevTalosVersion := cluster.TalosVersion
 	targetVersion := req.GetTargetVersion()
 
-	machines, err := e.store.ListMachines(ctx, store.MachineFilter{ClusterID: cluster.ID})
+	clusterMachines, err := e.store.ListMachines(ctx, store.MachineFilter{ClusterID: cluster.ID})
 	if err != nil {
 		return err
 	}
+	targets, err := selectOperationMachines(clusterMachines, req.GetMachineIds(), cluster.Name)
+	if err != nil {
+		return err
+	}
+
+	// Every control-plane endpoint of the cluster (not only the targeted ones) takes part in
+	// cluster-wide etcd voting-member verification.
+	cpAddrs := make([]string, 0, len(clusterMachines))
+	for _, m := range clusterMachines {
+		if m.Role == "controlplane" && strings.TrimSpace(m.ManagementAddress) != "" {
+			cpAddrs = append(cpAddrs, m.ManagementAddress)
+		}
+	}
+
 	var cps, workers []*store.Machine
-	for _, m := range machines {
+	for _, m := range targets {
 		if m.Role == "controlplane" {
 			cps = append(cps, m)
 		} else {
 			workers = append(workers, m)
-		}
-	}
-
-	// Collect all control-plane endpoints for cluster-wide etcd voting-member verification.
-	cpAddrs := make([]string, 0, len(cps))
-	for _, cp := range cps {
-		if strings.TrimSpace(cp.ManagementAddress) != "" {
-			cpAddrs = append(cpAddrs, cp.ManagementAddress)
 		}
 	}
 
@@ -1201,13 +1215,12 @@ func (e *Executor) runUpgradeTalos(ctx context.Context, req *pluginv1.StartOpera
 		}
 	}
 
-	// Workers partitioned by failure_domain_kind (one failure domain at a time).
-	waves := partitionByFailureDomain(ctx, e.store, workers, req.GetFailureDomainKind())
-	for _, wave := range waves {
-		for _, w := range wave.Machines {
-			if err := e.upgradeSingleNode(ctx, req, cluster, w, nil, 0); err != nil {
-				return err
-			}
+	// Workers partitioned by failure_domain_kind (one failure domain at a time), with up to
+	// max_concurrency_per_domain workers of the current domain in flight.
+	limit := max(int(req.GetMaxConcurrencyPerDomain()), 1)
+	for _, wave := range partitionByFailureDomain(ctx, e.store, workers, req.GetFailureDomainKind()) {
+		if err := e.upgradeWave(ctx, req, cluster, wave.Machines, limit); err != nil {
+			return err
 		}
 	}
 
@@ -1220,6 +1233,79 @@ func (e *Executor) runUpgradeTalos(ctx context.Context, req *pluginv1.StartOpera
 		}
 	}
 	return nil
+}
+
+// selectOperationMachines returns the machines named by ids in request order, or every cluster
+// machine when ids is empty. Machines missing from the cluster fail the operation.
+func selectOperationMachines(clusterMachines []*store.Machine, ids []string, clusterName string) ([]*store.Machine, error) {
+	if len(ids) == 0 {
+		return clusterMachines, nil
+	}
+	byID := make(map[string]*store.Machine, len(clusterMachines))
+	for _, m := range clusterMachines {
+		byID[m.ID] = m
+	}
+	out := make([]*store.Machine, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		m, ok := byID[id]
+		if !ok {
+			return nil, fmt.Errorf("%w: machine %s is not assigned to cluster %q", store.ErrInvalidArgument, id, clusterName)
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+// upgradeWave upgrades the workers of one failure domain with at most limit in flight. After the
+// first failure no further worker starts; workers already running finish and the first error is
+// returned.
+func (e *Executor) upgradeWave(ctx context.Context, req *pluginv1.StartOperationRequest, cluster *store.Cluster, machines []*store.Machine, limit int) error {
+	if limit <= 1 || len(machines) <= 1 {
+		for _, w := range machines {
+			if err := e.upgradeSingleNode(ctx, req, cluster, w, nil, 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+	)
+	sem := make(chan struct{}, limit)
+	for _, w := range machines {
+		sem <- struct{}{}
+		mu.Lock()
+		failed := firstErr != nil
+		mu.Unlock()
+		if failed || ctx.Err() != nil {
+			<-sem
+			break
+		}
+		wg.Add(1)
+		go func(w *store.Machine) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := e.upgradeSingleNode(ctx, req, cluster, w, nil, 0); err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+			}
+		}(w)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOperationRequest, cluster *store.Cluster, m *store.Machine, cpAddrs []string, remainingCP int) error {
@@ -1239,6 +1325,7 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 	if req.GetDryRun() {
 		return nil
 	}
+	started := time.Now()
 	tcYAML, err := e.mintEphemeralTalosConfig(ctx, cluster.ID, m.ManagementAddress)
 	if err != nil {
 		return err
@@ -1246,6 +1333,7 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 	// Verify etcd quorum margin BEFORE disrupting ANY control-plane node (including the first one).
 	if m.Role == "controlplane" {
 		if err := e.nodeClient.VerifyEtcdQuorumForDisruption(ctx, m.ManagementAddress, tcYAML, cpAddrs); err != nil {
+			e.metrics.CountAttempt(rollout.KindTalos, rollout.StepPrecheckEtcdQuorum, rollout.AttemptExhausted)
 			_ = e.report(ctx, &ProgressUpdate{
 				OperationID:  req.GetOperationId(),
 				MachineID:    m.ID,
@@ -1255,8 +1343,10 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 			})
 			return err
 		}
+		e.metrics.CountAttempt(rollout.KindTalos, rollout.StepPrecheckEtcdQuorum, rollout.AttemptSuccess)
 	}
 	if err := e.nodeClient.Upgrade(ctx, m.ManagementAddress, tcYAML, target.InstallerImage); err != nil {
+		e.metrics.CountAttempt(rollout.KindTalos, rollout.StepUpgrade, rollout.AttemptExhausted)
 		_ = e.report(ctx, &ProgressUpdate{
 			OperationID:  req.GetOperationId(),
 			MachineID:    m.ID,
@@ -1266,13 +1356,18 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 		})
 		return err
 	}
+	e.metrics.CountAttempt(rollout.KindTalos, rollout.StepUpgrade, rollout.AttemptSuccess)
 	// Mint fresh 5m cert for post-reboot verification and wait for target version, Talos health, and etcd quorum (CP).
 	verifyTC, err := e.mintEphemeralTalosConfig(ctx, cluster.ID, m.ManagementAddress)
 	if err != nil {
 		return err
 	}
 	obsVer, err := e.nodeClient.VerifyNodeUpgrade(ctx, m.ManagementAddress, verifyTC, req.GetTargetVersion(), m.Role == "controlplane", cpAddrs, remainingCP)
+	if err == nil && normalizeVersion(obsVer) != normalizeVersion(req.GetTargetVersion()) {
+		err = fmt.Errorf("node %s reported version %q instead of target %q after upgrade", m.Name, obsVer, req.GetTargetVersion())
+	}
 	if err != nil {
+		e.metrics.CountAttempt(rollout.KindTalos, rollout.StepVerify, rollout.AttemptExhausted)
 		_ = e.report(ctx, &ProgressUpdate{
 			OperationID:  req.GetOperationId(),
 			MachineID:    m.ID,
@@ -1282,17 +1377,8 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 		})
 		return err
 	}
-	if normalizeVersion(obsVer) != normalizeVersion(req.GetTargetVersion()) {
-		err := fmt.Errorf("node %s reported version %q instead of target %q after upgrade", m.Name, obsVer, req.GetTargetVersion())
-		_ = e.report(ctx, &ProgressUpdate{
-			OperationID:  req.GetOperationId(),
-			MachineID:    m.ID,
-			Status:       "FAILED",
-			Step:         "verify_upgrade",
-			ErrorMessage: err.Error(),
-		})
-		return err
-	}
+	e.metrics.CountAttempt(rollout.KindTalos, rollout.StepVerify, rollout.AttemptSuccess)
+	e.metrics.ObserveMachineUpgrade(rollout.KindTalos, m.Role, 1, time.Since(started))
 	if err := e.report(ctx, &ProgressUpdate{
 		OperationID:          req.GetOperationId(),
 		MachineID:            m.ID,
