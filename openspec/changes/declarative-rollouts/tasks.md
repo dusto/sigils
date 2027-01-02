@@ -36,7 +36,7 @@ One PR per slice, stacked in order. Each slice ships the metrics for the code it
     observed Kubernetes recorded on success.
 11. [x] Ops docs: `docs/operations/prometheus/rollout-rules.yaml`, dashboard JSON, `docs/operations/rollouts.md`,
     `docs/design/rollouts.md`, metrics reference in `docs/design/system-overview.md`, contract updates.
-12. [ ] Integration scenarios on the multi-container Talos harness, each asserting metric deltas and ending with
+12. [x] Integration scenarios on the multi-container Talos harness, each asserting metric deltas and ending with
     `sigils_rollout_safety_violations_total == 0`.
 13. [ ] Optional reprovision (§2c, `S-0015 R8`): policy `catchup` block, `sigils.io/reprovision` label, pool override,
     reset + reinstall step with the disk-layout guard, `ApproveRolloutMachine`, `sigils rollout approve --machine`,

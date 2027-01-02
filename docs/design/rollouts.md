@@ -101,7 +101,8 @@ loop at the same interval with a remote executor. Per cluster and tick:
    `UPGRADE_KUBERNETES` operations with explicit `machine_ids` and per-hop targets (`S-0015 R3`).
 4. A catch-up machine keeps its slot for its whole chain and gets its next hop only once healthy on
    the previous one and `in_sync` with its re-rendered config.
-5. Failures retry with backoff. After retries: a canary verified back on its previous version and
+5. Failures retry with backoff. After retries: a canary verified (by a health probe taken after the
+   failure) back on its previous version and
    schematic and healthy aborts the rollout (`aborted(canary_failed)`) and suppresses the target;
    otherwise `paused(canary_unrecovered)`. Later-wave failures pause (`wave_failed`). `blocked`
    resumes on its own; `paused` needs an operator (`S-0015 R5`). `succeeded_with_skips` also

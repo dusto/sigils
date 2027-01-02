@@ -28,6 +28,7 @@ import (
 	"github.com/dusto/sigils/internal/reconcile/local"
 	"github.com/dusto/sigils/internal/repository/postgres"
 	"github.com/dusto/sigils/internal/repository/sqlite"
+	"github.com/dusto/sigils/internal/rollout"
 	"github.com/dusto/sigils/internal/server"
 	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
@@ -47,6 +48,8 @@ type SigilsOptions struct {
 	BootHTTP boothttp.Options
 	// KeyManager overrides the ephemeral KeyManager (e.g. to model a second server).
 	KeyManager sigilscrypto.KeyManager
+	// NodeClient overrides the live TalosNodeClient (e.g. a simulated fleet for rollout scenarios).
+	NodeClient local.NodeClient
 }
 
 // Sigils is a real Sigils server (server.New + ConnectRPC + auth chain + RBAC + audit +
@@ -60,8 +63,11 @@ type Sigils struct {
 	Engine     *talos.Engine
 	Executor   *local.Executor
 	// Reconciler is the automatic reconciliation controller. The background loop is not started;
-	// tests drive deterministic sweeps via ReconcileAllOnce / ReconcileMachineOnce.
+	// tests drive deterministic sweeps via ReconcileAllOnce / ReconcileMachineOnce. Each sweep
+	// also ticks the rollout controller, as in `sigils server` (S-0015).
 	Reconciler *local.ReconcileController
+	// RolloutController is the rollout controller the reconciler ticks.
+	RolloutController *rollout.Controller
 
 	Versions    sigilsv1connect.VersionServiceClient
 	Clusters    sigilsv1connect.ClusterServiceClient
@@ -74,6 +80,8 @@ type Sigils struct {
 	Operations  sigilsv1connect.OperationsServiceClient
 	Credentials sigilsv1connect.CredentialServiceClient
 	State       sigilsv1connect.StateServiceClient
+	Rollouts    sigilsv1connect.RolloutServiceClient
+	Schematics  sigilsv1connect.SchematicServiceClient
 }
 
 // StartSigils wires and runs a Sigils server exactly like `sigils server --executor local`
@@ -94,7 +102,7 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 			cancel()
 			t.Fatalf("postgres.Open: %v", pErr)
 		}
-		if _, tErr := pg.Pool().Exec(ctx, `TRUNCATE TABLE version_sync_runs, version_defaults, talos_release_artifacts, talos_releases, kubernetes_releases, audit_events, operations, cluster_access_policies, service_tokens, patch_bindings, patches, schematic_rules, label_rules, machine_topology_links, machine_identifiers, machines, machine_pools, clusters, topology_nodes CASCADE`); tErr != nil {
+		if _, tErr := pg.Pool().Exec(ctx, `TRUNCATE TABLE rollout_suppressions, rollouts, rollout_policies, cluster_status, machine_status, version_sync_runs, version_defaults, talos_release_artifacts, talos_releases, kubernetes_releases, audit_events, operations, cluster_access_policies, service_tokens, patch_bindings, patches, schematic_rules, label_rules, machine_topology_links, machine_identifiers, machines, machine_pools, clusters, topology_nodes CASCADE`); tErr != nil {
 			_ = pg.Close()
 			cancel()
 			t.Fatalf("truncate postgres integration tables: %v", tErr)
@@ -141,6 +149,11 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 		syncer = catalog.NewSyncer(releases, *opts.VersionSync, metrics, logger, audit.Record)
 	}
 	talosEng := talos.NewEngine(st, km)
+	talosEng.SetRenderMetrics(talos.NewRenderMetrics(registry))
+	rolloutMetrics := rollout.NewMetrics(registry)
+	collector := rollout.NewCollector(st, logger)
+	collector.SetCacheTTL(0) // scenarios assert gauges right after each step
+	registry.MustRegister(collector)
 	authz, err := auth.NewAuthorizer(st, nil)
 	if err != nil {
 		cancel()
@@ -161,10 +174,15 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 		OpAccess:       api.OpAccessFromAuthorizer(authz),
 		AuthHandler:    api.NewAuthHandler(st),
 		CredHandler:    api.NewCredentialHandler(st, km, nil, authz, nil),
+		RolloutMetrics: rolloutMetrics,
 	})
 
 	const execIssuer, execSubject = "sigils:internal", "sigils-local-executor"
-	localExec := local.NewExecutor(st, km, nil, talosEng, local.NewTalosNodeClient(), func(ctx context.Context, ev *local.ProgressUpdate) error {
+	nodeClient := opts.NodeClient
+	if nodeClient == nil {
+		nodeClient = local.NewTalosNodeClient()
+	}
+	localExec := local.NewExecutor(st, km, nil, talosEng, nodeClient, func(ctx context.Context, ev *local.ProgressUpdate) error {
 		internalCtx := auth.WithPrincipal(ctx, &auth.Principal{
 			Issuer: execIssuer, Subject: execSubject, Roles: []string{"admin"}, AuthMethod: "internal",
 		})
@@ -182,10 +200,20 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 		}))
 		return rErr
 	})
+	localExec.SetMetrics(rolloutMetrics)
 	svcs.Operations.SetExecutor(localExec)
 	svcs.Operations.SetExecutorIdentity(execIssuer, execSubject)
-	reconciler := local.NewReconcileController(st, talosEng, nil, localExec)
+	rolloutCtrl := rollout.NewController(st, svcs.Operations, releases.Checker(), rolloutMetrics, "it-replica")
+	rolloutCtrl.SetLogger(logger)
+	rolloutCtrl.SetAudit(audit.Record)
+	if syncer != nil {
+		rolloutCtrl.SetArtifactFetcher(syncer)
+	}
+	svcs.Operations.SetRolloutController(rolloutCtrl)
+	reconciler := local.NewReconcileController(st, talosEng, nodeClient, localExec)
 	reconciler.SetLogger(logger)
+	reconciler.SetMetrics(rolloutMetrics)
+	reconciler.SetAfterSweep(rolloutCtrl.Tick)
 
 	rawToken, _, tokenHash, err := auth.GenerateServiceToken()
 	if err != nil {
@@ -243,6 +271,8 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 		Engine:     talosEng,
 		Executor:   localExec,
 		Reconciler: reconciler,
+
+		RolloutController: rolloutCtrl,
 	}
 	httpClient := newH2CClient()
 	clientOpts := []connect.ClientOption{connect.WithInterceptors(bearerInterceptor(rawToken))}
@@ -257,6 +287,8 @@ func StartSigils(t testing.TB, opts SigilsOptions) *Sigils {
 	s.Operations = sigilsv1connect.NewOperationsServiceClient(httpClient, s.URL, clientOpts...)
 	s.Credentials = sigilsv1connect.NewCredentialServiceClient(httpClient, s.URL, clientOpts...)
 	s.State = sigilsv1connect.NewStateServiceClient(httpClient, s.URL, clientOpts...)
+	s.Rollouts = sigilsv1connect.NewRolloutServiceClient(httpClient, s.URL, clientOpts...)
+	s.Schematics = sigilsv1connect.NewSchematicServiceClient(httpClient, s.URL, clientOpts...)
 
 	// Wait until the control plane answers authenticated RPCs.
 	deadline := time.Now().Add(15 * time.Second)

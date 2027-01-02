@@ -46,6 +46,13 @@ func NewCollector(s store.Store, logger *slog.Logger) *Collector {
 	return &Collector{store: s, logger: logger, now: time.Now, ttl: CollectorCacheTTL}
 }
 
+// SetCacheTTL overrides how long a snapshot is reused (0 reads the store on every scrape).
+func (c *Collector) SetCacheTTL(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ttl = max(d, 0)
+}
+
 // Describe implements prometheus.Collector.
 func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{descHealthMachines, descOldestObservation, descEtcdMargin} {
