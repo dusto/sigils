@@ -18,8 +18,8 @@ Kubernetes range for that Talos minor. Persisted data SHALL NOT change the resul
 - **THEN** the check fails with `CodeFailedPrecondition` and a message stating that Talos `v1.15` requires a Sigils release built with Talos SDK ≥ `v1.15`
 
 #### Scenario: Restore a cluster from a newer SDK
-- **WHEN** a restored cluster uses a Talos minor above the receiving server's SDK ceiling
-- **THEN** bootstrap, pool and machine rendering fail with `CodeFailedPrecondition` before any configuration is generated
+- **WHEN** a restored cluster uses a Talos minor above the receiving server's SDK ceiling (as its desired version, or as a machine's observed version)
+- **THEN** bootstrap, pool and rendering of the affected machines fail with `CodeFailedPrecondition` before any configuration is generated
 
 ### Requirement: Release inventory and defaults
 The system SHALL keep a release inventory of Talos and Kubernetes patch releases (`source` = `seed`, `sync`, or

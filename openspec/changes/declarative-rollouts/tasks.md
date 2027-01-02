@@ -14,7 +14,7 @@ One PR per slice, stacked in order. Each slice ships the metrics for the code it
    of policies and holds, `VersionService.ImportTalosArtifacts`, and `sigils versions import-artifacts`.
 4. [x] Stop the executor CAS (`S-0015 R1`): delete `AdvanceClusterVersion`, the CAS store method, and the
    `version_rejected` path; record observed versions only. Update the upgrades spec.
-5. [ ] Render and edit gates: Stage 0 renders against observed Talos per machine and observed Kubernetes per cluster
+5. [x] Render and edit gates: Stage 0 renders against observed Talos per machine and observed Kubernetes per cluster
    with the desired fallback and the ceiling check on the rendered version. Relax `updateVersions`: accept edits
    mid-upgrade, path-check against the lowest observed version with an SDK-chosen order, and add the §2b
    `missing_extension` edit gate (also on `SchematicRule` writes). Adds `sigils_render_version_fallback_total` and

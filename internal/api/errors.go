@@ -246,6 +246,8 @@ func protoSchematicRule(r *store.SchematicRule) *sigilsv1.SchematicRule {
 		Priority:       int32(r.Priority),
 		CreatedAt:      timestamppb.New(r.CreatedAt),
 		UpdatedAt:      timestamppb.New(r.UpdatedAt),
+		Extensions:     r.Extensions,
+		Overlay:        r.Overlay,
 	}
 }
 

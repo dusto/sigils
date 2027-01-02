@@ -37,8 +37,12 @@ type SchematicRule struct {
 	Priority       int32                  `protobuf:"varint,11,opt,name=priority,proto3" json:"priority,omitempty"`
 	CreatedAt      *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	UpdatedAt      *timestamppb.Timestamp `protobuf:"bytes,13,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Image Factory system extensions and overlay the schematic requires. Rollouts only upgrade a
+	// machine when each is recorded as published for the target Talos release (S-0015 R7).
+	Extensions    []string `protobuf:"bytes,14,rep,name=extensions,proto3" json:"extensions,omitempty"`
+	Overlay       string   `protobuf:"bytes,15,opt,name=overlay,proto3" json:"overlay,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SchematicRule) Reset() {
@@ -162,6 +166,20 @@ func (x *SchematicRule) GetUpdatedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *SchematicRule) GetExtensions() []string {
+	if x != nil {
+		return x.Extensions
+	}
+	return nil
+}
+
+func (x *SchematicRule) GetOverlay() string {
+	if x != nil {
+		return x.Overlay
+	}
+	return ""
+}
+
 type CreateSchematicRuleRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	Name           string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
@@ -174,6 +192,8 @@ type CreateSchematicRuleRequest struct {
 	MachineId      string                 `protobuf:"bytes,8,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
 	SchematicId    string                 `protobuf:"bytes,9,opt,name=schematic_id,json=schematicId,proto3" json:"schematic_id,omitempty"`
 	Priority       int32                  `protobuf:"varint,10,opt,name=priority,proto3" json:"priority,omitempty"`
+	Extensions     []string               `protobuf:"bytes,11,rep,name=extensions,proto3" json:"extensions,omitempty"`
+	Overlay        string                 `protobuf:"bytes,12,opt,name=overlay,proto3" json:"overlay,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -276,6 +296,20 @@ func (x *CreateSchematicRuleRequest) GetPriority() int32 {
 		return x.Priority
 	}
 	return 0
+}
+
+func (x *CreateSchematicRuleRequest) GetExtensions() []string {
+	if x != nil {
+		return x.Extensions
+	}
+	return nil
+}
+
+func (x *CreateSchematicRuleRequest) GetOverlay() string {
+	if x != nil {
+		return x.Overlay
+	}
+	return ""
 }
 
 type CreateSchematicRuleResponse struct {
@@ -415,8 +449,11 @@ type UpdateSchematicRuleRequest struct {
 	MachineId      string                 `protobuf:"bytes,9,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
 	SchematicId    string                 `protobuf:"bytes,10,opt,name=schematic_id,json=schematicId,proto3" json:"schematic_id,omitempty"`
 	Priority       int32                  `protobuf:"varint,11,opt,name=priority,proto3" json:"priority,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Replace the rule's required extensions and overlay (like selector, always written).
+	Extensions    []string `protobuf:"bytes,12,rep,name=extensions,proto3" json:"extensions,omitempty"`
+	Overlay       string   `protobuf:"bytes,13,opt,name=overlay,proto3" json:"overlay,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *UpdateSchematicRuleRequest) Reset() {
@@ -524,6 +561,20 @@ func (x *UpdateSchematicRuleRequest) GetPriority() int32 {
 		return x.Priority
 	}
 	return 0
+}
+
+func (x *UpdateSchematicRuleRequest) GetExtensions() []string {
+	if x != nil {
+		return x.Extensions
+	}
+	return nil
+}
+
+func (x *UpdateSchematicRuleRequest) GetOverlay() string {
+	if x != nil {
+		return x.Overlay
+	}
+	return ""
 }
 
 type UpdateSchematicRuleResponse struct {
@@ -699,6 +750,8 @@ type ResolveMachineSchematicResponse struct {
 	SchematicId    string                 `protobuf:"bytes,1,opt,name=schematic_id,json=schematicId,proto3" json:"schematic_id,omitempty"`
 	InstallerImage string                 `protobuf:"bytes,2,opt,name=installer_image,json=installerImage,proto3" json:"installer_image,omitempty"`
 	MatchedRule    string                 `protobuf:"bytes,3,opt,name=matched_rule,json=matchedRule,proto3" json:"matched_rule,omitempty"`
+	Extensions     []string               `protobuf:"bytes,4,rep,name=extensions,proto3" json:"extensions,omitempty"`
+	Overlay        string                 `protobuf:"bytes,5,opt,name=overlay,proto3" json:"overlay,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -754,11 +807,25 @@ func (x *ResolveMachineSchematicResponse) GetMatchedRule() string {
 	return ""
 }
 
+func (x *ResolveMachineSchematicResponse) GetExtensions() []string {
+	if x != nil {
+		return x.Extensions
+	}
+	return nil
+}
+
+func (x *ResolveMachineSchematicResponse) GetOverlay() string {
+	if x != nil {
+		return x.Overlay
+	}
+	return ""
+}
+
 var File_sigils_v1_schematic_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_schematic_proto_rawDesc = "" +
 	"\n" +
-	"\x19sigils/v1/schematic.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"\xab\x04\n" +
+	"\x19sigils/v1/schematic.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"\xe5\x04\n" +
 	"\rSchematicRule\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
@@ -778,10 +845,14 @@ const file_sigils_v1_schematic_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
-	"updated_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x1a;\n" +
+	"updated_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12\x1e\n" +
+	"\n" +
+	"extensions\x18\x0e \x03(\tR\n" +
+	"extensions\x12\x18\n" +
+	"\aoverlay\x18\x0f \x01(\tR\aoverlay\x1a;\n" +
 	"\rSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xbf\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf9\x03\n" +
 	"\x1aCreateSchematicRuleRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12 \n" +
 	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x1d\n" +
@@ -796,7 +867,11 @@ const file_sigils_v1_schematic_proto_rawDesc = "" +
 	"machine_id\x18\b \x01(\tR\tmachineId\x12!\n" +
 	"\fschematic_id\x18\t \x01(\tR\vschematicId\x12\x1a\n" +
 	"\bpriority\x18\n" +
-	" \x01(\x05R\bpriority\x1a;\n" +
+	" \x01(\x05R\bpriority\x12\x1e\n" +
+	"\n" +
+	"extensions\x18\v \x03(\tR\n" +
+	"extensions\x12\x18\n" +
+	"\aoverlay\x18\f \x01(\tR\aoverlay\x1a;\n" +
 	"\rSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"K\n" +
@@ -804,7 +879,7 @@ const file_sigils_v1_schematic_proto_rawDesc = "" +
 	"\x04rule\x18\x01 \x01(\v2\x18.sigils.v1.SchematicRuleR\x04rule\"\x1b\n" +
 	"\x19ListSchematicRulesRequest\"L\n" +
 	"\x1aListSchematicRulesResponse\x12.\n" +
-	"\x05rules\x18\x01 \x03(\v2\x18.sigils.v1.SchematicRuleR\x05rules\"\xcf\x03\n" +
+	"\x05rules\x18\x01 \x03(\v2\x18.sigils.v1.SchematicRuleR\x05rules\"\x89\x04\n" +
 	"\x1aUpdateSchematicRuleRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
@@ -820,7 +895,11 @@ const file_sigils_v1_schematic_proto_rawDesc = "" +
 	"machine_id\x18\t \x01(\tR\tmachineId\x12!\n" +
 	"\fschematic_id\x18\n" +
 	" \x01(\tR\vschematicId\x12\x1a\n" +
-	"\bpriority\x18\v \x01(\x05R\bpriority\x1a;\n" +
+	"\bpriority\x18\v \x01(\x05R\bpriority\x12\x1e\n" +
+	"\n" +
+	"extensions\x18\f \x03(\tR\n" +
+	"extensions\x12\x18\n" +
+	"\aoverlay\x18\r \x01(\tR\aoverlay\x1a;\n" +
 	"\rSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"K\n" +
@@ -831,11 +910,15 @@ const file_sigils_v1_schematic_proto_rawDesc = "" +
 	"\x1bDeleteSchematicRuleResponse\"?\n" +
 	"\x1eResolveMachineSchematicRequest\x12\x1d\n" +
 	"\n" +
-	"machine_id\x18\x01 \x01(\tR\tmachineId\"\x90\x01\n" +
+	"machine_id\x18\x01 \x01(\tR\tmachineId\"\xca\x01\n" +
 	"\x1fResolveMachineSchematicResponse\x12!\n" +
 	"\fschematic_id\x18\x01 \x01(\tR\vschematicId\x12'\n" +
 	"\x0finstaller_image\x18\x02 \x01(\tR\x0einstallerImage\x12!\n" +
-	"\fmatched_rule\x18\x03 \x01(\tR\vmatchedRule2\xb0\x05\n" +
+	"\fmatched_rule\x18\x03 \x01(\tR\vmatchedRule\x12\x1e\n" +
+	"\n" +
+	"extensions\x18\x04 \x03(\tR\n" +
+	"extensions\x12\x18\n" +
+	"\aoverlay\x18\x05 \x01(\tR\aoverlay2\xb0\x05\n" +
 	"\x10SchematicService\x12\x80\x01\n" +
 	"\x13CreateSchematicRule\x12%.sigils.v1.CreateSchematicRuleRequest\x1a&.sigils.v1.CreateSchematicRuleResponse\"\x1a\x8a\xb5\x18\x16\n" +
 	"\x02\x01\x02 \x02*\x0eschematic_rule\x12\x80\x01\n" +

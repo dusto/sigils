@@ -40,6 +40,7 @@ const (
 type Metrics struct {
 	machineUpgradeDuration *prometheus.HistogramVec
 	machineAttempts        *prometheus.CounterVec
+	extensionRejections    *prometheus.CounterVec
 }
 
 // NewMetrics registers (or reuses) the rollout collectors on reg. A nil reg returns nil.
@@ -59,7 +60,26 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name:      "rollout_machine_attempts_total",
 			Help:      "Machine upgrade step attempts by step and result (per hop).",
 		}, []string{"kind", "step", "result"})),
+		extensionRejections: versions.RegisterOrReuse(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "sigils",
+			Name:      "extension_check_rejections_total",
+			Help:      "Extension/overlay availability gate outcomes: stage edit rejects an API write, stage plan blocks a rollout.",
+		}, []string{"stage", "reason"})),
 	}
+}
+
+// Extension-gate stages reported in sigils_extension_check_rejections_total{stage}.
+const (
+	StageEdit = "edit"
+	StagePlan = "plan"
+)
+
+// CountExtensionRejection records one artifact-gate rejection.
+func (m *Metrics) CountExtensionRejection(stage, reason string) {
+	if m == nil {
+		return
+	}
+	m.extensionRejections.WithLabelValues(stage, reason).Inc()
 }
 
 // HopsLabel buckets a hop count into the "hops" label values 1, 2, and 3+.

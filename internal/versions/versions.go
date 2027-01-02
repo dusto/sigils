@@ -403,3 +403,24 @@ func CheckKubernetesUpgrade(clusterTalos, current, target string) error {
 	}
 	return err
 }
+
+// Lowest returns the lowest parseable version of vs in canonical form, or "" when none parses.
+func Lowest(vs []string) string {
+	var (
+		best  semver.Version
+		found bool
+	)
+	for _, s := range vs {
+		v, err := Parse(s)
+		if err != nil {
+			continue
+		}
+		if !found || v.LT(best) {
+			best, found = v, true
+		}
+	}
+	if !found {
+		return ""
+	}
+	return "v" + best.String()
+}

@@ -13,6 +13,7 @@ import (
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
 	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/plugin"
+	"github.com/dusto/sigils/internal/rollout"
 	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
@@ -60,6 +61,8 @@ type Dependencies struct {
 	VersionCatalog *catalog.Catalog
 	// VersionSyncer runs upstream release sync for SyncVersions / GetSyncStatus (optional).
 	VersionSyncer *catalog.Syncer
+	// RolloutMetrics records rollout and extension-gate metrics (optional).
+	RolloutMetrics *rollout.Metrics
 }
 
 // NewServices constructs the control-plane ConnectRPC handlers.
@@ -86,6 +89,9 @@ func NewServices(deps Dependencies) *Services {
 	opsHandler.SetVersionCatalog(deps.VersionCatalog)
 	clusterHandler := NewClusterHandler(deps.Store, deps.KeyManager)
 	clusterHandler.SetVersionCatalog(deps.VersionCatalog)
+	clusterHandler.SetRolloutMetrics(deps.RolloutMetrics)
+	schematicHandler := NewSchematicHandler(deps.Store)
+	schematicHandler.SetRolloutMetrics(deps.RolloutMetrics)
 	stateHandler := NewStateHandler(deps.StateManager, deps.KeyManager)
 	stateHandler.SetVersionCatalog(deps.VersionCatalog)
 	return &Services{
@@ -95,7 +101,7 @@ func NewServices(deps Dependencies) *Services {
 		LabelRule:  NewLabelRuleHandler(deps.Store, deps.CELEngine),
 		Cluster:    clusterHandler,
 		Patch:      NewPatchHandler(deps.Store),
-		Schematic:  NewSchematicHandler(deps.Store),
+		Schematic:  schematicHandler,
 		Config:     cfgHandler,
 		State:      stateHandler,
 		Operations: opsHandler,

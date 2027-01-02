@@ -49,8 +49,9 @@ cluster that is far behind alternates:
 Talos v1.12 / K8s v1.34  →  Talos v1.13  →  K8s v1.35 → K8s v1.36  →  Talos v1.14  →  K8s v1.37
 ```
 
-Version edits through `UpdateCluster` are refused with `FailedPrecondition` while an upgrade operation on
-the cluster is running. A finished upgrade records only observed versions (each machine's
+Version edits through `UpdateCluster` are path-checked against the lowest version the machines observably
+run, and are accepted while an upgrade is running; each machine keeps rendering its observed versions until
+it is upgraded. A finished upgrade records only observed versions (each machine's
 `observed_talos_version`, or `observed_k8s_version` after `upgrade-k8s`); it never writes the cluster's
 desired `talos_version` / `kubernetes_version`, which stay owned by whoever applies them through the API
 (`S-0015 R1`). Re-plan the next step from the machines' observed versions.

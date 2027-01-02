@@ -536,6 +536,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			}
 
 			talosEng := talos.NewEngine(st, km)
+			talosEng.SetRenderMetrics(talos.NewRenderMetrics(registry))
 			authz, err := auth.NewAuthorizer(st, fileCfg.Auth.Policies)
 			if err != nil {
 				return fmt.Errorf("init authorizer: %w", err)
@@ -583,6 +584,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				CredHandler:    credHandler,
 				VersionCatalog: versionCatalog,
 				VersionSyncer:  versionSyncer,
+				RolloutMetrics: rolloutMetrics,
 			})
 
 			// Wire executor: built-in local (default) or remote gRPC/Unix-socket plugin (S-0008 R1, R2).

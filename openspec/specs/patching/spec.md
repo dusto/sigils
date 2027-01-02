@@ -34,14 +34,28 @@ The system SHALL render Talos multi-doc configs in the 7-stage order defined by
 `S-0006 R1` (breaking ties by `priority ASC, patch.name ASC`), returning YAML,
 SHA-384/512 `desired_config_hash`, provenance trace, and warnings; Stage-1
 `RenderBootstrapConfig` SHALL exclude `post_enrich` patches and Stage-2
-`RenderMachineConfig` SHALL exclude `bootstrap_only` patches. Stage 0 SHALL accept
-`cluster.kubernetes_version` with or without a leading `v` and emit standard Kubernetes
-image tags (`ghcr.io/siderolabs/kubelet:v1.37.1`).
-(Constrained by: `S-0002 R3`, `S-0006 R1`, `S-0006 R3`)
+`RenderMachineConfig` SHALL exclude `bootstrap_only` patches. Stage 0 SHALL render each
+persisted machine against its own `observed_talos_version` and the cluster's observed
+Kubernetes version (the lowest `observed_k8s_version` across control-plane machines), or the
+machine's `catchup_k8s_version` while it is mid-chain, falling back to the cluster's desired
+versions only when nothing has been observed (bootstrap and pool renders always use desired).
+The rendered Talos version SHALL parse and pass the SDK ceiling check and is never replaced by
+desired when it fails; fallbacks and refusals are counted in
+`sigils_render_version_fallback_total{reason}`. Stage 0 SHALL accept Kubernetes versions with or
+without a leading `v` and emit standard Kubernetes image tags (`ghcr.io/siderolabs/kubelet:v1.37.1`).
+(Constrained by: `S-0002 R3`, `S-0006 R1`, `S-0006 R3`, `S-0014 R3`, `S-0015 R1`)
 
 #### Scenario: Kubernetes version prefix normalized
 - **WHEN** a cluster stores `kubernetes_version = "v1.33.0"` or `"1.33.0"`
 - **THEN** the rendered config references `ghcr.io/siderolabs/kubelet:v1.33.0` and never a double-`v` tag
+
+#### Scenario: Desired Kubernetes bump does not leak kubelet images
+- **WHEN** `cluster.kubernetes_version` is raised while every control plane still observes the old version
+- **THEN** every machine's rendered kubelet image and `desired_config_hash` stay unchanged until a control plane reports the new observed version
+
+#### Scenario: Observed version above the SDK ceiling
+- **WHEN** a machine observes Talos `v1.99.0` (for example after a restore into an older Sigils)
+- **THEN** rendering it fails with `CodeFailedPrecondition` (`above_ceiling`) instead of falling back to the desired version
 
 #### Scenario: Deterministic patch precedence and provenance
 - **WHEN** a machine matches global selector, `site`, `cab-pair`, `cabinet`, cluster, cluster selector, pool, and machine-pinned patches
