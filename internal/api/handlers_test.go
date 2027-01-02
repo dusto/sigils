@@ -5510,3 +5510,68 @@ func TestCallbackOwnershipEndpointAndCompletionGuards(t *testing.T) {
 		}
 	})
 }
+
+// publishOnGetOpStore runs onGet once, right after the first GetOperation of the given operation.
+type publishOnGetOpStore struct {
+	store.Store
+	opID  string
+	once  sync.Once
+	onGet func()
+}
+
+func (s *publishOnGetOpStore) GetOperation(ctx context.Context, id string) (*store.Operation, error) {
+	op, err := s.Store.GetOperation(ctx, id)
+	if err == nil && id == s.opID {
+		s.once.Do(s.onGet)
+	}
+	return op, err
+}
+
+// Callbacks publish after their transactions commit, so a callback that committed before the
+// terminal transition can publish after it. A watcher must end on the terminal event and never
+// forward the stale event queued behind it.
+func TestWatchOperationEndsAtTerminalEvent(t *testing.T) {
+	ctx := context.Background()
+	rawStore, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sigils.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = rawStore.Close() })
+	km, err := sigilscrypto.NewEphemeralKeyManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	celEng, err := inventory.NewCELEngine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := &store.Operation{Kind: "UPGRADE_TALOS", Status: "RUNNING", ExternalExecutionID: "ext-watch-order"}
+	if err := rawStore.CreateOperation(ctx, op); err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &publishOnGetOpStore{Store: rawStore, opID: op.ID}
+	svcs := api.NewServices(api.Dependencies{Store: wrapped, KeyManager: km, CELEngine: celEng})
+	// Both events are queued before the watcher first drains its subscription.
+	wrapped.onGet = func() {
+		svcs.Operations.Broker().Publish(&sigilsv1.OperationEvent{OperationId: op.ID, Status: "FAILED", Step: "complete"}, true)
+		svcs.Operations.Broker().Publish(&sigilsv1.OperationEvent{OperationId: op.ID, Status: "RUNNING", Step: "upgrade_talos"}, false)
+	}
+	srv := httptest.NewServer(api.NewMux(svcs))
+	t.Cleanup(srv.Close)
+	ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
+
+	stream, err := ops.WatchOperation(ctx, connect.NewRequest(&sigilsv1.WatchOperationRequest{Id: op.ID}))
+	if err != nil {
+		t.Fatalf("WatchOperation: %v", err)
+	}
+	var statuses []string
+	for stream.Receive() {
+		statuses = append(statuses, stream.Msg().GetEvent().GetStatus())
+	}
+	if err := stream.Err(); err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	if len(statuses) == 0 || statuses[len(statuses)-1] != "FAILED" {
+		t.Fatalf("watch statuses = %v, want the stream to end at FAILED", statuses)
+	}
+}

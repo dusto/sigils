@@ -1820,7 +1820,11 @@ func (h *OperationsHandler) WatchOperation(ctx context.Context, req *connect.Req
 				return err
 			}
 			if msg.opTerminal {
+				// Callbacks publish after their transactions commit, so events can queue out of
+				// commit order. Only one transition makes the operation terminal and terminal
+				// operations are immutable: anything queued after it is stale, so end here.
 				sentTerminal = true
+				break
 			}
 		}
 		if overflow {
