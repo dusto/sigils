@@ -57,6 +57,10 @@ type RenderResult struct {
 	InstallerImage    string
 	Provenance        []ProvenanceEntry
 	Warnings          []string
+	// TalosVersion and KubernetesVersion are the versions Stage 0 rendered (observed, catch-up,
+	// or the desired fallback), i.e. what a node runs once it applies this config.
+	TalosVersion      string
+	KubernetesVersion string
 }
 
 // Engine executes the deterministic 7-stage Talos v1.14+ multi-document render pipeline (S-0006 R1..R4).
@@ -592,6 +596,8 @@ func (e *Engine) render(ctx context.Context, cluster *store.Cluster, m *store.Ma
 		InstallerImage:    resolvedSchematic.InstallerImage,
 		Provenance:        provenance,
 		Warnings:          warnings,
+		TalosVersion:      cluster.TalosVersion,
+		KubernetesVersion: cluster.KubernetesVersion,
 	}, nil
 }
 

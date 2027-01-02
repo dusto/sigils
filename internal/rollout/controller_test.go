@@ -167,9 +167,13 @@ func (e *env) finish(fail map[string]bool, observed map[string]string) {
 				continue
 			}
 			states[id] = "SUCCEEDED"
-			if op.Kind == "UPGRADE_TALOS" {
+			switch op.Kind {
+			case "UPGRADE_TALOS":
 				m.ObservedTalosVersion = op.TargetVersion
 				m.SyncStatus = "in_sync"
+				_ = e.st.UpdateMachine(e.ctx, m)
+			case "UPGRADE_KUBERNETES": // API finalization records observed Kubernetes on every machine
+				m.ObservedK8sVersion = op.TargetVersion
 				_ = e.st.UpdateMachine(e.ctx, m)
 			}
 		}
@@ -812,6 +816,77 @@ func TestControllerHoldsAndImperativeRollouts(t *testing.T) {
 		e.tick()
 		if rs, _ := e.st.ListRollouts(e.ctx, store.RolloutFilter{ClusterID: e.cluster.ID}); len(rs) != 1 {
 			t.Fatalf("held cluster rolled back the imperative target: %d rollouts", len(rs))
+		}
+	})
+}
+
+func (e *env) setVersions(talos, k8s string, observe bool) {
+	e.t.Helper()
+	c, _ := e.st.GetCluster(e.ctx, e.cluster.ID)
+	c.TalosVersion, c.KubernetesVersion = talos, k8s
+	if err := e.st.UpdateCluster(e.ctx, c); err != nil {
+		e.t.Fatal(err)
+	}
+	e.cluster = c
+	if !observe {
+		return
+	}
+	for _, m := range e.byName {
+		fresh, _ := e.st.GetMachine(e.ctx, m.ID)
+		fresh.ObservedTalosVersion = talos
+		if fresh.Role == "controlplane" {
+			fresh.ObservedK8sVersion = k8s
+		}
+		if err := e.st.UpdateMachine(e.ctx, fresh); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+func TestControllerKubernetesReconciliation(t *testing.T) {
+	base := []machineSpec{{"cp-1", "controlplane", "v1.14.2", ""}, {"w-1", "worker", "v1.14.2", ""}}
+
+	t.Run("a desired Kubernetes bump rolls out cluster-wide", func(t *testing.T) {
+		e := newEnv(t, "trigger: auto\n", base)
+		e.setVersions("v1.14.2", "v1.35.0", false)
+		e.tick()
+		r := e.expectState(store.RolloutProgressing, "")
+		if r.Kind != rollout.KindKubernetes || e.disp.reqs[0].OperationKind != "UPGRADE_KUBERNETES" || len(e.disp.reqs[0].MachineIDs) != 2 {
+			t.Fatalf("rollout %s dispatched %+v", r.Kind, e.disp.reqs[0])
+		}
+		e.finish(nil, nil)
+		e.tick()
+		e.expectState(store.RolloutSucceeded, "")
+		e.tick()
+		if rs, _ := e.st.ListRollouts(e.ctx, store.RolloutFilter{ClusterID: e.cluster.ID}); len(rs) != 1 {
+			t.Fatalf("converged Kubernetes started another rollout: %d", len(rs))
+		}
+	})
+
+	t.Run("kubernetes goes first when the new Talos drops the old Kubernetes", func(t *testing.T) {
+		e := newEnv(t, "trigger: auto\n", base)
+		e.setVersions("v1.13.5", "v1.31.4", true)
+		e.setVersions("v1.14.9", "v1.32.3", false)
+		e.tick()
+		if r := e.active(); r.Kind != rollout.KindKubernetes {
+			t.Fatalf("first rollout kind = %s, want kubernetes (Talos v1.14 does not run Kubernetes v1.31)", r.Kind)
+		}
+		e.finish(nil, nil)
+		e.tick()
+		e.tick()
+		r := e.active()
+		if r.Kind != rollout.KindTalos || r.State != store.RolloutProgressing {
+			t.Fatalf("second rollout = %s %s, want a progressing talos rollout", r.Kind, r.State)
+		}
+		for range 4 {
+			e.finish(nil, nil)
+			e.tick()
+		}
+		e.expectState(store.RolloutSucceeded, "")
+		for _, req := range e.disp.reqs {
+			if req.OperationKind == "UPGRADE_TALOS" && versions.CheckPair(versions.CheckNamePair, req.TargetVersion, "v1.32.3") != nil {
+				t.Fatalf("a Talos hop %s was dispatched with an unsupported pair", req.TargetVersion)
+			}
 		}
 	})
 }
