@@ -34,8 +34,10 @@ type MachinePool struct {
 	SchematicId    string                 `protobuf:"bytes,8,opt,name=schematic_id,json=schematicId,proto3" json:"schematic_id,omitempty"`
 	CreatedAt      *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	UpdatedAt      *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// RolloutPolicy overriding the cluster's policy for machine-level knobs (catchup) (S-0015).
+	RolloutPolicyId string `protobuf:"bytes,11,opt,name=rollout_policy_id,json=rolloutPolicyId,proto3" json:"rollout_policy_id,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *MachinePool) Reset() {
@@ -138,18 +140,26 @@ func (x *MachinePool) GetUpdatedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *MachinePool) GetRolloutPolicyId() string {
+	if x != nil {
+		return x.RolloutPolicyId
+	}
+	return ""
+}
+
 type CreatePoolRequest struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	Name           string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	ClusterId      string                 `protobuf:"bytes,2,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
-	Role           string                 `protobuf:"bytes,3,opt,name=role,proto3" json:"role,omitempty"`
-	ProviderType   string                 `protobuf:"bytes,4,opt,name=provider_type,json=providerType,proto3" json:"provider_type,omitempty"`
-	TopologyNodeId string                 `protobuf:"bytes,5,opt,name=topology_node_id,json=topologyNodeId,proto3" json:"topology_node_id,omitempty"`
-	Labels         map[string]string      `protobuf:"bytes,6,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	SchematicId    string                 `protobuf:"bytes,7,opt,name=schematic_id,json=schematicId,proto3" json:"schematic_id,omitempty"`
-	BootstrapToken string                 `protobuf:"bytes,8,opt,name=bootstrap_token,json=bootstrapToken,proto3" json:"bootstrap_token,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Name            string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	ClusterId       string                 `protobuf:"bytes,2,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
+	Role            string                 `protobuf:"bytes,3,opt,name=role,proto3" json:"role,omitempty"`
+	ProviderType    string                 `protobuf:"bytes,4,opt,name=provider_type,json=providerType,proto3" json:"provider_type,omitempty"`
+	TopologyNodeId  string                 `protobuf:"bytes,5,opt,name=topology_node_id,json=topologyNodeId,proto3" json:"topology_node_id,omitempty"`
+	Labels          map[string]string      `protobuf:"bytes,6,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	SchematicId     string                 `protobuf:"bytes,7,opt,name=schematic_id,json=schematicId,proto3" json:"schematic_id,omitempty"`
+	BootstrapToken  string                 `protobuf:"bytes,8,opt,name=bootstrap_token,json=bootstrapToken,proto3" json:"bootstrap_token,omitempty"`
+	RolloutPolicyId string                 `protobuf:"bytes,9,opt,name=rollout_policy_id,json=rolloutPolicyId,proto3" json:"rollout_policy_id,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CreatePoolRequest) Reset() {
@@ -234,6 +244,13 @@ func (x *CreatePoolRequest) GetSchematicId() string {
 func (x *CreatePoolRequest) GetBootstrapToken() string {
 	if x != nil {
 		return x.BootstrapToken
+	}
+	return ""
+}
+
+func (x *CreatePoolRequest) GetRolloutPolicyId() string {
+	if x != nil {
+		return x.RolloutPolicyId
 	}
 	return ""
 }
@@ -469,8 +486,10 @@ type UpdatePoolRequest struct {
 	Labels         map[string]string      `protobuf:"bytes,7,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	SchematicId    string                 `protobuf:"bytes,8,opt,name=schematic_id,json=schematicId,proto3" json:"schematic_id,omitempty"`
 	BootstrapToken string                 `protobuf:"bytes,9,opt,name=bootstrap_token,json=bootstrapToken,proto3" json:"bootstrap_token,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Set to attach a policy; an explicit empty string detaches it.
+	RolloutPolicyId *string `protobuf:"bytes,10,opt,name=rollout_policy_id,json=rolloutPolicyId,proto3,oneof" json:"rollout_policy_id,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *UpdatePoolRequest) Reset() {
@@ -562,6 +581,13 @@ func (x *UpdatePoolRequest) GetSchematicId() string {
 func (x *UpdatePoolRequest) GetBootstrapToken() string {
 	if x != nil {
 		return x.BootstrapToken
+	}
+	return ""
+}
+
+func (x *UpdatePoolRequest) GetRolloutPolicyId() string {
+	if x != nil && x.RolloutPolicyId != nil {
+		return *x.RolloutPolicyId
 	}
 	return ""
 }
@@ -822,7 +848,7 @@ var File_sigils_v1_pool_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_pool_proto_rawDesc = "" +
 	"\n" +
-	"\x14sigils/v1/pool.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"\xc3\x03\n" +
+	"\x14sigils/v1/pool.proto\x12\tsigils.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x17sigils/v1/options.proto\"\xef\x03\n" +
 	"\vMachinePool\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
@@ -837,10 +863,11 @@ const file_sigils_v1_pool_proto_rawDesc = "" +
 	"created_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
 	"updated_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x1a9\n" +
+	" \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12*\n" +
+	"\x11rollout_policy_id\x18\v \x01(\tR\x0frolloutPolicyId\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf2\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9e\x03\n" +
 	"\x11CreatePoolRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
@@ -850,7 +877,8 @@ const file_sigils_v1_pool_proto_rawDesc = "" +
 	"\x10topology_node_id\x18\x05 \x01(\tR\x0etopologyNodeId\x12@\n" +
 	"\x06labels\x18\x06 \x03(\v2(.sigils.v1.CreatePoolRequest.LabelsEntryR\x06labels\x12!\n" +
 	"\fschematic_id\x18\a \x01(\tR\vschematicId\x12'\n" +
-	"\x0fbootstrap_token\x18\b \x01(\tR\x0ebootstrapToken\x1a9\n" +
+	"\x0fbootstrap_token\x18\b \x01(\tR\x0ebootstrapToken\x12*\n" +
+	"\x11rollout_policy_id\x18\t \x01(\tR\x0frolloutPolicyId\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"@\n" +
@@ -863,7 +891,7 @@ const file_sigils_v1_pool_proto_rawDesc = "" +
 	"\x04pool\x18\x01 \x01(\v2\x16.sigils.v1.MachinePoolR\x04pool\"\x12\n" +
 	"\x10ListPoolsRequest\"A\n" +
 	"\x11ListPoolsResponse\x12,\n" +
-	"\x05pools\x18\x01 \x03(\v2\x16.sigils.v1.MachinePoolR\x05pools\"\x82\x03\n" +
+	"\x05pools\x18\x01 \x03(\v2\x16.sigils.v1.MachinePoolR\x05pools\"\xc9\x03\n" +
 	"\x11UpdatePoolRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
@@ -874,10 +902,13 @@ const file_sigils_v1_pool_proto_rawDesc = "" +
 	"\x10topology_node_id\x18\x06 \x01(\tR\x0etopologyNodeId\x12@\n" +
 	"\x06labels\x18\a \x03(\v2(.sigils.v1.UpdatePoolRequest.LabelsEntryR\x06labels\x12!\n" +
 	"\fschematic_id\x18\b \x01(\tR\vschematicId\x12'\n" +
-	"\x0fbootstrap_token\x18\t \x01(\tR\x0ebootstrapToken\x1a9\n" +
+	"\x0fbootstrap_token\x18\t \x01(\tR\x0ebootstrapToken\x12/\n" +
+	"\x11rollout_policy_id\x18\n" +
+	" \x01(\tH\x00R\x0frolloutPolicyId\x88\x01\x01\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"@\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x14\n" +
+	"\x12_rollout_policy_id\"@\n" +
 	"\x12UpdatePoolResponse\x12*\n" +
 	"\x04pool\x18\x01 \x01(\v2\x16.sigils.v1.MachinePoolR\x04pool\"9\n" +
 	"\x11DeletePoolRequest\x12\x0e\n" +
@@ -978,6 +1009,7 @@ func file_sigils_v1_pool_proto_init() {
 		return
 	}
 	file_sigils_v1_options_proto_init()
+	file_sigils_v1_pool_proto_msgTypes[7].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

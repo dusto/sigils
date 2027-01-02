@@ -780,9 +780,15 @@ func (h *MachinePoolHandler) CreatePool(ctx context.Context, req *connect.Reques
 		TopologyNodeID:     ptrStr(req.Msg.GetTopologyNodeId()),
 		Labels:             req.Msg.GetLabels(),
 		SchematicID:        req.Msg.GetSchematicId(),
+		RolloutPolicyID:    ptrStr(req.Msg.GetRolloutPolicyId()),
 		BootstrapTokenHash: tokenHash,
 	}
-	if err := h.store.CreateMachinePool(ctx, p); err != nil {
+	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+		if err := validatePolicyRef(ctx, tx, req.Msg.GetRolloutPolicyId()); err != nil {
+			return err
+		}
+		return tx.CreateMachinePool(ctx, p)
+	}); err != nil {
 		return nil, toConnectErr(err)
 	}
 	return connect.NewResponse(&sigilsv1.CreatePoolResponse{Pool: protoPool(p)}), nil
@@ -847,6 +853,12 @@ func (h *MachinePoolHandler) UpdatePool(ctx context.Context, req *connect.Reques
 		}
 		if req.Msg.GetBootstrapToken() != "" {
 			p.BootstrapTokenHash = sigilscrypto.SHA384Hex([]byte(req.Msg.GetBootstrapToken()))
+		}
+		if req.Msg.RolloutPolicyId != nil {
+			if err := validatePolicyRef(ctx, tx, req.Msg.GetRolloutPolicyId()); err != nil {
+				return err
+			}
+			p.RolloutPolicyID = ptrStr(req.Msg.GetRolloutPolicyId())
 		}
 		if err := tx.UpdateMachinePool(ctx, p); err != nil {
 			return err

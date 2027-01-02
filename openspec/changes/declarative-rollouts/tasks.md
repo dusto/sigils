@@ -19,7 +19,7 @@ One PR per slice, stacked in order. Each slice ships the metrics for the code it
    mid-upgrade, path-check against the lowest observed version with an SDK-chosen order, and add the §2b
    `missing_extension` edit gate (also on `SchematicRule` writes). Adds `sigils_render_version_fallback_total` and
    `sigils_extension_check_rejections_total{stage="edit"}`.
-6. [ ] Planner (`internal/rollout`): policies, hop chains, per-hop `S-0014` checks, the §2b artifact gate, Talos/K8s
+6. [x] Planner (`internal/rollout`): policies, hop chains, per-hop `S-0014` checks, the §2b artifact gate, Talos/K8s
    ordering, nested levels and budgets, canary, violations as data, and the `failure_domain_kind` mapping.
    `RolloutService.PlanRollout` plus policy CRUD, `sigils rollout plan`, `sigils rollout-policy`. Adds
    `sigils_rollout_planner_duration_seconds`.

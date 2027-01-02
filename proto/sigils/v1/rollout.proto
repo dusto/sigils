@@ -1,0 +1,197 @@
+syntax = "proto3";
+
+package sigils.v1;
+
+import "google/protobuf/timestamp.proto";
+import "sigils/v1/options.proto";
+
+// RolloutPolicy is a named rollout policy (S-0015). spec_json holds the policy spec (triggers,
+// maintenance windows, control-plane and worker limits, nested topology levels, canary, soaks,
+// health, retries, catchup). Policies never carry version fields (S-0014 R1).
+message RolloutPolicy {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  // Normalized policy spec as JSON.
+  string spec_json = 4;
+  google.protobuf.Timestamp created_at = 5;
+  google.protobuf.Timestamp updated_at = 6;
+}
+
+message CreateRolloutPolicyRequest {
+  string name = 1;
+  string description = 2;
+  // Policy spec in JSON or YAML.
+  string spec = 3;
+}
+
+message CreateRolloutPolicyResponse {
+  RolloutPolicy policy = 1;
+}
+
+message GetRolloutPolicyRequest {
+  string id = 1;
+  string name = 2;
+}
+
+message GetRolloutPolicyResponse {
+  RolloutPolicy policy = 1;
+}
+
+message ListRolloutPoliciesRequest {}
+
+message ListRolloutPoliciesResponse {
+  repeated RolloutPolicy policies = 1;
+}
+
+message UpdateRolloutPolicyRequest {
+  string id = 1;
+  string name = 2;
+  optional string description = 3;
+  // Replaces the spec when set (JSON or YAML).
+  string spec = 4;
+}
+
+message UpdateRolloutPolicyResponse {
+  RolloutPolicy policy = 1;
+}
+
+message DeleteRolloutPolicyRequest {
+  string id = 1;
+}
+
+message DeleteRolloutPolicyResponse {}
+
+// RolloutHop is one install step of a machine's hop chain.
+message RolloutHop {
+  string talos_version = 1;
+  // Kubernetes version rendered during the hop when it differs from the cluster's (catch-up).
+  string kubernetes_version = 2;
+}
+
+message PlannedMachine {
+  string machine_id = 1;
+  string name = 2;
+  string role = 3;
+  string from_version = 4;
+  repeated RolloutHop hops = 5;
+  // "upgrade" or "reprovision".
+  string action = 6;
+  // Innermost policy-level topology path of the machine.
+  string domain = 7;
+}
+
+message RolloutWave {
+  int32 index = 1;
+  // "canary", "control_plane", "workers", or "cluster" (Kubernetes).
+  string phase = 2;
+  repeated PlannedMachine machines = 3;
+  repeated string domains = 4;
+  int32 budget_used = 5;
+}
+
+message SkippedMachine {
+  string machine_id = 1;
+  string name = 2;
+  string reason = 3;
+}
+
+message RolloutViolation {
+  // budget, etcd_margin, unplaced, version_check, above_ceiling, no_intermediate_release,
+  // missing_extension, extension_data_missing, cp_catchup_incompatible, canary, catchup, order.
+  string constraint = 1;
+  // "blocking", "warning", or "info".
+  string severity = 2;
+  string message = 3;
+  repeated string machine_ids = 4;
+}
+
+message RolloutPlan {
+  // "talos" or "kubernetes".
+  string kind = 1;
+  string target_talos_version = 2;
+  string target_kubernetes_version = 3;
+  repeated RolloutWave waves = 4;
+  repeated SkippedMachine skipped = 5;
+  repeated RolloutViolation violations = 6;
+  // Releases whose Image Factory artifact data must be fetched before the rollout can proceed.
+  repeated string fetch_artifacts = 7;
+  bool blocked = 8;
+  string blocked_reason = 9;
+  int32 targeted = 10;
+  int32 remaining = 11;
+  // Component order when both versions change: "talos_first" or "kubernetes_first".
+  string order = 12;
+}
+
+message PlanRolloutRequest {
+  string cluster_id = 1;
+  // "talos" or "kubernetes"; empty lets the SDK-derived order choose.
+  string kind = 2;
+  // Hypothetical targets; empty uses the cluster's desired versions.
+  string target_talos_version = 3;
+  string target_kubernetes_version = 4;
+  // Hypothetical policy: an existing policy, or an inline spec (JSON or YAML).
+  string rollout_policy_id = 5;
+  string policy_spec = 6;
+  // Preview the legacy UpgradeTalos mapping (mutually exclusive with the policy fields).
+  string failure_domain_kind = 7;
+  int32 max_concurrency_per_domain = 8;
+}
+
+message PlanRolloutResponse {
+  RolloutPlan plan = 1;
+  // The effective policy the plan used, as JSON.
+  string policy_json = 2;
+}
+
+service RolloutService {
+  rpc PlanRollout(PlanRolloutRequest) returns (PlanRolloutResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "rollout"
+    };
+  }
+  rpc CreateRolloutPolicy(CreateRolloutPolicyRequest) returns (CreateRolloutPolicyResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "rollout_policy"
+    };
+  }
+  rpc GetRolloutPolicy(GetRolloutPolicyRequest) returns (GetRolloutPolicyResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "rollout_policy"
+    };
+  }
+  rpc ListRolloutPolicies(ListRolloutPoliciesRequest) returns (ListRolloutPoliciesResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "rollout_policy"
+    };
+  }
+  rpc UpdateRolloutPolicy(UpdateRolloutPolicyRequest) returns (UpdateRolloutPolicyResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "rollout_policy"
+    };
+  }
+  rpc DeleteRolloutPolicy(DeleteRolloutPolicyRequest) returns (DeleteRolloutPolicyResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "rollout_policy"
+    };
+  }
+}

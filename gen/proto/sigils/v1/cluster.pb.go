@@ -117,8 +117,10 @@ type Cluster struct {
 	Revision             int64                  `protobuf:"varint,15,opt,name=revision,proto3" json:"revision,omitempty"`
 	CreatedAt            *timestamppb.Timestamp `protobuf:"bytes,16,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	UpdatedAt            *timestamppb.Timestamp `protobuf:"bytes,17,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// IaC-owned RolloutPolicy attachment; empty uses the built-in default (manual trigger) (S-0015).
+	RolloutPolicyId string `protobuf:"bytes,18,opt,name=rollout_policy_id,json=rolloutPolicyId,proto3" json:"rollout_policy_id,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *Cluster) Reset() {
@@ -270,6 +272,13 @@ func (x *Cluster) GetUpdatedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *Cluster) GetRolloutPolicyId() string {
+	if x != nil {
+		return x.RolloutPolicyId
+	}
+	return ""
+}
+
 type CreateClusterRequest struct {
 	state                protoimpl.MessageState `protogen:"open.v1"`
 	Name                 string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
@@ -286,6 +295,7 @@ type CreateClusterRequest struct {
 	AutoHostnameConfig   bool                   `protobuf:"varint,12,opt,name=auto_hostname_config,json=autoHostnameConfig,proto3" json:"auto_hostname_config,omitempty"`
 	ReconcilePolicy      string                 `protobuf:"bytes,13,opt,name=reconcile_policy,json=reconcilePolicy,proto3" json:"reconcile_policy,omitempty"`
 	Force                bool                   `protobuf:"varint,14,opt,name=force,proto3" json:"force,omitempty"`
+	RolloutPolicyId      string                 `protobuf:"bytes,15,opt,name=rollout_policy_id,json=rolloutPolicyId,proto3" json:"rollout_policy_id,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -416,6 +426,13 @@ func (x *CreateClusterRequest) GetForce() bool {
 		return x.Force
 	}
 	return false
+}
+
+func (x *CreateClusterRequest) GetRolloutPolicyId() string {
+	if x != nil {
+		return x.RolloutPolicyId
+	}
+	return ""
 }
 
 type CreateClusterResponse struct {
@@ -831,8 +848,10 @@ type UpdateClusterRequest struct {
 	AutoHostnameConfig   *bool                  `protobuf:"varint,13,opt,name=auto_hostname_config,json=autoHostnameConfig,proto3,oneof" json:"auto_hostname_config,omitempty"`
 	ReconcilePolicy      string                 `protobuf:"bytes,14,opt,name=reconcile_policy,json=reconcilePolicy,proto3" json:"reconcile_policy,omitempty"`
 	Force                bool                   `protobuf:"varint,15,opt,name=force,proto3" json:"force,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Set to attach a policy; an explicit empty string detaches it.
+	RolloutPolicyId *string `protobuf:"bytes,16,opt,name=rollout_policy_id,json=rolloutPolicyId,proto3,oneof" json:"rollout_policy_id,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *UpdateClusterRequest) Reset() {
@@ -968,6 +987,13 @@ func (x *UpdateClusterRequest) GetForce() bool {
 		return x.Force
 	}
 	return false
+}
+
+func (x *UpdateClusterRequest) GetRolloutPolicyId() string {
+	if x != nil && x.RolloutPolicyId != nil {
+		return *x.RolloutPolicyId
+	}
+	return ""
 }
 
 type UpdateClusterResponse struct {
@@ -1432,7 +1458,7 @@ const file_sigils_v1_cluster_proto_rawDesc = "" +
 	"\x10include_prefixes\x18\x02 \x03(\tR\x0fincludePrefixes\x12)\n" +
 	"\x10exclude_prefixes\x18\x03 \x03(\tR\x0fexcludePrefixes\x12!\n" +
 	"\finclude_keys\x18\x04 \x03(\tR\vincludeKeys\x12!\n" +
-	"\fexclude_keys\x18\x05 \x03(\tR\vexcludeKeys\"\xce\a\n" +
+	"\fexclude_keys\x18\x05 \x03(\tR\vexcludeKeys\"\xfa\a\n" +
 	"\aCluster\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
@@ -1453,13 +1479,14 @@ const file_sigils_v1_cluster_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\x10 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
-	"updated_at\x18\x11 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x1aG\n" +
+	"updated_at\x18\x11 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12*\n" +
+	"\x11rollout_policy_id\x18\x12 \x01(\tR\x0frolloutPolicyId\x1aG\n" +
 	"\x19ControlplaneSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
 	"\x13WorkerSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xe9\x06\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x95\a\n" +
 	"\x14CreateClusterRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1a\n" +
 	"\bendpoint\x18\x02 \x01(\tR\bendpoint\x12#\n" +
@@ -1475,7 +1502,8 @@ const file_sigils_v1_cluster_proto_rawDesc = "" +
 	"\x0ek8s_label_sync\x18\v \x01(\v2\x1d.sigils.v1.K8sLabelSyncConfigR\fk8sLabelSync\x120\n" +
 	"\x14auto_hostname_config\x18\f \x01(\bR\x12autoHostnameConfig\x12)\n" +
 	"\x10reconcile_policy\x18\r \x01(\tR\x0freconcilePolicy\x12\x14\n" +
-	"\x05force\x18\x0e \x01(\bR\x05force\x1aG\n" +
+	"\x05force\x18\x0e \x01(\bR\x05force\x12*\n" +
+	"\x11rollout_policy_id\x18\x0f \x01(\tR\x0frolloutPolicyId\x1aG\n" +
 	"\x19ControlplaneSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
@@ -1513,7 +1541,7 @@ const file_sigils_v1_cluster_proto_rawDesc = "" +
 	"\acluster\x18\x01 \x01(\v2\x12.sigils.v1.ClusterR\acluster\"\x15\n" +
 	"\x13ListClustersRequest\"F\n" +
 	"\x14ListClustersResponse\x12.\n" +
-	"\bclusters\x18\x01 \x03(\v2\x12.sigils.v1.ClusterR\bclusters\"\x97\a\n" +
+	"\bclusters\x18\x01 \x03(\v2\x12.sigils.v1.ClusterR\bclusters\"\xde\a\n" +
 	"\x14UpdateClusterRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
@@ -1530,14 +1558,16 @@ const file_sigils_v1_cluster_proto_rawDesc = "" +
 	"\x0ek8s_label_sync\x18\f \x01(\v2\x1d.sigils.v1.K8sLabelSyncConfigR\fk8sLabelSync\x125\n" +
 	"\x14auto_hostname_config\x18\r \x01(\bH\x00R\x12autoHostnameConfig\x88\x01\x01\x12)\n" +
 	"\x10reconcile_policy\x18\x0e \x01(\tR\x0freconcilePolicy\x12\x14\n" +
-	"\x05force\x18\x0f \x01(\bR\x05force\x1aG\n" +
+	"\x05force\x18\x0f \x01(\bR\x05force\x12/\n" +
+	"\x11rollout_policy_id\x18\x10 \x01(\tH\x01R\x0frolloutPolicyId\x88\x01\x01\x1aG\n" +
 	"\x19ControlplaneSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
 	"\x13WorkerSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x17\n" +
-	"\x15_auto_hostname_config\"E\n" +
+	"\x15_auto_hostname_configB\x14\n" +
+	"\x12_rollout_policy_id\"E\n" +
 	"\x15UpdateClusterResponse\x12,\n" +
 	"\acluster\x18\x01 \x01(\v2\x12.sigils.v1.ClusterR\acluster\"<\n" +
 	"\x14DeleteClusterRequest\x12\x0e\n" +

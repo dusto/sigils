@@ -32,6 +32,8 @@ message Cluster {
   int64 revision = 15;
   google.protobuf.Timestamp created_at = 16;
   google.protobuf.Timestamp updated_at = 17;
+  // IaC-owned RolloutPolicy attachment; empty uses the built-in default (manual trigger) (S-0015).
+  string rollout_policy_id = 18;
 }
 
 message CreateClusterRequest {
@@ -49,6 +51,7 @@ message CreateClusterRequest {
   bool auto_hostname_config = 12;
   string reconcile_policy = 13;
   bool force = 14;
+  string rollout_policy_id = 15;
 }
 
 message CreateClusterResponse {
@@ -105,6 +108,8 @@ message UpdateClusterRequest {
   optional bool auto_hostname_config = 13;
   string reconcile_policy = 14;
   bool force = 15;
+  // Set to attach a policy; an explicit empty string detaches it.
+  optional string rollout_policy_id = 16;
 }
 
 message UpdateClusterResponse {
