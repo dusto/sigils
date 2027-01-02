@@ -19,7 +19,7 @@ const ReprovisionOptOutLabel = "sigils.io/reprovision"
 // PlanRequest describes a plan to compute against live store state.
 type PlanRequest struct {
 	Cluster *store.Cluster
-	// Kind is KindTalos or KindKubernetes; empty chooses by the SDK order (§2).
+	// Kind is KindTalos or KindKubernetes; empty chooses by the SDK order.
 	Kind string
 	// Target overrides desired versions (hypothetical dry runs); empty fields use desired.
 	Target Pair

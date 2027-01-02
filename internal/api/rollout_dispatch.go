@@ -87,6 +87,20 @@ func (h *OperationsHandler) DispatchRolloutStep(ctx context.Context, req rollout
 		progress["upgrade_waves"] = []map[string]any{{"domain_id": "rollout-wave", "domain": "rollout-wave", "machine_ids": ids}}
 		// The planner already bounded the wave; the executor runs its workers together.
 		execReq.MaxConcurrencyPerDomain = int32(min(max(req.Concurrency, 1), len(ids))) //nolint:gosec // bounded by the wave size
+	case "REPROVISION":
+		if len(machines) != 1 || strings.EqualFold(machines[0].Role, "controlplane") {
+			return "", fmt.Errorf("%w: a reprovision takes exactly one worker", store.ErrInvalidArgument)
+		}
+		res, err := h.engine.ResolveMachineUpgradeTarget(ctx, machines[0].ID, req.TargetVersion)
+		if err != nil {
+			return "", err
+		}
+		progress["upgrade_targets"] = map[string]any{machines[0].ID: map[string]any{
+			"installer_image": res.InstallerImage, "schematic_id": res.SchematicID, "target_version": req.TargetVersion,
+			"role": machines[0].Role, "name": machines[0].Name,
+		}}
+		progress["wipe_system_labels"] = req.WipeLabels
+		execReq.WipeSystemLabels = req.WipeLabels
 	case "UPGRADE_KUBERNETES":
 	default:
 		return "", fmt.Errorf("%w: unsupported rollout operation %q", store.ErrInvalidArgument, req.OperationKind)

@@ -2790,6 +2790,102 @@ func (x *SetClusterRolloutHoldResponse) GetHold() *ClusterRolloutHold {
 	return nil
 }
 
+type ApproveRolloutMachineRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	MachineId     string                 `protobuf:"bytes,2,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApproveRolloutMachineRequest) Reset() {
+	*x = ApproveRolloutMachineRequest{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[44]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApproveRolloutMachineRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApproveRolloutMachineRequest) ProtoMessage() {}
+
+func (x *ApproveRolloutMachineRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[44]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApproveRolloutMachineRequest.ProtoReflect.Descriptor instead.
+func (*ApproveRolloutMachineRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{44}
+}
+
+func (x *ApproveRolloutMachineRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *ApproveRolloutMachineRequest) GetMachineId() string {
+	if x != nil {
+		return x.MachineId
+	}
+	return ""
+}
+
+type ApproveRolloutMachineResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rollout       *Rollout               `protobuf:"bytes,1,opt,name=rollout,proto3" json:"rollout,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApproveRolloutMachineResponse) Reset() {
+	*x = ApproveRolloutMachineResponse{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[45]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApproveRolloutMachineResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApproveRolloutMachineResponse) ProtoMessage() {}
+
+func (x *ApproveRolloutMachineResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[45]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApproveRolloutMachineResponse.ProtoReflect.Descriptor instead.
+func (*ApproveRolloutMachineResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{45}
+}
+
+func (x *ApproveRolloutMachineResponse) GetRollout() *Rollout {
+	if x != nil {
+		return x.Rollout
+	}
+	return nil
+}
+
 var File_sigils_v1_rollout_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_rollout_proto_rawDesc = "" +
@@ -3020,7 +3116,13 @@ const file_sigils_v1_rollout_proto_rawDesc = "" +
 	"\x06reason\x18\x03 \x01(\tR\x06reason\x120\n" +
 	"\x05until\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\x05until\"R\n" +
 	"\x1dSetClusterRolloutHoldResponse\x121\n" +
-	"\x04hold\x18\x01 \x01(\v2\x1d.sigils.v1.ClusterRolloutHoldR\x04hold2\xea\x0f\n" +
+	"\x04hold\x18\x01 \x01(\v2\x1d.sigils.v1.ClusterRolloutHoldR\x04hold\"M\n" +
+	"\x1cApproveRolloutMachineRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1d\n" +
+	"\n" +
+	"machine_id\x18\x02 \x01(\tR\tmachineId\"M\n" +
+	"\x1dApproveRolloutMachineResponse\x12,\n" +
+	"\arollout\x18\x01 \x01(\v2\x12.sigils.v1.RolloutR\arollout2\xb3\x11\n" +
 	"\x0eRolloutService\x12d\n" +
 	"\vPlanRollout\x12\x1d.sigils.v1.PlanRolloutRequest\x1a\x1e.sigils.v1.PlanRolloutResponse\"\x16\x8a\xb5\x18\x12\n" +
 	"\x03\x01\x02\x03\x18\x01 \x01*\arollout\x12\x80\x01\n" +
@@ -3056,7 +3158,9 @@ const file_sigils_v1_rollout_proto_rawDesc = "" +
 	"\x12SkipRolloutMachine\x12$.sigils.v1.SkipRolloutMachineRequest\x1a%.sigils.v1.SkipRolloutMachineResponse\"\x13\x8a\xb5\x18\x0f\n" +
 	"\x02\x01\x02 \x02*\arollout\x12\x7f\n" +
 	"\x15SetClusterRolloutHold\x12'.sigils.v1.SetClusterRolloutHoldRequest\x1a(.sigils.v1.SetClusterRolloutHoldResponse\"\x13\x8a\xb5\x18\x0f\n" +
-	"\x02\x01\x02 \x02*\aclusterB\x98\x01\n" +
+	"\x02\x01\x02 \x02*\acluster\x12\xc6\x01\n" +
+	"\x15ApproveRolloutMachine\x12'.sigils.v1.ApproveRolloutMachineRequest\x1a(.sigils.v1.ApproveRolloutMachineResponse\"Z\x8a\xb5\x18V\n" +
+	"\x02\x01\x02 \x02*\arolloutJEReleases a reprovision that wipes Talos system partitions (S-0015 R8)B\x98\x01\n" +
 	"\rcom.sigils.v1B\fRolloutProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -3072,7 +3176,7 @@ func file_sigils_v1_rollout_proto_rawDescGZIP() []byte {
 	return file_sigils_v1_rollout_proto_rawDescData
 }
 
-var file_sigils_v1_rollout_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
+var file_sigils_v1_rollout_proto_msgTypes = make([]protoimpl.MessageInfo, 46)
 var file_sigils_v1_rollout_proto_goTypes = []any{
 	(*RolloutPolicy)(nil),                 // 0: sigils.v1.RolloutPolicy
 	(*CreateRolloutPolicyRequest)(nil),    // 1: sigils.v1.CreateRolloutPolicyRequest
@@ -3118,12 +3222,14 @@ var file_sigils_v1_rollout_proto_goTypes = []any{
 	(*SkipRolloutMachineRequest)(nil),     // 41: sigils.v1.SkipRolloutMachineRequest
 	(*SetClusterRolloutHoldRequest)(nil),  // 42: sigils.v1.SetClusterRolloutHoldRequest
 	(*SetClusterRolloutHoldResponse)(nil), // 43: sigils.v1.SetClusterRolloutHoldResponse
-	(*timestamppb.Timestamp)(nil),         // 44: google.protobuf.Timestamp
-	(*ClusterRolloutHold)(nil),            // 45: sigils.v1.ClusterRolloutHold
+	(*ApproveRolloutMachineRequest)(nil),  // 44: sigils.v1.ApproveRolloutMachineRequest
+	(*ApproveRolloutMachineResponse)(nil), // 45: sigils.v1.ApproveRolloutMachineResponse
+	(*timestamppb.Timestamp)(nil),         // 46: google.protobuf.Timestamp
+	(*ClusterRolloutHold)(nil),            // 47: sigils.v1.ClusterRolloutHold
 }
 var file_sigils_v1_rollout_proto_depIdxs = []int32{
-	44, // 0: sigils.v1.RolloutPolicy.created_at:type_name -> google.protobuf.Timestamp
-	44, // 1: sigils.v1.RolloutPolicy.updated_at:type_name -> google.protobuf.Timestamp
+	46, // 0: sigils.v1.RolloutPolicy.created_at:type_name -> google.protobuf.Timestamp
+	46, // 1: sigils.v1.RolloutPolicy.updated_at:type_name -> google.protobuf.Timestamp
 	0,  // 2: sigils.v1.CreateRolloutPolicyResponse.policy:type_name -> sigils.v1.RolloutPolicy
 	0,  // 3: sigils.v1.GetRolloutPolicyResponse.policy:type_name -> sigils.v1.RolloutPolicy
 	0,  // 4: sigils.v1.ListRolloutPoliciesResponse.policies:type_name -> sigils.v1.RolloutPolicy
@@ -3135,18 +3241,18 @@ var file_sigils_v1_rollout_proto_depIdxs = []int32{
 	15, // 10: sigils.v1.RolloutPlan.violations:type_name -> sigils.v1.RolloutViolation
 	16, // 11: sigils.v1.PlanRolloutResponse.plan:type_name -> sigils.v1.RolloutPlan
 	11, // 12: sigils.v1.RolloutMachine.hops:type_name -> sigils.v1.RolloutHop
-	44, // 13: sigils.v1.RolloutMachine.started_at:type_name -> google.protobuf.Timestamp
-	44, // 14: sigils.v1.RolloutMachine.finished_at:type_name -> google.protobuf.Timestamp
-	44, // 15: sigils.v1.SuppressedTarget.created_at:type_name -> google.protobuf.Timestamp
-	44, // 16: sigils.v1.Rollout.state_entered_at:type_name -> google.protobuf.Timestamp
+	46, // 13: sigils.v1.RolloutMachine.started_at:type_name -> google.protobuf.Timestamp
+	46, // 14: sigils.v1.RolloutMachine.finished_at:type_name -> google.protobuf.Timestamp
+	46, // 15: sigils.v1.SuppressedTarget.created_at:type_name -> google.protobuf.Timestamp
+	46, // 16: sigils.v1.Rollout.state_entered_at:type_name -> google.protobuf.Timestamp
 	19, // 17: sigils.v1.Rollout.machines:type_name -> sigils.v1.RolloutMachine
 	14, // 18: sigils.v1.Rollout.skipped:type_name -> sigils.v1.SkippedMachine
 	15, // 19: sigils.v1.Rollout.blocked_violations:type_name -> sigils.v1.RolloutViolation
 	20, // 20: sigils.v1.Rollout.suppressed_target:type_name -> sigils.v1.SuppressedTarget
-	44, // 21: sigils.v1.Rollout.soak_until:type_name -> google.protobuf.Timestamp
-	44, // 22: sigils.v1.Rollout.created_at:type_name -> google.protobuf.Timestamp
-	44, // 23: sigils.v1.Rollout.updated_at:type_name -> google.protobuf.Timestamp
-	44, // 24: sigils.v1.Rollout.finished_at:type_name -> google.protobuf.Timestamp
+	46, // 21: sigils.v1.Rollout.soak_until:type_name -> google.protobuf.Timestamp
+	46, // 22: sigils.v1.Rollout.created_at:type_name -> google.protobuf.Timestamp
+	46, // 23: sigils.v1.Rollout.updated_at:type_name -> google.protobuf.Timestamp
+	46, // 24: sigils.v1.Rollout.finished_at:type_name -> google.protobuf.Timestamp
 	21, // 25: sigils.v1.GetRolloutResponse.rollout:type_name -> sigils.v1.Rollout
 	21, // 26: sigils.v1.ListRolloutsResponse.rollouts:type_name -> sigils.v1.Rollout
 	21, // 27: sigils.v1.WatchRolloutResponse.rollout:type_name -> sigils.v1.Rollout
@@ -3156,47 +3262,50 @@ var file_sigils_v1_rollout_proto_depIdxs = []int32{
 	21, // 31: sigils.v1.AbortRolloutResponse.rollout:type_name -> sigils.v1.Rollout
 	21, // 32: sigils.v1.RetryRolloutMachineResponse.rollout:type_name -> sigils.v1.Rollout
 	21, // 33: sigils.v1.SkipRolloutMachineResponse.rollout:type_name -> sigils.v1.Rollout
-	44, // 34: sigils.v1.SetClusterRolloutHoldRequest.until:type_name -> google.protobuf.Timestamp
-	45, // 35: sigils.v1.SetClusterRolloutHoldResponse.hold:type_name -> sigils.v1.ClusterRolloutHold
-	17, // 36: sigils.v1.RolloutService.PlanRollout:input_type -> sigils.v1.PlanRolloutRequest
-	1,  // 37: sigils.v1.RolloutService.CreateRolloutPolicy:input_type -> sigils.v1.CreateRolloutPolicyRequest
-	3,  // 38: sigils.v1.RolloutService.GetRolloutPolicy:input_type -> sigils.v1.GetRolloutPolicyRequest
-	5,  // 39: sigils.v1.RolloutService.ListRolloutPolicies:input_type -> sigils.v1.ListRolloutPoliciesRequest
-	7,  // 40: sigils.v1.RolloutService.UpdateRolloutPolicy:input_type -> sigils.v1.UpdateRolloutPolicyRequest
-	9,  // 41: sigils.v1.RolloutService.DeleteRolloutPolicy:input_type -> sigils.v1.DeleteRolloutPolicyRequest
-	22, // 42: sigils.v1.RolloutService.GetRollout:input_type -> sigils.v1.GetRolloutRequest
-	24, // 43: sigils.v1.RolloutService.ListRollouts:input_type -> sigils.v1.ListRolloutsRequest
-	26, // 44: sigils.v1.RolloutService.WatchRollout:input_type -> sigils.v1.WatchRolloutRequest
-	28, // 45: sigils.v1.RolloutService.ApproveRollout:input_type -> sigils.v1.ApproveRolloutRequest
-	29, // 46: sigils.v1.RolloutService.PauseRollout:input_type -> sigils.v1.PauseRolloutRequest
-	30, // 47: sigils.v1.RolloutService.ResumeRollout:input_type -> sigils.v1.ResumeRolloutRequest
-	31, // 48: sigils.v1.RolloutService.AbortRollout:input_type -> sigils.v1.AbortRolloutRequest
-	38, // 49: sigils.v1.RolloutService.RetryRollout:input_type -> sigils.v1.RetryRolloutRequest
-	40, // 50: sigils.v1.RolloutService.RetryRolloutMachine:input_type -> sigils.v1.RetryRolloutMachineRequest
-	41, // 51: sigils.v1.RolloutService.SkipRolloutMachine:input_type -> sigils.v1.SkipRolloutMachineRequest
-	42, // 52: sigils.v1.RolloutService.SetClusterRolloutHold:input_type -> sigils.v1.SetClusterRolloutHoldRequest
-	18, // 53: sigils.v1.RolloutService.PlanRollout:output_type -> sigils.v1.PlanRolloutResponse
-	2,  // 54: sigils.v1.RolloutService.CreateRolloutPolicy:output_type -> sigils.v1.CreateRolloutPolicyResponse
-	4,  // 55: sigils.v1.RolloutService.GetRolloutPolicy:output_type -> sigils.v1.GetRolloutPolicyResponse
-	6,  // 56: sigils.v1.RolloutService.ListRolloutPolicies:output_type -> sigils.v1.ListRolloutPoliciesResponse
-	8,  // 57: sigils.v1.RolloutService.UpdateRolloutPolicy:output_type -> sigils.v1.UpdateRolloutPolicyResponse
-	10, // 58: sigils.v1.RolloutService.DeleteRolloutPolicy:output_type -> sigils.v1.DeleteRolloutPolicyResponse
-	23, // 59: sigils.v1.RolloutService.GetRollout:output_type -> sigils.v1.GetRolloutResponse
-	25, // 60: sigils.v1.RolloutService.ListRollouts:output_type -> sigils.v1.ListRolloutsResponse
-	27, // 61: sigils.v1.RolloutService.WatchRollout:output_type -> sigils.v1.WatchRolloutResponse
-	32, // 62: sigils.v1.RolloutService.ApproveRollout:output_type -> sigils.v1.ApproveRolloutResponse
-	33, // 63: sigils.v1.RolloutService.PauseRollout:output_type -> sigils.v1.PauseRolloutResponse
-	34, // 64: sigils.v1.RolloutService.ResumeRollout:output_type -> sigils.v1.ResumeRolloutResponse
-	35, // 65: sigils.v1.RolloutService.AbortRollout:output_type -> sigils.v1.AbortRolloutResponse
-	39, // 66: sigils.v1.RolloutService.RetryRollout:output_type -> sigils.v1.RetryRolloutResponse
-	36, // 67: sigils.v1.RolloutService.RetryRolloutMachine:output_type -> sigils.v1.RetryRolloutMachineResponse
-	37, // 68: sigils.v1.RolloutService.SkipRolloutMachine:output_type -> sigils.v1.SkipRolloutMachineResponse
-	43, // 69: sigils.v1.RolloutService.SetClusterRolloutHold:output_type -> sigils.v1.SetClusterRolloutHoldResponse
-	53, // [53:70] is the sub-list for method output_type
-	36, // [36:53] is the sub-list for method input_type
-	36, // [36:36] is the sub-list for extension type_name
-	36, // [36:36] is the sub-list for extension extendee
-	0,  // [0:36] is the sub-list for field type_name
+	46, // 34: sigils.v1.SetClusterRolloutHoldRequest.until:type_name -> google.protobuf.Timestamp
+	47, // 35: sigils.v1.SetClusterRolloutHoldResponse.hold:type_name -> sigils.v1.ClusterRolloutHold
+	21, // 36: sigils.v1.ApproveRolloutMachineResponse.rollout:type_name -> sigils.v1.Rollout
+	17, // 37: sigils.v1.RolloutService.PlanRollout:input_type -> sigils.v1.PlanRolloutRequest
+	1,  // 38: sigils.v1.RolloutService.CreateRolloutPolicy:input_type -> sigils.v1.CreateRolloutPolicyRequest
+	3,  // 39: sigils.v1.RolloutService.GetRolloutPolicy:input_type -> sigils.v1.GetRolloutPolicyRequest
+	5,  // 40: sigils.v1.RolloutService.ListRolloutPolicies:input_type -> sigils.v1.ListRolloutPoliciesRequest
+	7,  // 41: sigils.v1.RolloutService.UpdateRolloutPolicy:input_type -> sigils.v1.UpdateRolloutPolicyRequest
+	9,  // 42: sigils.v1.RolloutService.DeleteRolloutPolicy:input_type -> sigils.v1.DeleteRolloutPolicyRequest
+	22, // 43: sigils.v1.RolloutService.GetRollout:input_type -> sigils.v1.GetRolloutRequest
+	24, // 44: sigils.v1.RolloutService.ListRollouts:input_type -> sigils.v1.ListRolloutsRequest
+	26, // 45: sigils.v1.RolloutService.WatchRollout:input_type -> sigils.v1.WatchRolloutRequest
+	28, // 46: sigils.v1.RolloutService.ApproveRollout:input_type -> sigils.v1.ApproveRolloutRequest
+	29, // 47: sigils.v1.RolloutService.PauseRollout:input_type -> sigils.v1.PauseRolloutRequest
+	30, // 48: sigils.v1.RolloutService.ResumeRollout:input_type -> sigils.v1.ResumeRolloutRequest
+	31, // 49: sigils.v1.RolloutService.AbortRollout:input_type -> sigils.v1.AbortRolloutRequest
+	38, // 50: sigils.v1.RolloutService.RetryRollout:input_type -> sigils.v1.RetryRolloutRequest
+	40, // 51: sigils.v1.RolloutService.RetryRolloutMachine:input_type -> sigils.v1.RetryRolloutMachineRequest
+	41, // 52: sigils.v1.RolloutService.SkipRolloutMachine:input_type -> sigils.v1.SkipRolloutMachineRequest
+	42, // 53: sigils.v1.RolloutService.SetClusterRolloutHold:input_type -> sigils.v1.SetClusterRolloutHoldRequest
+	44, // 54: sigils.v1.RolloutService.ApproveRolloutMachine:input_type -> sigils.v1.ApproveRolloutMachineRequest
+	18, // 55: sigils.v1.RolloutService.PlanRollout:output_type -> sigils.v1.PlanRolloutResponse
+	2,  // 56: sigils.v1.RolloutService.CreateRolloutPolicy:output_type -> sigils.v1.CreateRolloutPolicyResponse
+	4,  // 57: sigils.v1.RolloutService.GetRolloutPolicy:output_type -> sigils.v1.GetRolloutPolicyResponse
+	6,  // 58: sigils.v1.RolloutService.ListRolloutPolicies:output_type -> sigils.v1.ListRolloutPoliciesResponse
+	8,  // 59: sigils.v1.RolloutService.UpdateRolloutPolicy:output_type -> sigils.v1.UpdateRolloutPolicyResponse
+	10, // 60: sigils.v1.RolloutService.DeleteRolloutPolicy:output_type -> sigils.v1.DeleteRolloutPolicyResponse
+	23, // 61: sigils.v1.RolloutService.GetRollout:output_type -> sigils.v1.GetRolloutResponse
+	25, // 62: sigils.v1.RolloutService.ListRollouts:output_type -> sigils.v1.ListRolloutsResponse
+	27, // 63: sigils.v1.RolloutService.WatchRollout:output_type -> sigils.v1.WatchRolloutResponse
+	32, // 64: sigils.v1.RolloutService.ApproveRollout:output_type -> sigils.v1.ApproveRolloutResponse
+	33, // 65: sigils.v1.RolloutService.PauseRollout:output_type -> sigils.v1.PauseRolloutResponse
+	34, // 66: sigils.v1.RolloutService.ResumeRollout:output_type -> sigils.v1.ResumeRolloutResponse
+	35, // 67: sigils.v1.RolloutService.AbortRollout:output_type -> sigils.v1.AbortRolloutResponse
+	39, // 68: sigils.v1.RolloutService.RetryRollout:output_type -> sigils.v1.RetryRolloutResponse
+	36, // 69: sigils.v1.RolloutService.RetryRolloutMachine:output_type -> sigils.v1.RetryRolloutMachineResponse
+	37, // 70: sigils.v1.RolloutService.SkipRolloutMachine:output_type -> sigils.v1.SkipRolloutMachineResponse
+	43, // 71: sigils.v1.RolloutService.SetClusterRolloutHold:output_type -> sigils.v1.SetClusterRolloutHoldResponse
+	45, // 72: sigils.v1.RolloutService.ApproveRolloutMachine:output_type -> sigils.v1.ApproveRolloutMachineResponse
+	55, // [55:73] is the sub-list for method output_type
+	37, // [37:55] is the sub-list for method input_type
+	37, // [37:37] is the sub-list for extension type_name
+	37, // [37:37] is the sub-list for extension extendee
+	0,  // [0:37] is the sub-list for field type_name
 }
 
 func init() { file_sigils_v1_rollout_proto_init() }
@@ -3213,7 +3322,7 @@ func file_sigils_v1_rollout_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sigils_v1_rollout_proto_rawDesc), len(file_sigils_v1_rollout_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   44,
+			NumMessages:   46,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

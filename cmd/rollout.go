@@ -158,14 +158,21 @@ func newRolloutWatchCmd(gf *globalFlags) *cobra.Command {
 func newRolloutActionCmds(gf *globalFlags) []*cobra.Command {
 	type action struct {
 		use, short string
-		machine    bool // --machine required / supported
-		run        func(ctx context.Context, cli *rolloutClients, id, machine, reason string) (proto.Message, error)
+		machine    bool // --machine supported
+		// optionalMachine leaves --machine optional.
+		optionalMachine bool
+		run             func(ctx context.Context, cli *rolloutClients, id, machine, reason string) (proto.Message, error)
 	}
 	actions := []action{
-		{use: "approve", short: "Approve a pending rollout (manual trigger)", run: func(ctx context.Context, c *rolloutClients, id, _, _ string) (proto.Message, error) {
-			r, err := c.rollout.ApproveRollout(ctx, connect.NewRequest(&sigilsv1.ApproveRolloutRequest{Id: id}))
-			return respMsg(r, err)
-		}},
+		{use: "approve", short: "Approve a pending rollout (manual trigger), or with --machine a reprovision awaiting approval", machine: true, optionalMachine: true,
+			run: func(ctx context.Context, c *rolloutClients, id, machine, _ string) (proto.Message, error) {
+				if machine != "" {
+					r, err := c.rollout.ApproveRolloutMachine(ctx, connect.NewRequest(&sigilsv1.ApproveRolloutMachineRequest{Id: id, MachineId: machine}))
+					return respMsg(r, err)
+				}
+				r, err := c.rollout.ApproveRollout(ctx, connect.NewRequest(&sigilsv1.ApproveRolloutRequest{Id: id}))
+				return respMsg(r, err)
+			}},
 		{use: "pause", short: "Pause a rollout (the wave in flight finishes)", run: func(ctx context.Context, c *rolloutClients, id, _, reason string) (proto.Message, error) {
 			r, err := c.rollout.PauseRollout(ctx, connect.NewRequest(&sigilsv1.PauseRolloutRequest{Id: id, Reason: reason}))
 			return respMsg(r, err)
@@ -205,7 +212,9 @@ func newRolloutActionCmds(gf *globalFlags) []*cobra.Command {
 		cmd.Flags().StringVar(&reason, "reason", "", "Reason recorded with the action")
 		if a.machine {
 			cmd.Flags().StringVar(&machine, "machine", "", "Machine ID")
-			_ = cmd.MarkFlagRequired("machine")
+			if !a.optionalMachine {
+				_ = cmd.MarkFlagRequired("machine")
+			}
 		}
 		cmds = append(cmds, cmd)
 	}

@@ -40,7 +40,7 @@ func imperativeErr(err error) error {
 }
 
 // imperativePolicy resolves the policy of an imperative upgrade: the legacy failure-domain
-// mapping, an existing or inline policy, or the cluster's effective policy, with overrides (§6).
+// mapping, an existing or inline policy, or the cluster's effective policy, with overrides.
 func (h *OperationsHandler) imperativePolicy(ctx context.Context, c *store.Cluster, domainKind string, maxConc int32, policyID, inline, maxUnavailable string) (*rollout.Policy, error) {
 	legacy := domainKind != "" || maxConc != 0
 	custom := policyID != "" || strings.TrimSpace(inline) != ""

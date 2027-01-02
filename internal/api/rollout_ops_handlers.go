@@ -241,3 +241,32 @@ func (h *RolloutHandler) SkipRolloutMachine(ctx context.Context, req *connect.Re
 	}
 	return connect.NewResponse(&sigilsv1.SkipRolloutMachineResponse{Rollout: r}), nil
 }
+
+// ApproveRolloutMachine handles the ApproveRolloutMachine ConnectRPC method: it releases one
+// machine waiting in awaiting_reprovision (S-0015 R8). The approver is recorded and audited.
+func (h *RolloutHandler) ApproveRolloutMachine(ctx context.Context, req *connect.Request[sigilsv1.ApproveRolloutMachineRequest]) (*connect.Response[sigilsv1.ApproveRolloutMachineResponse], error) {
+	for range 5 {
+		r, err := h.store.GetRollout(ctx, req.Msg.GetId())
+		if err != nil {
+			return nil, toConnectErr(err)
+		}
+		if err := rollout.ApproveReprovision(r, req.Msg.GetMachineId(), principalName(ctx), time.Now().UTC()); err != nil {
+			if errors.Is(err, rollout.ErrActionNotAllowed) {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+			}
+			return nil, toConnectErr(err)
+		}
+		if err := h.store.UpdateRollout(ctx, r); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				continue
+			}
+			return nil, toConnectErr(err)
+		}
+		out, err := h.loadRollout(ctx, r.ID)
+		if err != nil {
+			return nil, toConnectErr(err)
+		}
+		return connect.NewResponse(&sigilsv1.ApproveRolloutMachineResponse{Rollout: out}), nil
+	}
+	return nil, connect.NewError(connect.CodeAborted, errors.New("rollout kept changing; retry"))
+}

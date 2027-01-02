@@ -93,7 +93,12 @@ func ApplyOperatorAction(r *store.Rollout, action, machineID, reason string, now
 			if m.Status != MachineFailed {
 				return res, fmt.Errorf("%w: machine %s has not failed", ErrActionNotAllowed, m.Name)
 			}
-			m.Status, m.NextAttemptAt = MachinePending, nil
+			if m.Action == ActionReprovision {
+				m.Status = MachineReprovisioning
+			} else {
+				m.Status = MachinePending
+			}
+			m.NextAttemptAt, m.FailedAt = nil, nil
 			for i := range m.Attempts {
 				m.Attempts[i] = 0
 			}
@@ -101,7 +106,7 @@ func ApplyOperatorAction(r *store.Rollout, action, machineID, reason string, now
 			if m.Status == MachineSucceeded || m.Status == MachineSkipped {
 				return res, fmt.Errorf("%w: machine %s is already %s", ErrActionNotAllowed, m.Name, m.Status)
 			}
-			if m.Status == MachineInProgress && m.OperationID != "" {
+			if (m.Status == MachineInProgress || m.Status == MachineReprovisioning) && m.OperationID != "" {
 				return res, fmt.Errorf("%w: machine %s has an operation in flight", ErrActionNotAllowed, m.Name)
 			}
 			if reason == "" {
@@ -118,4 +123,27 @@ func ApplyOperatorAction(r *store.Rollout, action, machineID, reason string, now
 	}
 	r.ProgressJSON = prog.JSON()
 	return res, nil
+}
+
+// ApproveReprovision releases a machine waiting in awaiting_reprovision. Only that
+// machine was held; the rest of the rollout kept going.
+func ApproveReprovision(r *store.Rollout, machineID, principal string, now time.Time) error {
+	if store.IsTerminalRolloutState(r.State) {
+		return fmt.Errorf("%w: rollout is %s", ErrActionNotAllowed, r.State)
+	}
+	prog := ParseProgress(r.ProgressJSON)
+	m := prog.Machines[machineID]
+	if m == nil {
+		return fmt.Errorf("%w: machine %s is not part of this rollout", store.ErrInvalidArgument, machineID)
+	}
+	if m.Status != MachineAwaitingReprovision {
+		return fmt.Errorf("%w: machine %s is not awaiting reprovision approval (%s)", ErrActionNotAllowed, m.Name, m.Status)
+	}
+	if principal == "" {
+		principal = "operator"
+	}
+	m.Status, m.ApprovedBy = MachineReprovisioning, principal
+	_ = now
+	r.ProgressJSON = prog.JSON()
+	return nil
 }

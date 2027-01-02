@@ -29,7 +29,7 @@ const (
 )
 
 // Violation constraints. The blocked-state reason is the constraint of the first blocking
-// violation (§5); the same names label sigils_rollout_blocked_violations.
+// violation; the same names label sigils_rollout_blocked_violations.
 const (
 	ConstraintBudget                = "budget"
 	ConstraintEtcdMargin            = "etcd_margin"
@@ -142,7 +142,7 @@ type Input struct {
 type Hop struct {
 	Talos string `json:"talos"`
 	// Kubernetes is the version rendered during the hop when it differs from the cluster's
-	// (the catch-up kubelet contract, §2).
+	// (the catch-up kubelet contract).
 	Kubernetes string `json:"kubernetes,omitempty"`
 }
 
@@ -581,8 +581,21 @@ func (p *planner) prepare(m Machine) (candidate, bool) {
 		p.violate(ConstraintCatchup, SeverityInfo, fmt.Sprintf("%s observed %s → target %s: reprovision (%s) instead of hopping", m.Name, curS, p.in.Target.Talos, pol.Catchup.ReprovisionMode), []string{m.ID}, nil)
 		return candidate{m: m, pm: pm, oneHop: true, preDown: m.unavailable()}, true
 	}
+	nViol := len(p.plan.Violations)
 	hops, ok := p.hopChain(m, cur)
 	if !ok {
+		// The SDK denies a hop outright: with reprovision on_failure a worker is reinstalled
+		// directly at the target instead. The installed pair must still be supported.
+		var ce *versions.CheckError
+		last := p.plan.Violations[len(p.plan.Violations)-1]
+		if len(p.plan.Violations) == nViol+1 && errors.As(last.Err, &ce) && ce.Reason == versions.ReasonSDKUpgradePath &&
+			!m.isCP() && !m.ReprovisionOptOut && pol.Catchup.Reprovision == ReprovisionOnFailure &&
+			versions.CheckPair(versions.CheckNamePair, p.in.Target.Talos, p.clusterK8s) == nil {
+			p.plan.Violations = p.plan.Violations[:nViol]
+			p.violate(ConstraintCatchup, SeverityInfo, fmt.Sprintf("%s: the SDK denies the hop path (%v); reprovision at %s instead", m.Name, ce, p.in.Target.Talos), []string{m.ID}, nil)
+			pm := PlannedMachine{ID: m.ID, Name: m.Name, Role: m.Role, From: curS, Hops: []Hop{{Talos: p.in.Target.Talos}}, Action: ActionReprovision}
+			return candidate{m: m, pm: pm, oneHop: true, preDown: m.unavailable()}, true
+		}
 		return candidate{}, false
 	}
 	pm := PlannedMachine{ID: m.ID, Name: m.Name, Role: m.Role, From: curS, Hops: hops, Action: ActionUpgrade}
@@ -686,7 +699,7 @@ func (p *planner) hopKubernetes(m Machine, talos string, intermediate bool) (str
 	return "", false
 }
 
-// checkArtifacts runs the §2b gate for every hop of every candidate (S-0015 R7).
+// checkArtifacts runs the extension/overlay gate for every hop of every candidate (S-0015 R7).
 func (p *planner) checkArtifacts(cands []candidate) {
 	type key struct{ kind, name, version string }
 	missing := map[key][]string{}
@@ -872,7 +885,7 @@ func (d *domainState) fits(ws *waveState, keys []string, cost, budget int) (ok b
 }
 
 // planWorkers greedily fills worker waves under every max_concurrent* and max_unavailable*
-// limit (§4 step 6). Pre-existing unavailability and in-flight machines count against each
+// limit. Pre-existing unavailability and in-flight machines count against each
 // budget, per level and cluster-wide (S-0015 R4); a machine that is already down costs no
 // extra budget. A level node that has started (done or in-flight work) stays active until its
 // machines are finished, so "one site at a time" finishes a site before the next.

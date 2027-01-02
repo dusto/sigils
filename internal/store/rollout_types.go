@@ -26,7 +26,7 @@ type MachineStatus struct {
 	HealthDetail string     `json:"health_detail,omitempty"`
 	LastSeenAt   *time.Time `json:"last_seen_at,omitempty"`
 	ProbedAt     *time.Time `json:"probed_at,omitempty"`
-	// CatchupK8sVersion is the Kubernetes version a mid-chain worker renders (§2 catch-up
+	// CatchupK8sVersion is the Kubernetes version a mid-chain worker renders (catch-up
 	// kubelet contract); empty outside a catch-up chain.
 	CatchupK8sVersion string    `json:"catchup_k8s_version,omitempty"`
 	UpdatedAt         time.Time `json:"updated_at"`

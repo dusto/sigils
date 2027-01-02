@@ -13,7 +13,7 @@ import (
 	"github.com/dusto/sigils/internal/store"
 )
 
-// TestUpdateClusterChecksObservedVersions covers the desired-edit gates (§2a): path checks run
+// TestUpdateClusterChecksObservedVersions covers the desired-edit gates: path checks run
 // against the lowest observed version, an SDK-valid order must exist when both components
 // change, and recorded artifact data that proves a required extension absent rejects the edit
 // (S-0014 R2, S-0015 R6, S-0015 R7).

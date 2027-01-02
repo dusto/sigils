@@ -183,3 +183,26 @@ rendered kubelet image before the Kubernetes rollout runs.
 - **WHEN** a cluster observing Talos `v1.13.5` / Kubernetes `v1.31.4` is edited to Talos `v1.14.9` / Kubernetes `v1.32.3`
 - **THEN** a Kubernetes rollout runs first, then a Talos rollout, and no dispatched step pairs a Talos version with an unsupported Kubernetes version
 
+### Requirement: Optional reprovisioning of lagging workers
+Reprovisioning SHALL be an explicit policy opt-in and never a substitute for upgrading: with
+`catchup.reprovision: never` (the default) lagging machines only hop. `on_failure` SHALL reinstall a worker directly at
+the target when its hop path fails (retries exhausted, or the SDK denies a hop), and `prefer` SHALL reinstall workers
+more than one minor behind instead of hopping. A reinstall SHALL wipe only Talos system partitions (`STATE` and
+`EPHEMERAL` with `wipe_ephemeral`), never user volumes or non-system disks, after a disk-layout check over apid that
+refuses unless those partitions are present, ready, and on one system disk. Control-plane machines SHALL never be
+reprovisioned, and the `sigils.io/reprovision=never` label or a pool policy with `reprovision: never` SHALL always refuse
+it (`sigils_rollout_reprovisions_total{result="refused"}`). With `require_approval` (the default) the machine SHALL wait
+in `awaiting_reprovision`, holding its slot while other waves continue, until `ApproveRolloutMachine`; every reprovision
+SHALL be audited with its approver, mode, and wiped partitions. `keep_ephemeral` SHALL be rejected until keeping `/var`
+across a multi-minor reinstall has been validated. The reinstalled node boots the target from its platform boot source
+and receives the config rendered for the target; the executor never receives secrets.
+(Constrained by: `S-0015 R8`, `S-0014 R2`, `S-0008 R3`, `S-0009 R3`, `S-0012 R1`)
+
+#### Scenario: A hop failure with reprovision on_failure
+- **WHEN** a worker two minors behind fails its first hop after all retries and the policy sets `reprovision: on_failure` with `wipe_ephemeral`
+- **THEN** a `REPROVISION` operation wipes `STATE` and `EPHEMERAL` only, the node is reinstalled at the target, and `sigils_rollout_reprovisions_total{trigger="on_failure",result="success"}` increases
+
+#### Scenario: Opt-out beats the policy
+- **WHEN** the failing worker carries `sigils.io/reprovision=never`
+- **THEN** nothing is wiped, the refusal is counted, and the rollout pauses with `wave_failed`
+

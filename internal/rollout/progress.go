@@ -68,6 +68,10 @@ type MachineProgress struct {
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 	SkipReason string     `json:"skip_reason,omitempty"`
 	Wave       int        `json:"wave"`
+	// Reprovision bookkeeping: what triggered it, effective mode, and who approved it.
+	ReprovisionTrigger string `json:"reprovision_trigger,omitempty"`
+	ReprovisionMode    string `json:"reprovision_mode,omitempty"`
+	ApprovedBy         string `json:"approved_by,omitempty"`
 }
 
 // CurrentHop returns the hop the machine is on (the last one once finished).

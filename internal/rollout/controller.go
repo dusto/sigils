@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
 	"github.com/dusto/sigils/internal/versions"
@@ -23,11 +24,13 @@ const ControllerPrincipal = "system:rollout-controller"
 type DispatchRequest struct {
 	RolloutID     string
 	ClusterID     string
-	OperationKind string // UPGRADE_TALOS | UPGRADE_KUBERNETES
+	OperationKind string // UPGRADE_TALOS | UPGRADE_KUBERNETES | REPROVISION
 	TargetVersion string
 	MachineIDs    []string
 	// Concurrency is how many of MachineIDs may be disrupted together (the planned wave size).
 	Concurrency int
+	// WipeLabels are the Talos system partitions a REPROVISION wipes (S-0015 R8).
+	WipeLabels []string
 }
 
 // Dispatcher sends rollout steps to the configured executor (local or remote).
@@ -37,7 +40,7 @@ type Dispatcher interface {
 	ExecutorName() string
 }
 
-// ArtifactFetcher fetches one release's Image Factory artifact data on demand (§2b).
+// ArtifactFetcher fetches one release's Image Factory artifact data on demand.
 type ArtifactFetcher interface {
 	FetchTalosArtifacts(ctx context.Context, version string) error
 }
@@ -294,7 +297,7 @@ func (c *Controller) observeDrift(ctx context.Context, cl *store.Cluster) (*Drif
 	set(KindTalos, d.Talos > 0)
 	set("schematic", d.Schematic > 0)
 	set(KindKubernetes, d.Kubernetes)
-	// A hold ends when it expires or desired state changes (§6).
+	// A hold ends when it expires or desired state changes.
 	if st.Hold != nil && (!st.Hold.Active(now) || (st.Hold.Desired != "" && st.Hold.Desired != cl.TalosVersion+"/"+cl.KubernetesVersion)) {
 		st.Hold = nil
 		changed = true
@@ -328,7 +331,7 @@ func hasObservedK8s(ctx context.Context, s store.Store, cl *store.Cluster) bool 
 	return false
 }
 
-// desiredKind picks the rollout kind for drift: the SDK order decides (§2).
+// desiredKind picks the rollout kind for drift: the SDK order decides.
 func (d *Drift) desiredKind() (string, bool) {
 	talos := d.Talos > 0 || d.Schematic > 0
 	switch {
@@ -599,7 +602,7 @@ func (c *Controller) recordAudit(ctx context.Context, r *store.Rollout, action, 
 	})
 }
 
-// step applies one tick of the rollout state machine (§5).
+// step applies one tick of the rollout state machine.
 func (c *Controller) step(ctx context.Context, ts *tickState, d *Drift) error {
 	r, prog := ts.r, ts.prog
 	now := c.now().UTC()
@@ -609,7 +612,7 @@ func (c *Controller) step(ctx context.Context, ts *tickState, d *Drift) error {
 	if err := c.collectOperations(ctx, ts); err != nil {
 		return err
 	}
-	// A desired change supersedes the rollout once nothing is in flight (§5).
+	// A desired change supersedes the rollout once nothing is in flight.
 	if c.superseded(ts, d) {
 		if len(c.dispatchedMachines(ts)) > 0 {
 			return nil
@@ -633,6 +636,9 @@ func (c *Controller) step(ctx context.Context, ts *tickState, d *Drift) error {
 	}
 	if c.safetyCheck(ctx, ts) {
 		return nil
+	}
+	if stopped, err := c.driveReprovisions(ctx, ts); err != nil || stopped {
+		return err
 	}
 	if prog.Wave != nil {
 		if err := c.advanceWave(ctx, ts); err != nil || prog.Wave != nil || r.State != store.RolloutProgressing {
@@ -685,7 +691,7 @@ func (c *Controller) superseded(ts *tickState, d *Drift) bool {
 func (c *Controller) dispatchedMachines(ts *tickState) []string {
 	var out []string
 	for id, m := range ts.prog.Machines {
-		if m.Status == MachineInProgress && m.OperationID != "" {
+		if (m.Status == MachineInProgress || m.Status == MachineReprovisioning) && m.OperationID != "" {
 			out = append(out, id)
 		}
 	}
@@ -697,7 +703,7 @@ func (c *Controller) dispatchedMachines(ts *tickState) []string {
 func (c *Controller) collectOperations(ctx context.Context, ts *tickState) error {
 	ops := map[string]*store.Operation{}
 	for id, m := range ts.prog.Machines {
-		if m.Status != MachineInProgress || m.OperationID == "" {
+		if (m.Status != MachineInProgress && m.Status != MachineReprovisioning) || m.OperationID == "" {
 			continue
 		}
 		op, ok := ops[m.OperationID]
@@ -705,7 +711,7 @@ func (c *Controller) collectOperations(ctx context.Context, ts *tickState) error
 			var err error
 			op, err = c.store.GetOperation(ctx, m.OperationID)
 			if errors.Is(err, store.ErrNotFound) {
-				c.hopFailed(ts, id, m, "operation disappeared")
+				c.hopFailed(ctx, ts, id, m, "operation disappeared", false)
 				continue
 			}
 			if err != nil {
@@ -713,7 +719,7 @@ func (c *Controller) collectOperations(ctx context.Context, ts *tickState) error
 			}
 			ops[m.OperationID] = op
 		}
-		state := machineOpState(op, id)
+		state, confirmedFailure := machineOpState(op, id)
 		switch state {
 		case "SUCCEEDED":
 			c.hopSucceeded(ctx, ts, id, m)
@@ -722,29 +728,36 @@ func (c *Controller) collectOperations(ctx context.Context, ts *tickState) error
 			if msg == "" {
 				msg = "operation " + strings.ToLower(state)
 			}
-			c.hopFailed(ts, id, m, msg)
+			c.hopFailed(ctx, ts, id, m, msg, confirmedFailure)
 		}
 	}
 	return nil
 }
 
-// machineOpState returns the operation's per-machine terminal state (or "" while still running).
-func machineOpState(op *store.Operation, machineID string) string {
+// machineOpState returns the operation's per-machine terminal state (or "" while still running)
+// and whether a FAILED result is a confirmed failure of this specific machine's hop rather than
+// a parent failure caused by a sibling machine (S-0015 R8).
+func machineOpState(op *store.Operation, machineID string) (string, bool) {
 	if machineID == ClusterStepID {
 		if op.Status == "SUCCEEDED" || op.Status == "FAILED" || op.Status == "CANCELLED" {
-			return op.Status
+			return op.Status, op.Status == "FAILED"
 		}
-		return ""
+		return "", false
 	}
-	if states, ok := op.Progress["machine_states"].(map[string]any); ok {
+	states, hasStates := op.Progress["machine_states"].(map[string]any)
+	if hasStates {
 		if s, _ := states[machineID].(string); s == "SUCCEEDED" || s == "FAILED" || s == "CANCELLED" {
-			return s
+			return s, s == "FAILED"
 		}
 	}
 	if op.Status == "FAILED" || op.Status == "CANCELLED" {
-		return op.Status
+		// Once the parent operation is terminal, the API releases siblings and rejects further
+		// callbacks. Return the terminal status so the rollout never stalls, but only mark a
+		// failure confirmed for reprovisioning when it was not caused by a sibling (S-0015 R8).
+		confirmed := op.Status == "FAILED" && (!hasStates || len(op.MachineIDs) <= 1)
+		return op.Status, confirmed
 	}
-	return ""
+	return "", false
 }
 
 func (c *Controller) hopSucceeded(ctx context.Context, ts *tickState, id string, m *MachineProgress) {
@@ -760,6 +773,13 @@ func (c *Controller) hopSucceeded(ctx context.Context, ts *tickState, id string,
 			"hop_from", m.Hops[m.HopIndex-1].Talos, "hop_to", m.CurrentHop().Talos)
 		return
 	}
+	if m.Action == ActionReprovision {
+		mode := m.ReprovisionMode
+		if mode == "" {
+			mode = ts.policy.Catchup.ReprovisionMode
+		}
+		c.metrics.CountReprovision(mode, m.ReprovisionTrigger, "success")
+	}
 	m.Status, m.FinishedAt = MachineSucceeded, &now
 	if m.StartedAt != nil {
 		c.metrics.ObserveMachineUpgrade(ts.r.Kind, m.Role, len(m.Hops), now.Sub(*m.StartedAt))
@@ -769,7 +789,7 @@ func (c *Controller) hopSucceeded(ctx context.Context, ts *tickState, id string,
 	}
 }
 
-func (c *Controller) hopFailed(ts *tickState, id string, m *MachineProgress, msg string) {
+func (c *Controller) hopFailed(ctx context.Context, ts *tickState, id string, m *MachineProgress, msg string, confirmedFailure bool) {
 	ts.dirty = true
 	m.OperationID, m.LastError = "", msg
 	if m.Lagging() && m.HopIndex < len(m.Hops)-1 {
@@ -789,6 +809,31 @@ func (c *Controller) hopFailed(ts *tickState, id string, m *MachineProgress, msg
 	}
 	c.metrics.CountAttempt(ts.r.Kind, StepUpgrade, AttemptExhausted)
 	now := c.now().UTC()
+	if m.Action == ActionReprovision {
+		mode := m.ReprovisionMode
+		if mode == "" {
+			mode = pol.Catchup.ReprovisionMode
+		}
+		c.metrics.CountReprovision(mode, m.ReprovisionTrigger, "failed")
+	} else if confirmedFailure && m.Lagging() {
+		// Resolve the effective per-machine policy consistently for on_failure reprovisioning (S-0015 R8).
+		mpol, perr := c.effectiveMachinePolicy(ctx, ts, id)
+		switch {
+		case perr != nil:
+			if pol.Catchup.Reprovision == ReprovisionOnFailure {
+				c.metrics.CountReprovision(pol.Catchup.ReprovisionMode, ReprovisionOnFailure, "refused")
+				c.logger.Warn("reprovision refused: policy resolution failed", "rollout_id", ts.r.ID, "machine_id", id, "error", perr)
+			}
+		case mpol.Catchup.Reprovision == ReprovisionOnFailure:
+			refusal, _ := c.reprovisionRefusal(ctx, ts, id)
+			if refusal == "" {
+				c.startReprovision(ctx, ts, id, m, ReprovisionOnFailure, mpol)
+				return
+			}
+			c.metrics.CountReprovision(mpol.Catchup.ReprovisionMode, ReprovisionOnFailure, "refused")
+			c.logger.Warn("reprovision refused", "rollout_id", ts.r.ID, "machine_id", id, "guard", refusal)
+		}
+	}
 	m.Status, m.FailedAt = MachineFailed, &now
 	c.logger.Error("rollout machine step failed; retries exhausted", "rollout_id", ts.r.ID, "machine_id", id, "error", msg)
 }
@@ -806,8 +851,11 @@ func (c *Controller) advanceWave(ctx context.Context, ts *tickState) error {
 		}
 		switch m.Status {
 		case MachineFailed:
-			failed = append(failed, id)
-		case MachineSucceeded, MachineSkipped:
+			if m.Action != ActionReprovision {
+				failed = append(failed, id)
+			}
+		case MachineSucceeded, MachineSkipped, MachineAwaitingReprovision, MachineReprovisioning:
+			// A reprovision proceeds on its own, holding its slot, while later waves continue.
 		default:
 			done = false
 		}
@@ -847,10 +895,11 @@ func (c *Controller) advanceWave(ctx context.Context, ts *tickState) error {
 		return nil
 	}
 	// Retries whose backoff elapsed, and catch-up machines ready for their next hop.
+	// Reprovision machines are driven solely by driveReprovisions, never the ordinary upgrade path.
 	var due []string
 	for _, id := range w.MachineIDs {
 		m := prog.Machines[id]
-		if m == nil || m.OperationID != "" || (m.Status != MachineInProgress && m.Status != MachinePending) {
+		if m == nil || m.Action == ActionReprovision || m.OperationID != "" || (m.Status != MachineInProgress && m.Status != MachinePending) {
 			continue
 		}
 		if m.NextAttemptAt != nil && now.Before(*m.NextAttemptAt) {
@@ -974,7 +1023,7 @@ func (c *Controller) suppress(ctx context.Context, r *store.Rollout, reason stri
 	})
 }
 
-// planAndDispatch re-plans from fresh observed state and dispatches the next wave (§5 step 4).
+// planAndDispatch re-plans from fresh observed state and dispatches the next wave .
 func (c *Controller) planAndDispatch(ctx context.Context, ts *tickState) error {
 	r, prog := ts.r, ts.prog
 	pol := ts.policy
@@ -1068,6 +1117,15 @@ func (c *Controller) planAndDispatch(ctx context.Context, ts *tickState) error {
 		mp.Attempts = make([]int, len(pm.Hops))
 		mp.Canary = w.Phase == PhaseCanary
 		mp.Status = MachineInProgress
+		if pm.Action == ActionReprovision {
+			refusal, mpol := c.reprovisionRefusal(ctx, ts, id)
+			if refusal != "" {
+				c.metrics.CountReprovision(mpol.Catchup.ReprovisionMode, ReprovisionPrefer, "refused")
+				mp.Status, mp.LastError, mp.FailedAt = MachineFailed, "reprovision refused: "+refusal, &now
+			} else {
+				c.startReprovision(ctx, ts, id, mp, ReprovisionPrefer, mpol)
+			}
+		}
 		if w.Phase == PhaseCluster {
 			mp.Name, mp.Role, mp.From = ts.cluster.Name, "cluster", pm.From
 			aw.MachineIDs = []string{ClusterStepID}
@@ -1077,7 +1135,21 @@ func (c *Controller) planAndDispatch(ctx context.Context, ts *tickState) error {
 	}
 	prog.Wave = aw
 	ts.dirty = true
-	return c.dispatchMachines(ctx, ts, aw.MachineIDs, len(aw.MachineIDs))
+	var upgrades []string
+	for _, id := range aw.MachineIDs {
+		if prog.Machines[id].Action != ActionReprovision {
+			upgrades = append(upgrades, id)
+		}
+	}
+	if len(upgrades) > 0 {
+		if err := c.dispatchMachines(ctx, ts, upgrades, len(aw.MachineIDs)); err != nil {
+			return err
+		}
+	}
+	if _, err := c.driveReprovisions(ctx, ts); err != nil {
+		return err
+	}
+	return nil
 }
 
 // validateStepBeforeDispatch re-checks fresh observed version paths (S-0015 R6) and artifact
@@ -1294,7 +1366,7 @@ func (c *Controller) dispatchMachines(ctx context.Context, ts *tickState, ids []
 				m.Attempts[m.HopIndex]++
 			}
 			if err != nil {
-				c.hopFailed(ts, id, m, "dispatch: "+err.Error())
+				c.hopFailed(ctx, ts, id, m, "dispatch: "+err.Error(), false)
 				continue
 			}
 			m.OperationID = opID
@@ -1333,10 +1405,8 @@ func (c *Controller) setCatchup(ctx context.Context, clusterID, machineID, k8s s
 }
 
 func (c *Controller) clearCatchup(ctx context.Context, ts *tickState) {
-	for id, m := range ts.prog.Machines {
-		if m.Lagging() {
-			c.setCatchup(ctx, ts.cluster.ID, id, "")
-		}
+	for id := range ts.prog.Machines {
+		c.setCatchup(ctx, ts.cluster.ID, id, "")
 	}
 }
 
@@ -1504,4 +1574,221 @@ func (c *Controller) budgetBreach(ctx context.Context, ts *tickState, inFlight m
 		}
 	}
 	return breach
+}
+
+// effectiveMachinePolicy resolves the cluster policy overridden with any pool-level catchup
+// knobs for machine id. Errors fail closed rather than silently falling back to cluster policy.
+func (c *Controller) effectiveMachinePolicy(ctx context.Context, ts *tickState, id string) (Policy, error) {
+	m := ts.machines[id]
+	if m == nil {
+		return Policy{}, fmt.Errorf("machine %s not found", id)
+	}
+	pol := ts.policy
+	if m.PoolID != nil && *m.PoolID != "" {
+		pool, err := c.store.GetMachinePool(ctx, *m.PoolID)
+		if err != nil {
+			return Policy{}, fmt.Errorf("load machine pool %s: %w", *m.PoolID, err)
+		}
+		if pool.RolloutPolicyID != nil && *pool.RolloutPolicyID != "" {
+			p, err := loadPolicy(ctx, c.store, *pool.RolloutPolicyID)
+			if err != nil {
+				return Policy{}, err
+			}
+			pol.Catchup = p.Catchup
+		}
+	}
+	return pol, nil
+}
+
+// reprovisionRefusal returns why a machine must not be reprovisioned, or "" together with the
+// machine's resolved effective policy (S-0015 R8).
+func (c *Controller) reprovisionRefusal(ctx context.Context, ts *tickState, id string) (string, Policy) {
+	m := ts.machines[id]
+	switch {
+	case m == nil:
+		return "machine_missing", ts.policy
+	case strings.EqualFold(m.Role, "controlplane"):
+		return "control_plane", ts.policy // needs etcd member removal and re-join: never automatic in v1
+	}
+	labels, err := inventory.ComputeEffectiveLabels(ctx, c.store, m)
+	if err != nil {
+		c.logger.Warn("reprovision refused: effective label resolution failed", "machine_id", id, "error", err)
+		return "label_resolution_failed", ts.policy
+	}
+	if strings.EqualFold(labels[ReprovisionOptOutLabel], ReprovisionNever) {
+		return "opt_out_label", ts.policy
+	}
+	pol, err := c.effectiveMachinePolicy(ctx, ts, id)
+	if err != nil {
+		c.logger.Warn("reprovision refused: policy resolution failed", "machine_id", id, "error", err)
+		return "policy_resolution_failed", ts.policy
+	}
+	if pol.Catchup.Reprovision == ReprovisionNever {
+		return "pool_opt_out", pol
+	}
+	return "", pol
+}
+
+// startReprovision switches a machine to a direct reinstall at the target, clearing any
+// intermediate catch-up Kubernetes override and waiting for per-machine approval when the
+// machine's effective policy requires it. Only that machine is held.
+func (c *Controller) startReprovision(ctx context.Context, ts *tickState, id string, m *MachineProgress, trigger string, pol Policy) {
+	ts.dirty = true
+	c.setCatchup(ctx, ts.cluster.ID, id, "")
+	m.Action, m.ReprovisionTrigger, m.ReprovisionMode = ActionReprovision, trigger, pol.Catchup.ReprovisionMode
+	m.Hops, m.HopIndex, m.Attempts = []Hop{{Talos: ts.r.TargetTalosVersion}}, 0, []int{0}
+	m.OperationID, m.NextAttemptAt, m.WaitingSync = "", nil, false
+	if pol.RequireApproval() {
+		m.Status = MachineAwaitingReprovision
+		c.logger.Info("reprovision awaiting approval", "rollout_id", ts.r.ID, "machine_id", id, "trigger", trigger)
+		return
+	}
+	m.Status, m.ApprovedBy = MachineReprovisioning, ControllerPrincipal
+}
+
+// wipeLabels returns the Talos system partitions a reprovision wipes; never user volumes or
+// non-system disks (S-0015 R8).
+func wipeLabels(mode string) []string {
+	if mode == ReprovisionWipeEphemeral {
+		return []string{"STATE", "EPHEMERAL"}
+	}
+	return []string{"STATE"}
+}
+
+// driveReprovisions dispatches approved reprovisions and pauses on a failed one. It reports
+// whether the rollout paused or blocked on this tick.
+func (c *Controller) driveReprovisions(ctx context.Context, ts *tickState) (bool, error) {
+	ids := make([]string, 0, len(ts.prog.Machines))
+	for id := range ts.prog.Machines {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	eng := talos.NewEngine(c.store, nil)
+	for _, id := range ids {
+		m := ts.prog.Machines[id]
+		if m.Action != ActionReprovision {
+			continue
+		}
+		if m.Status == MachineFailed {
+			c.transition(ts, store.RolloutPaused, ReasonWaveFailed, map[string]any{"machine_ids": []string{id}, "cause": "reprovision failed"})
+			return true, nil
+		}
+		if m.Status != MachineReprovisioning || m.OperationID != "" {
+			continue
+		}
+		if m.NextAttemptAt != nil && c.now().Before(*m.NextAttemptAt) {
+			continue
+		}
+		refusal, pol := c.reprovisionRefusal(ctx, ts, id)
+		if refusal != "" {
+			c.metrics.CountReprovision(pol.Catchup.ReprovisionMode, m.ReprovisionTrigger, "refused")
+			now := c.now().UTC()
+			m.Status, m.LastError, m.FailedAt = MachineFailed, "reprovision refused: "+refusal, &now
+			ts.dirty = true
+			continue
+		}
+		// Recheck approval against the live effective policy in case the pool policy changed
+		// to require approval while an automatically authorized reprovision waited for retry (S-0015 R8).
+		if pol.RequireApproval() && (m.ApprovedBy == "" || m.ApprovedBy == ControllerPrincipal) {
+			m.Status = MachineAwaitingReprovision
+			m.ApprovedBy = ""
+			m.NextAttemptAt = nil
+			m.ReprovisionMode = pol.Catchup.ReprovisionMode
+			ts.dirty = true
+			c.logger.Info("reprovision now requires approval", "rollout_id", ts.r.ID, "machine_id", id)
+			continue
+		}
+		// Validate live artifact inventory before dispatching a destructive reinstall (S-0015 R7).
+		if mach := ts.machines[id]; mach != nil {
+			res, err := eng.ResolveMachineUpgradeTarget(ctx, mach.ID, ts.r.TargetTalosVersion)
+			if err != nil {
+				return false, err
+			}
+			req := Requirement{Extensions: res.Extensions, Overlay: res.Overlay}
+			if !req.Empty() {
+				data, err := LoadArtifactData(ctx, c.store, ts.r.TargetTalosVersion)
+				if err != nil {
+					return false, err
+				}
+				miss, noData := CheckArtifacts(req, ts.r.TargetTalosVersion, data)
+				var viol []Violation
+				if noData {
+					viol = append(viol, Violation{
+						Constraint: ConstraintExtensionDataMissing, Severity: SeverityBlocking,
+						Message:    fmt.Sprintf("%s: no Image Factory artifact data for Talos %s yet", mach.Name, ts.r.TargetTalosVersion),
+						MachineIDs: []string{id},
+					})
+				}
+				for _, mi := range miss {
+					viol = append(viol, Violation{
+						Constraint: ConstraintMissingExtension, Severity: SeverityBlocking,
+						Message:    fmt.Sprintf("%s: %s %q not published for Talos %s", mach.Name, mi.Kind, mi.Name, mi.Version),
+						MachineIDs: []string{id},
+					})
+				}
+				if len(viol) > 0 {
+					reason := viol[0].Constraint
+					if ts.r.State != store.RolloutBlocked || ts.r.StateReason != reason {
+						switch reason {
+						case ConstraintMissingExtension:
+							c.metrics.CountExtensionRejection(StagePlan, ReasonMissingExtension)
+						case ConstraintExtensionDataMissing:
+							c.metrics.CountExtensionRejection(StagePlan, ReasonDataMissing)
+						}
+					}
+					ts.prog.BlockedViolations = viol
+					ts.dirty = true
+					c.transition(ts, store.RolloutBlocked, reason, map[string]any{"violations": len(viol)})
+					if reason == ConstraintExtensionDataMissing && c.fetcher != nil {
+						if err := c.fetcher.FetchTalosArtifacts(ctx, ts.r.TargetTalosVersion); err != nil {
+							c.logger.Warn("on-demand artifact fetch failed", "talos_version", ts.r.TargetTalosVersion, "error", err)
+						}
+					}
+					return true, nil
+				}
+			}
+		}
+		if len(ts.prog.BlockedViolations) > 0 {
+			ts.prog.BlockedViolations = nil
+			ts.dirty = true
+		}
+		if ts.r.State == store.RolloutBlocked {
+			c.transition(ts, store.RolloutProgressing, ReasonResumed, nil)
+		}
+		ok, perr := c.persistProgress(ctx, ts)
+		if perr != nil || !ok {
+			return false, perr
+		}
+		mode := pol.Catchup.ReprovisionMode
+		m.ReprovisionMode = mode
+		labels := wipeLabels(mode)
+		now := c.now().UTC()
+		if m.StartedAt == nil {
+			m.StartedAt = &now
+		}
+		opID, err := c.dispatcher.DispatchRolloutStep(ctx, DispatchRequest{
+			RolloutID: ts.r.ID, ClusterID: ts.cluster.ID, OperationKind: "REPROVISION",
+			TargetVersion: ts.r.TargetTalosVersion, MachineIDs: []string{id}, Concurrency: 1, WipeLabels: labels,
+		})
+		c.metrics.CountDispatch(c.dispatcher.ExecutorName(), err)
+		m.Attempts[0]++
+		m.NextAttemptAt = nil
+		ts.dirty = true
+		if err != nil {
+			c.hopFailed(ctx, ts, id, m, "dispatch: "+err.Error(), false)
+			continue
+		}
+		m.OperationID = opID
+		// Every reprovision is audited with its approver, mode, and wiped partitions (S-0009 R3).
+		ts.events = append(ts.events, transitionEvent{from: ts.r.State, to: ts.r.State, reason: "reprovision", detail: map[string]any{
+			"machine_id": id, "mode": mode, "trigger": m.ReprovisionTrigger,
+			"wiped_partitions": labels, "approved_by": m.ApprovedBy,
+		}})
+		if perr := c.persistDispatched(ctx, ts, []string{id}); perr != nil {
+			c.logger.Warn("persist dispatched reprovision failed", "rollout_id", ts.r.ID, "machine_id", id, "error", perr)
+		}
+		c.logger.Warn("reprovision dispatched", "rollout_id", ts.r.ID, "machine_id", id, "mode", mode,
+			"wipe", strings.Join(labels, ","), "approved_by", m.ApprovedBy)
+	}
+	return false, nil
 }

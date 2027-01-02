@@ -38,8 +38,11 @@ type StartOperationRequest struct {
 	TargetVersion           string                 `protobuf:"bytes,11,opt,name=target_version,json=targetVersion,proto3" json:"target_version,omitempty"`
 	CallbackEndpoint        string                 `protobuf:"bytes,12,opt,name=callback_endpoint,json=callbackEndpoint,proto3" json:"callback_endpoint,omitempty"`
 	MaxConcurrencyPerDomain int32                  `protobuf:"varint,13,opt,name=max_concurrency_per_domain,json=maxConcurrencyPerDomain,proto3" json:"max_concurrency_per_domain,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// REPROVISION only: Talos system partition labels to wipe (STATE, EPHEMERAL). Never user
+	// volumes or non-system disks (S-0015 R8).
+	WipeSystemLabels []string `protobuf:"bytes,14,rep,name=wipe_system_labels,json=wipeSystemLabels,proto3" json:"wipe_system_labels,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *StartOperationRequest) Reset() {
@@ -161,6 +164,13 @@ func (x *StartOperationRequest) GetMaxConcurrencyPerDomain() int32 {
 		return x.MaxConcurrencyPerDomain
 	}
 	return 0
+}
+
+func (x *StartOperationRequest) GetWipeSystemLabels() []string {
+	if x != nil {
+		return x.WipeSystemLabels
+	}
+	return nil
 }
 
 type StartOperationResponse struct {
@@ -775,7 +785,7 @@ var File_sigils_plugin_v1_executor_proto protoreflect.FileDescriptor
 
 const file_sigils_plugin_v1_executor_proto_rawDesc = "" +
 	"\n" +
-	"\x1fsigils/plugin/v1/executor.proto\x12\x10sigils.plugin.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xa3\x04\n" +
+	"\x1fsigils/plugin/v1/executor.proto\x12\x10sigils.plugin.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xd1\x04\n" +
 	"\x15StartOperationRequest\x12!\n" +
 	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x1d\n" +
@@ -793,7 +803,8 @@ const file_sigils_plugin_v1_executor_proto_rawDesc = "" +
 	" \x01(\tR\x11failureDomainKind\x12%\n" +
 	"\x0etarget_version\x18\v \x01(\tR\rtargetVersion\x12+\n" +
 	"\x11callback_endpoint\x18\f \x01(\tR\x10callbackEndpoint\x12;\n" +
-	"\x1amax_concurrency_per_domain\x18\r \x01(\x05R\x17maxConcurrencyPerDomain\"\xb1\x01\n" +
+	"\x1amax_concurrency_per_domain\x18\r \x01(\x05R\x17maxConcurrencyPerDomain\x12,\n" +
+	"\x12wipe_system_labels\x18\x0e \x03(\tR\x10wipeSystemLabels\"\xb1\x01\n" +
 	"\x16StartOperationResponse\x122\n" +
 	"\x15external_execution_id\x18\x01 \x01(\tR\x13externalExecutionId\x12&\n" +
 	"\x0fexternal_run_id\x18\x02 \x01(\tR\rexternalRunId\x12;\n" +

@@ -74,7 +74,7 @@ machines, and violations (`blocking` | `warning` | `info`) as data.
    checked by the SDK with the pair it renders. Intermediate worker hops that cannot run the
    cluster's Kubernetes render the newest known older Kubernetes they support (kubelets may lag the
    apiserver); control planes must always run the cluster's version (`cp_catchup_incompatible`).
-3. The §2b artifact gate runs for every hop. `version_check`, `above_ceiling`,
+3. The extension/overlay gate runs for every hop. `version_check`, `above_ceiling`,
    `no_intermediate_release`, `missing_extension`, and `extension_data_missing` block the whole plan
    before the canary.
 4. Canary first (one-hop machines preferred), then control planes one per wave behind the etcd
@@ -110,6 +110,13 @@ loop at the same interval with a remote executor. Per cluster and tick:
 6. The safety self-check pauses (`safety_violation`) if in-flight work ever exceeds the policy's
    budgets or control-plane limit (`S-0015 R4`).
 7. A finished rollout operation nudges its cluster, so the next wave does not wait for a tick.
+
+Reprovisioning (`catchup.reprovision: on_failure | prefer`, workers only, `S-0015 R8`) switches a
+lagging machine to a `REPROVISION` operation: a disk-layout check over apid (Talos `VolumeStatus`),
+a reset wiping only `STATE` (and `EPHEMERAL` with `wipe_ephemeral`), maintenance mode, and the config
+rendered for the target. Guards: control planes, the `sigils.io/reprovision=never` label, and pool
+policies with `reprovision: never` always refuse. With `require_approval` the machine waits in
+`awaiting_reprovision`, holding its slot while later waves continue.
 
 One non-terminal rollout per cluster is enforced by a partial unique index on `rollouts(cluster_id)`
 (`S-0015 R2`). Imperative `UpgradeTalos` / `UpgradeKubernetes` create rollouts

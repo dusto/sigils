@@ -20,7 +20,7 @@ type machineArtifactGap struct {
 	missing rollout.MissingArtifact
 }
 
-// missingArtifactsError is the fail-fast edit rejection for §2b: recorded artifact data proves a
+// missingArtifactsError is the fail-fast extension-gate edit rejection: recorded artifact data proves a
 // required extension or overlay is absent for the target release (S-0015 R7).
 func missingArtifactsError(gaps []machineArtifactGap) error {
 	byArtifact := map[rollout.MissingArtifact][]string{}
@@ -43,7 +43,7 @@ func missingArtifactsError(gaps []machineArtifactGap) error {
 // clusterArtifactGaps checks every cluster machine whose resolved SchematicRule requires
 // artifacts against the recorded data of talosVersion. onlyRuleID limits the check to machines
 // resolved by that rule. Releases without artifact data are accepted here: absence cannot be
-// proven, and rollouts block on them later (§2b).
+// proven, and rollouts block on them later.
 func clusterArtifactGaps(ctx context.Context, tx store.Store, c *store.Cluster, talosVersion, onlyRuleID string) ([]machineArtifactGap, error) {
 	if talosVersion == "" {
 		return nil, nil
