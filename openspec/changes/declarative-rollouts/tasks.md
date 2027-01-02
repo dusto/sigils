@@ -7,7 +7,7 @@ One PR per slice, stacked in order. Each slice ships the metrics for the code it
 2. [x] Executor fix: `runUpgradeTalos` upgrades exactly `req.machine_ids` (control plane serially first) and honors
    `max_concurrency_per_domain` inside each failure-domain wave. Adds `sigils_rollout_machine_upgrade_duration_seconds`
    and `sigils_rollout_machine_attempts_total`.
-3. [ ] Schema `0005_rollouts` on both backends (`S-0001 R1`, `S-0001 R2`): `machine_status`, `cluster_status`,
+3. [x] Schema `0005_rollouts` on both backends (`S-0001 R1`, `S-0001 R2`): `machine_status`, `cluster_status`,
    `rollout_policies`, `rollouts` plus the partial unique index (`S-0015 R2`), `rollout_suppressions`,
    `clusters.rollout_policy_id`, `machine_pools.rollout_policy_id`, `schematic_rules.extensions_json` / `overlay`,
    and `talos_releases.artifacts_synced_at` (set by sync and the mirror import). Contract tests, state export/import

@@ -467,6 +467,7 @@ func (s *Store) CreateCluster(ctx context.Context, c *store.Cluster) error {
 		SecretsKeyID:             c.SecretsKeyID,
 		Revision:                 c.Revision,
 		CreatedAt:                toPGTimestamp(c.CreatedAt),
+		RolloutPolicyID:          toPGText(c.RolloutPolicyID),
 		UpdatedAt:                toPGTimestamp(c.UpdatedAt),
 	}))
 }
@@ -525,6 +526,7 @@ func (s *Store) UpdateCluster(ctx context.Context, c *store.Cluster) error {
 		SecretsKeyID:             c.SecretsKeyID,
 		Revision:                 c.Revision,
 		UpdatedAt:                toPGTimestamp(c.UpdatedAt),
+		RolloutPolicyID:          toPGText(c.RolloutPolicyID),
 		ID:                       c.ID,
 	})
 	return mapRowsErr(rows, err)
@@ -581,6 +583,7 @@ func (s *Store) CreateMachinePool(ctx context.Context, p *store.MachinePool) err
 		SchematicID:        p.SchematicID,
 		BootstrapTokenHash: p.BootstrapTokenHash,
 		CreatedAt:          toPGTimestamp(p.CreatedAt),
+		RolloutPolicyID:    toPGText(p.RolloutPolicyID),
 		UpdatedAt:          toPGTimestamp(p.UpdatedAt),
 	}))
 }
@@ -629,6 +632,7 @@ func (s *Store) UpdateMachinePool(ctx context.Context, p *store.MachinePool) err
 		SchematicID:        p.SchematicID,
 		BootstrapTokenHash: p.BootstrapTokenHash,
 		UpdatedAt:          toPGTimestamp(p.UpdatedAt),
+		RolloutPolicyID:    toPGText(p.RolloutPolicyID),
 		ID:                 p.ID,
 	})
 	return mapRowsErr(rows, err)
@@ -1160,6 +1164,8 @@ func (s *Store) CreateSchematicRule(ctx context.Context, r *store.SchematicRule)
 		SchematicID:    r.SchematicID,
 		Priority:       int32(r.Priority),
 		CreatedAt:      toPGTimestamp(r.CreatedAt),
+		ExtensionsJson: mustJSON(r.Extensions, "[]"),
+		Overlay:        r.Overlay,
 		UpdatedAt:      toPGTimestamp(r.UpdatedAt),
 	}))
 }
@@ -1201,6 +1207,8 @@ func (s *Store) UpdateSchematicRule(ctx context.Context, r *store.SchematicRule)
 		SchematicID:    r.SchematicID,
 		Priority:       int32(r.Priority),
 		UpdatedAt:      toPGTimestamp(r.UpdatedAt),
+		ExtensionsJson: mustJSON(r.Extensions, "[]"),
+		Overlay:        r.Overlay,
 		ID:             r.ID,
 	})
 	return mapRowsErr(rows, err)
@@ -1693,6 +1701,7 @@ func toCluster(r sqlcgen.Cluster) *store.Cluster {
 		SecretsNonce:         r.SecretsNonce,
 		SecretsKeyID:         r.SecretsKeyID,
 		Revision:             r.Revision,
+		RolloutPolicyID:      fromPGText(r.RolloutPolicyID),
 		CreatedAt:            r.CreatedAt.Time.UTC(),
 		UpdatedAt:            r.UpdatedAt.Time.UTC(),
 	}
@@ -1709,6 +1718,7 @@ func toMachinePool(r sqlcgen.MachinePool) *store.MachinePool {
 		Labels:             unmarshalMapStr(r.LabelsJson),
 		SchematicID:        r.SchematicID,
 		BootstrapTokenHash: r.BootstrapTokenHash,
+		RolloutPolicyID:    fromPGText(r.RolloutPolicyID),
 		CreatedAt:          r.CreatedAt.Time.UTC(),
 		UpdatedAt:          r.UpdatedAt.Time.UTC(),
 	}
@@ -1803,6 +1813,8 @@ func toSchematicRule(r sqlcgen.SchematicRule) *store.SchematicRule {
 		PoolID:         fromPGText(r.PoolID),
 		MachineID:      fromPGText(r.MachineID),
 		SchematicID:    r.SchematicID,
+		Extensions:     nilIfEmpty(unmarshalSliceStr([]byte(r.ExtensionsJson))),
+		Overlay:        r.Overlay,
 		Priority:       int(r.Priority),
 		CreatedAt:      r.CreatedAt.Time.UTC(),
 		UpdatedAt:      r.UpdatedAt.Time.UTC(),

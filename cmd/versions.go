@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -109,7 +110,7 @@ func newVersionsCmd(gf *globalFlags) *cobra.Command {
 	checkCmd.Flags().StringVar(&curK8s, "current-kubernetes", "", "Cluster's current Kubernetes version (checks a Kubernetes upgrade)")
 	vCmd.AddCommand(checkCmd)
 
-	vCmd.AddCommand(newVersionsDefaultCmd(gf), newVersionsAddReleaseCmd(gf), newVersionsSyncCmd(gf))
+	vCmd.AddCommand(newVersionsDefaultCmd(gf), newVersionsAddReleaseCmd(gf), newVersionsImportArtifactsCmd(gf), newVersionsSyncCmd(gf))
 	vCmd.AddCommand(&cobra.Command{
 		Use:   "release <talos-version>",
 		Short: "Show a Talos release with its SDK support and Image Factory extensions/overlays",
@@ -266,4 +267,88 @@ func newVersionsAddReleaseCmd(gf *globalFlags) *cobra.Command {
 	_ = addCmd.MarkFlagRequired("kind")
 	_ = addCmd.MarkFlagRequired("version")
 	return addCmd
+}
+
+// artifactFile is the JSON accepted by `versions import-artifacts --file`, matching one entry of
+// the mirror document's talos_artifacts map.
+type artifactFile struct {
+	Extensions []artifactFileEntry `json:"extensions"`
+	Overlays   []artifactFileEntry `json:"overlays"`
+}
+
+type artifactFileEntry struct {
+	Name        string `json:"name"`
+	Ref         string `json:"ref,omitempty"`
+	Image       string `json:"image,omitempty"`
+	Digest      string `json:"digest,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+func (e artifactFileEntry) proto() *sigilsv1.ReleaseArtifact {
+	ref := e.Ref
+	if ref == "" {
+		ref = e.Image
+	}
+	return &sigilsv1.ReleaseArtifact{Name: e.Name, Ref: ref, Digest: e.Digest, Description: e.Description}
+}
+
+// parseArtifactFlag parses "name" or "name=ref".
+func parseArtifactFlag(v string) *sigilsv1.ReleaseArtifact {
+	name, ref, _ := strings.Cut(v, "=")
+	return &sigilsv1.ReleaseArtifact{Name: strings.TrimSpace(name), Ref: strings.TrimSpace(ref)}
+}
+
+func newVersionsImportArtifactsCmd(gf *globalFlags) *cobra.Command {
+	var (
+		version              string
+		file                 string
+		extensions, overlays []string
+	)
+	cmd := &cobra.Command{
+		Use:   "import-artifacts",
+		Short: "Record the Image Factory extensions/overlays of a known Talos release (replaces recorded data)",
+		Long: "Records the complete extension and overlay lists of a Talos release, for air-gapped or manual\n" +
+			"releases. Rollouts only upgrade machines whose schematic's required extensions are recorded for\n" +
+			"the target release; passing no artifacts records that the release publishes none.",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			req := &sigilsv1.ImportTalosArtifactsRequest{Version: version}
+			if file != "" {
+				raw, err := os.ReadFile(file) //nolint:gosec // operator-supplied path
+				if err != nil {
+					return fmt.Errorf("--file: %w", err)
+				}
+				var doc artifactFile
+				if err := json.Unmarshal(raw, &doc); err != nil {
+					return fmt.Errorf("--file: %w", err)
+				}
+				for _, e := range doc.Extensions {
+					req.Extensions = append(req.Extensions, e.proto())
+				}
+				for _, o := range doc.Overlays {
+					req.Overlays = append(req.Overlays, o.proto())
+				}
+			}
+			for _, e := range extensions {
+				req.Extensions = append(req.Extensions, parseArtifactFlag(e))
+			}
+			for _, o := range overlays {
+				req.Overlays = append(req.Overlays, parseArtifactFlag(o))
+			}
+			cli, err := versionClient(gf)
+			if err != nil {
+				return err
+			}
+			resp, err := cli.ImportTalosArtifacts(cmd.Context(), connect.NewRequest(req))
+			if err != nil {
+				return err
+			}
+			return printProto(cmd, resp.Msg)
+		},
+	}
+	cmd.Flags().StringVar(&version, "version", "", "Talos release (e.g. v1.14.9)")
+	cmd.Flags().StringVar(&file, "file", "", `JSON file {"extensions":[{"name":..,"ref":..}],"overlays":[..]}`)
+	cmd.Flags().StringArrayVar(&extensions, "extension", nil, "Extension name or name=ref (repeatable)")
+	cmd.Flags().StringArrayVar(&overlays, "overlay", nil, "Overlay name or name=ref (repeatable)")
+	_ = cmd.MarkFlagRequired("version")
+	return cmd
 }

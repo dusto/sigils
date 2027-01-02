@@ -57,6 +57,9 @@ const (
 	// VersionServiceGetTalosReleaseProcedure is the fully-qualified name of the VersionService's
 	// GetTalosRelease RPC.
 	VersionServiceGetTalosReleaseProcedure = "/sigils.v1.VersionService/GetTalosRelease"
+	// VersionServiceImportTalosArtifactsProcedure is the fully-qualified name of the VersionService's
+	// ImportTalosArtifacts RPC.
+	VersionServiceImportTalosArtifactsProcedure = "/sigils.v1.VersionService/ImportTalosArtifacts"
 )
 
 // VersionServiceClient is a client for the sigils.v1.VersionService service.
@@ -69,6 +72,7 @@ type VersionServiceClient interface {
 	SyncVersions(context.Context, *connect.Request[v1.SyncVersionsRequest]) (*connect.Response[v1.SyncVersionsResponse], error)
 	GetSyncStatus(context.Context, *connect.Request[v1.GetSyncStatusRequest]) (*connect.Response[v1.GetSyncStatusResponse], error)
 	GetTalosRelease(context.Context, *connect.Request[v1.GetTalosReleaseRequest]) (*connect.Response[v1.GetTalosReleaseResponse], error)
+	ImportTalosArtifacts(context.Context, *connect.Request[v1.ImportTalosArtifactsRequest]) (*connect.Response[v1.ImportTalosArtifactsResponse], error)
 }
 
 // NewVersionServiceClient constructs a client for the sigils.v1.VersionService service. By default,
@@ -130,19 +134,26 @@ func NewVersionServiceClient(httpClient connect.HTTPClient, baseURL string, opts
 			connect.WithSchema(versionServiceMethods.ByName("GetTalosRelease")),
 			connect.WithClientOptions(opts...),
 		),
+		importTalosArtifacts: connect.NewClient[v1.ImportTalosArtifactsRequest, v1.ImportTalosArtifactsResponse](
+			httpClient,
+			baseURL+VersionServiceImportTalosArtifactsProcedure,
+			connect.WithSchema(versionServiceMethods.ByName("ImportTalosArtifacts")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // versionServiceClient implements VersionServiceClient.
 type versionServiceClient struct {
-	listVersions       *connect.Client[v1.ListVersionsRequest, v1.ListVersionsResponse]
-	checkVersions      *connect.Client[v1.CheckVersionsRequest, v1.CheckVersionsResponse]
-	getDefaultVersions *connect.Client[v1.GetDefaultVersionsRequest, v1.GetDefaultVersionsResponse]
-	setDefaultVersions *connect.Client[v1.SetDefaultVersionsRequest, v1.SetDefaultVersionsResponse]
-	addRelease         *connect.Client[v1.AddReleaseRequest, v1.AddReleaseResponse]
-	syncVersions       *connect.Client[v1.SyncVersionsRequest, v1.SyncVersionsResponse]
-	getSyncStatus      *connect.Client[v1.GetSyncStatusRequest, v1.GetSyncStatusResponse]
-	getTalosRelease    *connect.Client[v1.GetTalosReleaseRequest, v1.GetTalosReleaseResponse]
+	listVersions         *connect.Client[v1.ListVersionsRequest, v1.ListVersionsResponse]
+	checkVersions        *connect.Client[v1.CheckVersionsRequest, v1.CheckVersionsResponse]
+	getDefaultVersions   *connect.Client[v1.GetDefaultVersionsRequest, v1.GetDefaultVersionsResponse]
+	setDefaultVersions   *connect.Client[v1.SetDefaultVersionsRequest, v1.SetDefaultVersionsResponse]
+	addRelease           *connect.Client[v1.AddReleaseRequest, v1.AddReleaseResponse]
+	syncVersions         *connect.Client[v1.SyncVersionsRequest, v1.SyncVersionsResponse]
+	getSyncStatus        *connect.Client[v1.GetSyncStatusRequest, v1.GetSyncStatusResponse]
+	getTalosRelease      *connect.Client[v1.GetTalosReleaseRequest, v1.GetTalosReleaseResponse]
+	importTalosArtifacts *connect.Client[v1.ImportTalosArtifactsRequest, v1.ImportTalosArtifactsResponse]
 }
 
 // ListVersions calls sigils.v1.VersionService.ListVersions.
@@ -185,6 +196,11 @@ func (c *versionServiceClient) GetTalosRelease(ctx context.Context, req *connect
 	return c.getTalosRelease.CallUnary(ctx, req)
 }
 
+// ImportTalosArtifacts calls sigils.v1.VersionService.ImportTalosArtifacts.
+func (c *versionServiceClient) ImportTalosArtifacts(ctx context.Context, req *connect.Request[v1.ImportTalosArtifactsRequest]) (*connect.Response[v1.ImportTalosArtifactsResponse], error) {
+	return c.importTalosArtifacts.CallUnary(ctx, req)
+}
+
 // VersionServiceHandler is an implementation of the sigils.v1.VersionService service.
 type VersionServiceHandler interface {
 	ListVersions(context.Context, *connect.Request[v1.ListVersionsRequest]) (*connect.Response[v1.ListVersionsResponse], error)
@@ -195,6 +211,7 @@ type VersionServiceHandler interface {
 	SyncVersions(context.Context, *connect.Request[v1.SyncVersionsRequest]) (*connect.Response[v1.SyncVersionsResponse], error)
 	GetSyncStatus(context.Context, *connect.Request[v1.GetSyncStatusRequest]) (*connect.Response[v1.GetSyncStatusResponse], error)
 	GetTalosRelease(context.Context, *connect.Request[v1.GetTalosReleaseRequest]) (*connect.Response[v1.GetTalosReleaseResponse], error)
+	ImportTalosArtifacts(context.Context, *connect.Request[v1.ImportTalosArtifactsRequest]) (*connect.Response[v1.ImportTalosArtifactsResponse], error)
 }
 
 // NewVersionServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -252,6 +269,12 @@ func NewVersionServiceHandler(svc VersionServiceHandler, opts ...connect.Handler
 		connect.WithSchema(versionServiceMethods.ByName("GetTalosRelease")),
 		connect.WithHandlerOptions(opts...),
 	)
+	versionServiceImportTalosArtifactsHandler := connect.NewUnaryHandler(
+		VersionServiceImportTalosArtifactsProcedure,
+		svc.ImportTalosArtifacts,
+		connect.WithSchema(versionServiceMethods.ByName("ImportTalosArtifacts")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/sigils.v1.VersionService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case VersionServiceListVersionsProcedure:
@@ -270,6 +293,8 @@ func NewVersionServiceHandler(svc VersionServiceHandler, opts ...connect.Handler
 			versionServiceGetSyncStatusHandler.ServeHTTP(w, r)
 		case VersionServiceGetTalosReleaseProcedure:
 			versionServiceGetTalosReleaseHandler.ServeHTTP(w, r)
+		case VersionServiceImportTalosArtifactsProcedure:
+			versionServiceImportTalosArtifactsHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -309,4 +334,8 @@ func (UnimplementedVersionServiceHandler) GetSyncStatus(context.Context, *connec
 
 func (UnimplementedVersionServiceHandler) GetTalosRelease(context.Context, *connect.Request[v1.GetTalosReleaseRequest]) (*connect.Response[v1.GetTalosReleaseResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.VersionService.GetTalosRelease is not implemented"))
+}
+
+func (UnimplementedVersionServiceHandler) ImportTalosArtifacts(context.Context, *connect.Request[v1.ImportTalosArtifactsRequest]) (*connect.Response[v1.ImportTalosArtifactsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.VersionService.ImportTalosArtifacts is not implemented"))
 }

@@ -42,6 +42,12 @@ type Snapshot struct {
 	ManualReleases []store.Release `json:"manual_releases,omitempty"`
 	// VersionDefaults carries an operator-pinned default version pair (S-0014 R4).
 	VersionDefaults *store.VersionDefaults `json:"version_defaults,omitempty"`
+	// ManualReleaseArtifacts carries artifact lists recorded for manual Talos releases.
+	ManualReleaseArtifacts map[string][]store.ReleaseArtifact `json:"manual_release_artifacts,omitempty"`
+	// RolloutPolicies and RolloutHolds (by cluster ID) carry operator-owned rollout
+	// configuration; rollout history and observed health are rebuilt (S-0015 R1).
+	RolloutPolicies []store.RolloutPolicy        `json:"rollout_policies,omitempty"`
+	RolloutHolds    map[string]store.RolloutHold `json:"rollout_holds,omitempty"`
 }
 
 // ExportOptions controls logical state export encryption and optional ML-DSA-87 signing.
@@ -125,6 +131,14 @@ func (m *Manager) Export(ctx context.Context, opts ExportOptions) (*ExportedStat
 	if err != nil {
 		return nil, err
 	}
+	manualArtifacts, err := exportManualArtifacts(ctx, m.store, manualReleases)
+	if err != nil {
+		return nil, err
+	}
+	rolloutPolicies, rolloutHolds, err := exportRolloutPolicy(ctx, m.store)
+	if err != nil {
+		return nil, err
+	}
 
 	snap := Snapshot{
 		Version:    SnapshotVersion,
@@ -174,6 +188,9 @@ func (m *Manager) Export(ctx context.Context, opts ExportOptions) (*ExportedStat
 	}
 	snap.ManualReleases = manualReleases
 	snap.VersionDefaults = defaults
+	snap.ManualReleaseArtifacts = manualArtifacts
+	snap.RolloutPolicies = rolloutPolicies
+	snap.RolloutHolds = rolloutHolds
 
 	rawJSON, err := json.Marshal(snap)
 	if err != nil {
@@ -300,6 +317,7 @@ func (m *Manager) Import(ctx context.Context, snapshotBytes []byte, checksum str
 			}
 		}
 		conflicts = append(conflicts, versionDefaultsConflicts(ctx, tx, snap.VersionDefaults)...)
+		conflicts = append(conflicts, rolloutPolicyConflicts(ctx, tx, snap.RolloutPolicies)...)
 		if len(conflicts) > 0 {
 			res.Conflicts = conflicts
 			return errDryRunRollback
@@ -373,6 +391,9 @@ func (m *Manager) Import(ctx context.Context, snapshotBytes []byte, checksum str
 			}
 		}
 		if err := importVersionPolicy(ctx, tx, snap.ManualReleases, snap.VersionDefaults); err != nil {
+			return err
+		}
+		if err := importRolloutPolicy(ctx, tx, snap.RolloutPolicies, snap.RolloutHolds, snap.ManualReleaseArtifacts); err != nil {
 			return err
 		}
 

@@ -404,6 +404,7 @@ func (s *Store) CreateCluster(ctx context.Context, c *store.Cluster) error {
 		Revision:                 c.Revision,
 		CreatedAt:                formatTime(c.CreatedAt),
 		UpdatedAt:                formatTime(c.UpdatedAt),
+		RolloutPolicyID:          toNullString(c.RolloutPolicyID),
 	})
 	return mapErr(err)
 }
@@ -462,6 +463,7 @@ func (s *Store) UpdateCluster(ctx context.Context, c *store.Cluster) error {
 		SecretsKeyID:             c.SecretsKeyID,
 		Revision:                 c.Revision,
 		UpdatedAt:                formatTime(c.UpdatedAt),
+		RolloutPolicyID:          toNullString(c.RolloutPolicyID),
 		ID:                       c.ID,
 	})
 	return mapRowsErr(rows, err)
@@ -523,6 +525,7 @@ func (s *Store) CreateMachinePool(ctx context.Context, p *store.MachinePool) err
 		BootstrapTokenHash: p.BootstrapTokenHash,
 		CreatedAt:          formatTime(p.CreatedAt),
 		UpdatedAt:          formatTime(p.UpdatedAt),
+		RolloutPolicyID:    toNullString(p.RolloutPolicyID),
 	})
 	return mapErr(err)
 }
@@ -571,6 +574,7 @@ func (s *Store) UpdateMachinePool(ctx context.Context, p *store.MachinePool) err
 		SchematicID:        p.SchematicID,
 		BootstrapTokenHash: p.BootstrapTokenHash,
 		UpdatedAt:          formatTime(p.UpdatedAt),
+		RolloutPolicyID:    toNullString(p.RolloutPolicyID),
 		ID:                 p.ID,
 	})
 	return mapRowsErr(rows, err)
@@ -1103,6 +1107,8 @@ func (s *Store) CreateSchematicRule(ctx context.Context, r *store.SchematicRule)
 		Priority:       int64(r.Priority),
 		CreatedAt:      formatTime(r.CreatedAt),
 		UpdatedAt:      formatTime(r.UpdatedAt),
+		ExtensionsJson: mustJSON(r.Extensions, "[]"),
+		Overlay:        r.Overlay,
 	}))
 }
 
@@ -1143,6 +1149,8 @@ func (s *Store) UpdateSchematicRule(ctx context.Context, r *store.SchematicRule)
 		SchematicID:    r.SchematicID,
 		Priority:       int64(r.Priority),
 		UpdatedAt:      formatTime(r.UpdatedAt),
+		ExtensionsJson: mustJSON(r.Extensions, "[]"),
+		Overlay:        r.Overlay,
 		ID:             r.ID,
 	})
 	return mapRowsErr(rows, err)
@@ -1624,6 +1632,7 @@ func toCluster(r sqlcgen.Cluster) *store.Cluster {
 		SecretsNonce:         r.SecretsNonce,
 		SecretsKeyID:         r.SecretsKeyID,
 		Revision:             r.Revision,
+		RolloutPolicyID:      fromNullString(r.RolloutPolicyID),
 		CreatedAt:            parseTime(r.CreatedAt),
 		UpdatedAt:            parseTime(r.UpdatedAt),
 	}
@@ -1640,6 +1649,7 @@ func toMachinePool(r sqlcgen.MachinePool) *store.MachinePool {
 		Labels:             unmarshalMapStr(r.LabelsJson),
 		SchematicID:        r.SchematicID,
 		BootstrapTokenHash: r.BootstrapTokenHash,
+		RolloutPolicyID:    fromNullString(r.RolloutPolicyID),
 		CreatedAt:          parseTime(r.CreatedAt),
 		UpdatedAt:          parseTime(r.UpdatedAt),
 	}
@@ -1734,6 +1744,8 @@ func toSchematicRule(r sqlcgen.SchematicRule) *store.SchematicRule {
 		PoolID:         fromNullString(r.PoolID),
 		MachineID:      fromNullString(r.MachineID),
 		SchematicID:    r.SchematicID,
+		Extensions:     nilIfEmpty(unmarshalSliceStr(r.ExtensionsJson)),
+		Overlay:        r.Overlay,
 		Priority:       int(r.Priority),
 		CreatedAt:      parseTime(r.CreatedAt),
 		UpdatedAt:      parseTime(r.UpdatedAt),

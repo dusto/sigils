@@ -28,7 +28,10 @@ cluster's versions, and a global default that either follows the newest supporte
 an administrator (`pinned`). When the inventory holds a synced release in a minor, a requested version in that
 minor that is not in the inventory SHALL be rejected with `CodeFailedPrecondition`. A pinned default SHALL be
 re-checked against the SDK and the inventory on every use and fail loudly when it no longer passes.
-(Constrained by: `S-0001 R1`, `S-0001 R2`, `S-0014 R1`, `S-0014 R4`)
+Each Talos release SHALL record `artifacts_synced_at` whenever its Image Factory artifact list is replaced by sync,
+the mirror document, or `ImportTalosArtifacts`, even when the list is empty; only releases with that marker count as
+having artifact data, and sync does not re-fetch them.
+(Constrained by: `S-0001 R1`, `S-0001 R2`, `S-0014 R1`, `S-0014 R4`, `S-0015 R7`)
 
 #### Scenario: Latest default follows new releases
 - **WHEN** the default mode is `latest` and a newer supported Talos or Kubernetes release is added to the inventory
@@ -48,14 +51,19 @@ re-checked against the SDK and the inventory on every use and fail loudly when i
 
 ### Requirement: VersionService
 The system SHALL expose `VersionService` with `ListVersions`, `CheckVersions`, `GetDefaultVersions`,
-`SetDefaultVersions`, `AddRelease`, `SyncVersions`, `GetSyncStatus`, and `GetTalosRelease`, each annotated with
-`sigils.v1.rpc_auth`; listing and checking are available to any authenticated caller, mutations require the admin
-role and are audited.
+`SetDefaultVersions`, `AddRelease`, `ImportTalosArtifacts`, `SyncVersions`, `GetSyncStatus`, and `GetTalosRelease`,
+each annotated with `sigils.v1.rpc_auth`; listing and checking are available to any authenticated caller, mutations
+require the admin role and are audited. `ImportTalosArtifacts` replaces a known Talos release's extension and
+overlay lists, and `GetTalosRelease` reports `artifacts_synced_at`.
 (Constrained by: `S-0003 R3`, `S-0009 R3`, `S-0012 R1`)
 
 #### Scenario: Dry-run an upgrade
 - **WHEN** a caller invokes `CheckVersions` with `current_talos_version = v1.13.5`, `current_kubernetes_version = v1.36.2`, and `talos_version = v1.14.9`
 - **THEN** the response reports the `talos_upgrade` check (a `pair` check also runs when both target versions are given) with its result, reason, and message without changing state
+
+#### Scenario: Import artifacts for a manual release
+- **WHEN** an administrator imports an empty artifact list for manual release `v1.14.7`
+- **THEN** `GetTalosRelease` reports `artifacts_synced_at` and no artifacts, and a second import replaces the lists
 
 #### Scenario: Pin the default
 - **WHEN** an administrator calls `SetDefaultVersions(mode = pinned, talos_version = v1.14.9, kubernetes_version = v1.36.2)`

@@ -43,6 +43,7 @@ type Cluster struct {
 	Revision                 int64
 	CreatedAt                string
 	UpdatedAt                string
+	RolloutPolicyID          sql.NullString
 }
 
 type ClusterAccessPolicy struct {
@@ -59,6 +60,13 @@ type ClusterAccessPolicy struct {
 	MaxK8sTtlSeconds      int64
 	CreatedAt             string
 	UpdatedAt             string
+}
+
+type ClusterStatus struct {
+	ClusterID      string
+	DriftSinceJson string
+	HoldJson       string
+	UpdatedAt      string
 }
 
 type KubernetesRelease struct {
@@ -128,6 +136,18 @@ type MachinePool struct {
 	BootstrapTokenHash string
 	CreatedAt          string
 	UpdatedAt          string
+	RolloutPolicyID    sql.NullString
+}
+
+type MachineStatus struct {
+	MachineID         string
+	ClusterID         string
+	Health            string
+	HealthDetail      string
+	LastSeenAt        sql.NullString
+	ProbedAt          sql.NullString
+	CatchupK8sVersion string
+	UpdatedAt         string
 }
 
 type MachineTopologyLink struct {
@@ -184,6 +204,50 @@ type PatchBinding struct {
 	UpdatedAt          string
 }
 
+type Rollout struct {
+	ID                      string
+	ClusterID               string
+	Kind                    string
+	TargetTalosVersion      string
+	TargetKubernetesVersion string
+	TargetKey               string
+	TriggerKind             string
+	State                   string
+	StateReason             string
+	StateEnteredAt          string
+	Approved                int64
+	CurrentWave             int64
+	PolicyJson              string
+	PlanJson                string
+	ProgressJson            string
+	Owner                   string
+	LeaseExpiresAt          sql.NullString
+	CreatedBy               string
+	SupersededBy            string
+	Revision                int64
+	CreatedAt               string
+	UpdatedAt               string
+	FinishedAt              sql.NullString
+}
+
+type RolloutPolicy struct {
+	ID          string
+	Name        string
+	Description string
+	SpecJson    string
+	CreatedAt   string
+	UpdatedAt   string
+}
+
+type RolloutSuppression struct {
+	ClusterID string
+	Kind      string
+	TargetKey string
+	RolloutID string
+	Reason    string
+	CreatedAt string
+}
+
 type SchemaMigration struct {
 	Version   int64
 	AppliedAt string
@@ -203,6 +267,8 @@ type SchematicRule struct {
 	Priority       int64
 	CreatedAt      string
 	UpdatedAt      string
+	ExtensionsJson string
+	Overlay        string
 }
 
 type ServiceToken struct {
@@ -220,11 +286,12 @@ type ServiceToken struct {
 }
 
 type TalosRelease struct {
-	Version      string
-	Minor        string
-	Source       string
-	ReleasedAt   sql.NullString
-	DiscoveredAt string
+	Version           string
+	Minor             string
+	Source            string
+	ReleasedAt        sql.NullString
+	DiscoveredAt      string
+	ArtifactsSyncedAt sql.NullString
 }
 
 type TalosReleaseArtifact struct {

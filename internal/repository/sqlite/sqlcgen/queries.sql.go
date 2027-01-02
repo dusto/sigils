@@ -10,6 +10,33 @@ import (
 	"database/sql"
 )
 
+const claimRolloutLease = `-- name: ClaimRolloutLease :execrows
+UPDATE rollouts SET owner = ?, lease_expires_at = ?
+WHERE id = ? AND (owner = '' OR owner = ? OR lease_expires_at IS NULL OR lease_expires_at < ?)
+`
+
+type ClaimRolloutLeaseParams struct {
+	Owner            string
+	LeaseExpiresAt   sql.NullString
+	ID               string
+	Owner_2          string
+	LeaseExpiresAt_2 sql.NullString
+}
+
+func (q *Queries) ClaimRolloutLease(ctx context.Context, arg ClaimRolloutLeaseParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, claimRolloutLease,
+		arg.Owner,
+		arg.LeaseExpiresAt,
+		arg.ID,
+		arg.Owner_2,
+		arg.LeaseExpiresAt_2,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteCluster = `-- name: DeleteCluster :execrows
 DELETE FROM clusters WHERE id = ?
 `
@@ -110,6 +137,32 @@ func (q *Queries) DeletePatchBinding(ctx context.Context, id string) (int64, err
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const deleteRolloutPolicy = `-- name: DeleteRolloutPolicy :execrows
+DELETE FROM rollout_policies WHERE id = ?
+`
+
+func (q *Queries) DeleteRolloutPolicy(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteRolloutPolicy, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteRolloutSuppression = `-- name: DeleteRolloutSuppression :exec
+DELETE FROM rollout_suppressions WHERE cluster_id = ? AND kind = ?
+`
+
+type DeleteRolloutSuppressionParams struct {
+	ClusterID string
+	Kind      string
+}
+
+func (q *Queries) DeleteRolloutSuppression(ctx context.Context, arg DeleteRolloutSuppressionParams) error {
+	_, err := q.db.ExecContext(ctx, deleteRolloutSuppression, arg.ClusterID, arg.Kind)
+	return err
 }
 
 const deleteSchematicRule = `-- name: DeleteSchematicRule :execrows
@@ -276,8 +329,43 @@ func (q *Queries) FindTopologyNodeByParent(ctx context.Context, arg FindTopology
 	return i, err
 }
 
+const getActiveRollout = `-- name: GetActiveRollout :one
+SELECT id, cluster_id, kind, target_talos_version, target_kubernetes_version, target_key, trigger_kind, state, state_reason, state_entered_at, approved, current_wave, policy_json, plan_json, progress_json, owner, lease_expires_at, created_by, superseded_by, revision, created_at, updated_at, finished_at FROM rollouts WHERE cluster_id = ? AND state NOT IN ('succeeded', 'succeeded_with_skips', 'aborted', 'failed', 'superseded')
+`
+
+func (q *Queries) GetActiveRollout(ctx context.Context, clusterID string) (Rollout, error) {
+	row := q.db.QueryRowContext(ctx, getActiveRollout, clusterID)
+	var i Rollout
+	err := row.Scan(
+		&i.ID,
+		&i.ClusterID,
+		&i.Kind,
+		&i.TargetTalosVersion,
+		&i.TargetKubernetesVersion,
+		&i.TargetKey,
+		&i.TriggerKind,
+		&i.State,
+		&i.StateReason,
+		&i.StateEnteredAt,
+		&i.Approved,
+		&i.CurrentWave,
+		&i.PolicyJson,
+		&i.PlanJson,
+		&i.ProgressJson,
+		&i.Owner,
+		&i.LeaseExpiresAt,
+		&i.CreatedBy,
+		&i.SupersededBy,
+		&i.Revision,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.FinishedAt,
+	)
+	return i, err
+}
+
 const getCluster = `-- name: GetCluster :one
-SELECT id, name, endpoint, talos_version, kubernetes_version, installer_registry, default_schematic_id, gen_options_json, kubeconfig_auth_json, controlplane_selector_json, worker_selector_json, k8s_label_sync_json, auto_hostname_config, reconcile_policy, secrets_bundle_enc, secrets_nonce, secrets_key_id, revision, created_at, updated_at FROM clusters WHERE id = ?
+SELECT id, name, endpoint, talos_version, kubernetes_version, installer_registry, default_schematic_id, gen_options_json, kubeconfig_auth_json, controlplane_selector_json, worker_selector_json, k8s_label_sync_json, auto_hostname_config, reconcile_policy, secrets_bundle_enc, secrets_nonce, secrets_key_id, revision, created_at, updated_at, rollout_policy_id FROM clusters WHERE id = ?
 `
 
 func (q *Queries) GetCluster(ctx context.Context, id string) (Cluster, error) {
@@ -304,6 +392,7 @@ func (q *Queries) GetCluster(ctx context.Context, id string) (Cluster, error) {
 		&i.Revision,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RolloutPolicyID,
 	)
 	return i, err
 }
@@ -334,7 +423,7 @@ func (q *Queries) GetClusterAccessPolicy(ctx context.Context, id string) (Cluste
 }
 
 const getClusterByName = `-- name: GetClusterByName :one
-SELECT id, name, endpoint, talos_version, kubernetes_version, installer_registry, default_schematic_id, gen_options_json, kubeconfig_auth_json, controlplane_selector_json, worker_selector_json, k8s_label_sync_json, auto_hostname_config, reconcile_policy, secrets_bundle_enc, secrets_nonce, secrets_key_id, revision, created_at, updated_at FROM clusters WHERE name = ?
+SELECT id, name, endpoint, talos_version, kubernetes_version, installer_registry, default_schematic_id, gen_options_json, kubeconfig_auth_json, controlplane_selector_json, worker_selector_json, k8s_label_sync_json, auto_hostname_config, reconcile_policy, secrets_bundle_enc, secrets_nonce, secrets_key_id, revision, created_at, updated_at, rollout_policy_id FROM clusters WHERE name = ?
 `
 
 func (q *Queries) GetClusterByName(ctx context.Context, name string) (Cluster, error) {
@@ -360,6 +449,23 @@ func (q *Queries) GetClusterByName(ctx context.Context, name string) (Cluster, e
 		&i.SecretsKeyID,
 		&i.Revision,
 		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RolloutPolicyID,
+	)
+	return i, err
+}
+
+const getClusterStatus = `-- name: GetClusterStatus :one
+SELECT cluster_id, drift_since_json, hold_json, updated_at FROM cluster_status WHERE cluster_id = ?
+`
+
+func (q *Queries) GetClusterStatus(ctx context.Context, clusterID string) (ClusterStatus, error) {
+	row := q.db.QueryRowContext(ctx, getClusterStatus, clusterID)
+	var i ClusterStatus
+	err := row.Scan(
+		&i.ClusterID,
+		&i.DriftSinceJson,
+		&i.HoldJson,
 		&i.UpdatedAt,
 	)
 	return i, err
@@ -481,7 +587,7 @@ func (q *Queries) GetMachineByName(ctx context.Context, name string) (Machine, e
 }
 
 const getMachinePool = `-- name: GetMachinePool :one
-SELECT id, name, cluster_id, role, provider_type, topology_node_id, labels_json, schematic_id, bootstrap_token_hash, created_at, updated_at FROM machine_pools WHERE id = ?
+SELECT id, name, cluster_id, role, provider_type, topology_node_id, labels_json, schematic_id, bootstrap_token_hash, created_at, updated_at, rollout_policy_id FROM machine_pools WHERE id = ?
 `
 
 func (q *Queries) GetMachinePool(ctx context.Context, id string) (MachinePool, error) {
@@ -499,12 +605,13 @@ func (q *Queries) GetMachinePool(ctx context.Context, id string) (MachinePool, e
 		&i.BootstrapTokenHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RolloutPolicyID,
 	)
 	return i, err
 }
 
 const getMachinePoolByName = `-- name: GetMachinePoolByName :one
-SELECT id, name, cluster_id, role, provider_type, topology_node_id, labels_json, schematic_id, bootstrap_token_hash, created_at, updated_at FROM machine_pools WHERE name = ?
+SELECT id, name, cluster_id, role, provider_type, topology_node_id, labels_json, schematic_id, bootstrap_token_hash, created_at, updated_at, rollout_policy_id FROM machine_pools WHERE name = ?
 `
 
 func (q *Queries) GetMachinePoolByName(ctx context.Context, name string) (MachinePool, error) {
@@ -521,6 +628,27 @@ func (q *Queries) GetMachinePoolByName(ctx context.Context, name string) (Machin
 		&i.SchematicID,
 		&i.BootstrapTokenHash,
 		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RolloutPolicyID,
+	)
+	return i, err
+}
+
+const getMachineStatus = `-- name: GetMachineStatus :one
+SELECT machine_id, cluster_id, health, health_detail, last_seen_at, probed_at, catchup_k8s_version, updated_at FROM machine_status WHERE machine_id = ?
+`
+
+func (q *Queries) GetMachineStatus(ctx context.Context, machineID string) (MachineStatus, error) {
+	row := q.db.QueryRowContext(ctx, getMachineStatus, machineID)
+	var i MachineStatus
+	err := row.Scan(
+		&i.MachineID,
+		&i.ClusterID,
+		&i.Health,
+		&i.HealthDetail,
+		&i.LastSeenAt,
+		&i.ProbedAt,
+		&i.CatchupK8sVersion,
 		&i.UpdatedAt,
 	)
 	return i, err
@@ -622,8 +750,102 @@ func (q *Queries) GetPatchByName(ctx context.Context, name string) (Patch, error
 	return i, err
 }
 
+const getRollout = `-- name: GetRollout :one
+SELECT id, cluster_id, kind, target_talos_version, target_kubernetes_version, target_key, trigger_kind, state, state_reason, state_entered_at, approved, current_wave, policy_json, plan_json, progress_json, owner, lease_expires_at, created_by, superseded_by, revision, created_at, updated_at, finished_at FROM rollouts WHERE id = ?
+`
+
+func (q *Queries) GetRollout(ctx context.Context, id string) (Rollout, error) {
+	row := q.db.QueryRowContext(ctx, getRollout, id)
+	var i Rollout
+	err := row.Scan(
+		&i.ID,
+		&i.ClusterID,
+		&i.Kind,
+		&i.TargetTalosVersion,
+		&i.TargetKubernetesVersion,
+		&i.TargetKey,
+		&i.TriggerKind,
+		&i.State,
+		&i.StateReason,
+		&i.StateEnteredAt,
+		&i.Approved,
+		&i.CurrentWave,
+		&i.PolicyJson,
+		&i.PlanJson,
+		&i.ProgressJson,
+		&i.Owner,
+		&i.LeaseExpiresAt,
+		&i.CreatedBy,
+		&i.SupersededBy,
+		&i.Revision,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.FinishedAt,
+	)
+	return i, err
+}
+
+const getRolloutPolicy = `-- name: GetRolloutPolicy :one
+SELECT id, name, description, spec_json, created_at, updated_at FROM rollout_policies WHERE id = ?
+`
+
+func (q *Queries) GetRolloutPolicy(ctx context.Context, id string) (RolloutPolicy, error) {
+	row := q.db.QueryRowContext(ctx, getRolloutPolicy, id)
+	var i RolloutPolicy
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Description,
+		&i.SpecJson,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getRolloutPolicyByName = `-- name: GetRolloutPolicyByName :one
+SELECT id, name, description, spec_json, created_at, updated_at FROM rollout_policies WHERE name = ?
+`
+
+func (q *Queries) GetRolloutPolicyByName(ctx context.Context, name string) (RolloutPolicy, error) {
+	row := q.db.QueryRowContext(ctx, getRolloutPolicyByName, name)
+	var i RolloutPolicy
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Description,
+		&i.SpecJson,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getRolloutSuppression = `-- name: GetRolloutSuppression :one
+SELECT cluster_id, kind, target_key, rollout_id, reason, created_at FROM rollout_suppressions WHERE cluster_id = ? AND kind = ?
+`
+
+type GetRolloutSuppressionParams struct {
+	ClusterID string
+	Kind      string
+}
+
+func (q *Queries) GetRolloutSuppression(ctx context.Context, arg GetRolloutSuppressionParams) (RolloutSuppression, error) {
+	row := q.db.QueryRowContext(ctx, getRolloutSuppression, arg.ClusterID, arg.Kind)
+	var i RolloutSuppression
+	err := row.Scan(
+		&i.ClusterID,
+		&i.Kind,
+		&i.TargetKey,
+		&i.RolloutID,
+		&i.Reason,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getSchematicRule = `-- name: GetSchematicRule :one
-SELECT id, name, description, scope_kind, cluster_id, topology_node_id, selector_json, pool_id, machine_id, schematic_id, priority, created_at, updated_at FROM schematic_rules WHERE id = ?
+SELECT id, name, description, scope_kind, cluster_id, topology_node_id, selector_json, pool_id, machine_id, schematic_id, priority, created_at, updated_at, extensions_json, overlay FROM schematic_rules WHERE id = ?
 `
 
 func (q *Queries) GetSchematicRule(ctx context.Context, id string) (SchematicRule, error) {
@@ -643,6 +865,8 @@ func (q *Queries) GetSchematicRule(ctx context.Context, id string) (SchematicRul
 		&i.Priority,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ExtensionsJson,
+		&i.Overlay,
 	)
 	return i, err
 }
@@ -671,7 +895,7 @@ func (q *Queries) GetServiceToken(ctx context.Context, id string) (ServiceToken,
 }
 
 const getTalosRelease = `-- name: GetTalosRelease :one
-SELECT version, minor, source, released_at, discovered_at FROM talos_releases WHERE version = ?
+SELECT version, minor, source, released_at, discovered_at, artifacts_synced_at FROM talos_releases WHERE version = ?
 `
 
 func (q *Queries) GetTalosRelease(ctx context.Context, version string) (TalosRelease, error) {
@@ -683,6 +907,7 @@ func (q *Queries) GetTalosRelease(ctx context.Context, version string) (TalosRel
 		&i.Source,
 		&i.ReleasedAt,
 		&i.DiscoveredAt,
+		&i.ArtifactsSyncedAt,
 	)
 	return i, err
 }
@@ -770,8 +995,8 @@ INSERT INTO clusters (
     id, name, endpoint, talos_version, kubernetes_version, installer_registry, default_schematic_id,
     gen_options_json, kubeconfig_auth_json, controlplane_selector_json, worker_selector_json,
     k8s_label_sync_json, auto_hostname_config, reconcile_policy,
-    secrets_bundle_enc, secrets_nonce, secrets_key_id, revision, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    secrets_bundle_enc, secrets_nonce, secrets_key_id, revision, created_at, updated_at, rollout_policy_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type InsertClusterParams struct {
@@ -795,6 +1020,7 @@ type InsertClusterParams struct {
 	Revision                 int64
 	CreatedAt                string
 	UpdatedAt                string
+	RolloutPolicyID          sql.NullString
 }
 
 func (q *Queries) InsertCluster(ctx context.Context, arg InsertClusterParams) error {
@@ -819,6 +1045,7 @@ func (q *Queries) InsertCluster(ctx context.Context, arg InsertClusterParams) er
 		arg.Revision,
 		arg.CreatedAt,
 		arg.UpdatedAt,
+		arg.RolloutPolicyID,
 	)
 	return err
 }
@@ -972,8 +1199,8 @@ func (q *Queries) InsertMachineIdentifier(ctx context.Context, arg InsertMachine
 const insertMachinePool = `-- name: InsertMachinePool :exec
 INSERT INTO machine_pools (
     id, name, cluster_id, role, provider_type, topology_node_id, labels_json, schematic_id,
-    bootstrap_token_hash, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    bootstrap_token_hash, created_at, updated_at, rollout_policy_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type InsertMachinePoolParams struct {
@@ -988,6 +1215,7 @@ type InsertMachinePoolParams struct {
 	BootstrapTokenHash string
 	CreatedAt          string
 	UpdatedAt          string
+	RolloutPolicyID    sql.NullString
 }
 
 func (q *Queries) InsertMachinePool(ctx context.Context, arg InsertMachinePoolParams) error {
@@ -1003,6 +1231,7 @@ func (q *Queries) InsertMachinePool(ctx context.Context, arg InsertMachinePoolPa
 		arg.BootstrapTokenHash,
 		arg.CreatedAt,
 		arg.UpdatedAt,
+		arg.RolloutPolicyID,
 	)
 	return err
 }
@@ -1147,11 +1376,101 @@ func (q *Queries) InsertPatchBinding(ctx context.Context, arg InsertPatchBinding
 	return err
 }
 
+const insertRollout = `-- name: InsertRollout :exec
+INSERT INTO rollouts (
+    id, cluster_id, kind, target_talos_version, target_kubernetes_version, target_key, trigger_kind,
+    state, state_reason, state_entered_at, approved, current_wave, policy_json, plan_json, progress_json,
+    owner, lease_expires_at, created_by, superseded_by, revision, created_at, updated_at, finished_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type InsertRolloutParams struct {
+	ID                      string
+	ClusterID               string
+	Kind                    string
+	TargetTalosVersion      string
+	TargetKubernetesVersion string
+	TargetKey               string
+	TriggerKind             string
+	State                   string
+	StateReason             string
+	StateEnteredAt          string
+	Approved                int64
+	CurrentWave             int64
+	PolicyJson              string
+	PlanJson                string
+	ProgressJson            string
+	Owner                   string
+	LeaseExpiresAt          sql.NullString
+	CreatedBy               string
+	SupersededBy            string
+	Revision                int64
+	CreatedAt               string
+	UpdatedAt               string
+	FinishedAt              sql.NullString
+}
+
+func (q *Queries) InsertRollout(ctx context.Context, arg InsertRolloutParams) error {
+	_, err := q.db.ExecContext(ctx, insertRollout,
+		arg.ID,
+		arg.ClusterID,
+		arg.Kind,
+		arg.TargetTalosVersion,
+		arg.TargetKubernetesVersion,
+		arg.TargetKey,
+		arg.TriggerKind,
+		arg.State,
+		arg.StateReason,
+		arg.StateEnteredAt,
+		arg.Approved,
+		arg.CurrentWave,
+		arg.PolicyJson,
+		arg.PlanJson,
+		arg.ProgressJson,
+		arg.Owner,
+		arg.LeaseExpiresAt,
+		arg.CreatedBy,
+		arg.SupersededBy,
+		arg.Revision,
+		arg.CreatedAt,
+		arg.UpdatedAt,
+		arg.FinishedAt,
+	)
+	return err
+}
+
+const insertRolloutPolicy = `-- name: InsertRolloutPolicy :exec
+INSERT INTO rollout_policies (id, name, description, spec_json, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
+`
+
+type InsertRolloutPolicyParams struct {
+	ID          string
+	Name        string
+	Description string
+	SpecJson    string
+	CreatedAt   string
+	UpdatedAt   string
+}
+
+func (q *Queries) InsertRolloutPolicy(ctx context.Context, arg InsertRolloutPolicyParams) error {
+	_, err := q.db.ExecContext(ctx, insertRolloutPolicy,
+		arg.ID,
+		arg.Name,
+		arg.Description,
+		arg.SpecJson,
+		arg.CreatedAt,
+		arg.UpdatedAt,
+	)
+	return err
+}
+
 const insertSchematicRule = `-- name: InsertSchematicRule :exec
 INSERT INTO schematic_rules (
     id, name, description, scope_kind, cluster_id, topology_node_id,
-    selector_json, pool_id, machine_id, schematic_id, priority, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    selector_json, pool_id, machine_id, schematic_id, priority, created_at, updated_at,
+    extensions_json, overlay
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type InsertSchematicRuleParams struct {
@@ -1168,6 +1487,8 @@ type InsertSchematicRuleParams struct {
 	Priority       int64
 	CreatedAt      string
 	UpdatedAt      string
+	ExtensionsJson string
+	Overlay        string
 }
 
 func (q *Queries) InsertSchematicRule(ctx context.Context, arg InsertSchematicRuleParams) error {
@@ -1185,6 +1506,8 @@ func (q *Queries) InsertSchematicRule(ctx context.Context, arg InsertSchematicRu
 		arg.Priority,
 		arg.CreatedAt,
 		arg.UpdatedAt,
+		arg.ExtensionsJson,
+		arg.Overlay,
 	)
 	return err
 }
@@ -1377,6 +1700,57 @@ func (q *Queries) InsertVersionSyncRun(ctx context.Context, arg InsertVersionSyn
 	return err
 }
 
+const listActiveRollouts = `-- name: ListActiveRollouts :many
+SELECT id, cluster_id, kind, target_talos_version, target_kubernetes_version, target_key, trigger_kind, state, state_reason, state_entered_at, approved, current_wave, policy_json, plan_json, progress_json, owner, lease_expires_at, created_by, superseded_by, revision, created_at, updated_at, finished_at FROM rollouts WHERE state NOT IN ('succeeded', 'succeeded_with_skips', 'aborted', 'failed', 'superseded') ORDER BY created_at DESC, id
+`
+
+func (q *Queries) ListActiveRollouts(ctx context.Context) ([]Rollout, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveRollouts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Rollout{}
+	for rows.Next() {
+		var i Rollout
+		if err := rows.Scan(
+			&i.ID,
+			&i.ClusterID,
+			&i.Kind,
+			&i.TargetTalosVersion,
+			&i.TargetKubernetesVersion,
+			&i.TargetKey,
+			&i.TriggerKind,
+			&i.State,
+			&i.StateReason,
+			&i.StateEnteredAt,
+			&i.Approved,
+			&i.CurrentWave,
+			&i.PolicyJson,
+			&i.PlanJson,
+			&i.ProgressJson,
+			&i.Owner,
+			&i.LeaseExpiresAt,
+			&i.CreatedBy,
+			&i.SupersededBy,
+			&i.Revision,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAuditEvents = `-- name: ListAuditEvents :many
 SELECT id, timestamp, issuer, subject, auth_method, "action", resource_type, resource_id, outcome, detail_json, remote_addr FROM audit_events
 WHERE (CAST(?1 AS TEXT) = '' OR action = CAST(?1 AS TEXT))
@@ -1474,8 +1848,40 @@ func (q *Queries) ListClusterAccessPolicies(ctx context.Context) ([]ClusterAcces
 	return items, nil
 }
 
+const listClusterStatuses = `-- name: ListClusterStatuses :many
+SELECT cluster_id, drift_since_json, hold_json, updated_at FROM cluster_status ORDER BY cluster_id
+`
+
+func (q *Queries) ListClusterStatuses(ctx context.Context) ([]ClusterStatus, error) {
+	rows, err := q.db.QueryContext(ctx, listClusterStatuses)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ClusterStatus{}
+	for rows.Next() {
+		var i ClusterStatus
+		if err := rows.Scan(
+			&i.ClusterID,
+			&i.DriftSinceJson,
+			&i.HoldJson,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listClusters = `-- name: ListClusters :many
-SELECT id, name, endpoint, talos_version, kubernetes_version, installer_registry, default_schematic_id, gen_options_json, kubeconfig_auth_json, controlplane_selector_json, worker_selector_json, k8s_label_sync_json, auto_hostname_config, reconcile_policy, secrets_bundle_enc, secrets_nonce, secrets_key_id, revision, created_at, updated_at FROM clusters ORDER BY name
+SELECT id, name, endpoint, talos_version, kubernetes_version, installer_registry, default_schematic_id, gen_options_json, kubeconfig_auth_json, controlplane_selector_json, worker_selector_json, k8s_label_sync_json, auto_hostname_config, reconcile_policy, secrets_bundle_enc, secrets_nonce, secrets_key_id, revision, created_at, updated_at, rollout_policy_id FROM clusters ORDER BY name
 `
 
 func (q *Queries) ListClusters(ctx context.Context) ([]Cluster, error) {
@@ -1508,6 +1914,7 @@ func (q *Queries) ListClusters(ctx context.Context) ([]Cluster, error) {
 			&i.Revision,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.RolloutPolicyID,
 		); err != nil {
 			return nil, err
 		}
@@ -1663,7 +2070,7 @@ func (q *Queries) ListMachineIdentifiers(ctx context.Context, machineID string) 
 }
 
 const listMachinePools = `-- name: ListMachinePools :many
-SELECT id, name, cluster_id, role, provider_type, topology_node_id, labels_json, schematic_id, bootstrap_token_hash, created_at, updated_at FROM machine_pools ORDER BY name
+SELECT id, name, cluster_id, role, provider_type, topology_node_id, labels_json, schematic_id, bootstrap_token_hash, created_at, updated_at, rollout_policy_id FROM machine_pools ORDER BY name
 `
 
 func (q *Queries) ListMachinePools(ctx context.Context) ([]MachinePool, error) {
@@ -1686,6 +2093,79 @@ func (q *Queries) ListMachinePools(ctx context.Context) ([]MachinePool, error) {
 			&i.SchematicID,
 			&i.BootstrapTokenHash,
 			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RolloutPolicyID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMachineStatuses = `-- name: ListMachineStatuses :many
+SELECT machine_id, cluster_id, health, health_detail, last_seen_at, probed_at, catchup_k8s_version, updated_at FROM machine_status ORDER BY machine_id
+`
+
+func (q *Queries) ListMachineStatuses(ctx context.Context) ([]MachineStatus, error) {
+	rows, err := q.db.QueryContext(ctx, listMachineStatuses)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MachineStatus{}
+	for rows.Next() {
+		var i MachineStatus
+		if err := rows.Scan(
+			&i.MachineID,
+			&i.ClusterID,
+			&i.Health,
+			&i.HealthDetail,
+			&i.LastSeenAt,
+			&i.ProbedAt,
+			&i.CatchupK8sVersion,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMachineStatusesByCluster = `-- name: ListMachineStatusesByCluster :many
+SELECT machine_id, cluster_id, health, health_detail, last_seen_at, probed_at, catchup_k8s_version, updated_at FROM machine_status WHERE cluster_id = ? ORDER BY machine_id
+`
+
+func (q *Queries) ListMachineStatusesByCluster(ctx context.Context, clusterID string) ([]MachineStatus, error) {
+	rows, err := q.db.QueryContext(ctx, listMachineStatusesByCluster, clusterID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MachineStatus{}
+	for rows.Next() {
+		var i MachineStatus
+		if err := rows.Scan(
+			&i.MachineID,
+			&i.ClusterID,
+			&i.Health,
+			&i.HealthDetail,
+			&i.LastSeenAt,
+			&i.ProbedAt,
+			&i.CatchupK8sVersion,
 			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -1951,8 +2431,178 @@ func (q *Queries) ListPatches(ctx context.Context) ([]Patch, error) {
 	return items, nil
 }
 
+const listRolloutPolicies = `-- name: ListRolloutPolicies :many
+SELECT id, name, description, spec_json, created_at, updated_at FROM rollout_policies ORDER BY name
+`
+
+func (q *Queries) ListRolloutPolicies(ctx context.Context) ([]RolloutPolicy, error) {
+	rows, err := q.db.QueryContext(ctx, listRolloutPolicies)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RolloutPolicy{}
+	for rows.Next() {
+		var i RolloutPolicy
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Description,
+			&i.SpecJson,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRolloutSuppressions = `-- name: ListRolloutSuppressions :many
+SELECT cluster_id, kind, target_key, rollout_id, reason, created_at FROM rollout_suppressions ORDER BY cluster_id, kind
+`
+
+func (q *Queries) ListRolloutSuppressions(ctx context.Context) ([]RolloutSuppression, error) {
+	rows, err := q.db.QueryContext(ctx, listRolloutSuppressions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RolloutSuppression{}
+	for rows.Next() {
+		var i RolloutSuppression
+		if err := rows.Scan(
+			&i.ClusterID,
+			&i.Kind,
+			&i.TargetKey,
+			&i.RolloutID,
+			&i.Reason,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRollouts = `-- name: ListRollouts :many
+SELECT id, cluster_id, kind, target_talos_version, target_kubernetes_version, target_key, trigger_kind, state, state_reason, state_entered_at, approved, current_wave, policy_json, plan_json, progress_json, owner, lease_expires_at, created_by, superseded_by, revision, created_at, updated_at, finished_at FROM rollouts ORDER BY created_at DESC, id
+`
+
+func (q *Queries) ListRollouts(ctx context.Context) ([]Rollout, error) {
+	rows, err := q.db.QueryContext(ctx, listRollouts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Rollout{}
+	for rows.Next() {
+		var i Rollout
+		if err := rows.Scan(
+			&i.ID,
+			&i.ClusterID,
+			&i.Kind,
+			&i.TargetTalosVersion,
+			&i.TargetKubernetesVersion,
+			&i.TargetKey,
+			&i.TriggerKind,
+			&i.State,
+			&i.StateReason,
+			&i.StateEnteredAt,
+			&i.Approved,
+			&i.CurrentWave,
+			&i.PolicyJson,
+			&i.PlanJson,
+			&i.ProgressJson,
+			&i.Owner,
+			&i.LeaseExpiresAt,
+			&i.CreatedBy,
+			&i.SupersededBy,
+			&i.Revision,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRolloutsByCluster = `-- name: ListRolloutsByCluster :many
+SELECT id, cluster_id, kind, target_talos_version, target_kubernetes_version, target_key, trigger_kind, state, state_reason, state_entered_at, approved, current_wave, policy_json, plan_json, progress_json, owner, lease_expires_at, created_by, superseded_by, revision, created_at, updated_at, finished_at FROM rollouts WHERE cluster_id = ? ORDER BY created_at DESC, id
+`
+
+func (q *Queries) ListRolloutsByCluster(ctx context.Context, clusterID string) ([]Rollout, error) {
+	rows, err := q.db.QueryContext(ctx, listRolloutsByCluster, clusterID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Rollout{}
+	for rows.Next() {
+		var i Rollout
+		if err := rows.Scan(
+			&i.ID,
+			&i.ClusterID,
+			&i.Kind,
+			&i.TargetTalosVersion,
+			&i.TargetKubernetesVersion,
+			&i.TargetKey,
+			&i.TriggerKind,
+			&i.State,
+			&i.StateReason,
+			&i.StateEnteredAt,
+			&i.Approved,
+			&i.CurrentWave,
+			&i.PolicyJson,
+			&i.PlanJson,
+			&i.ProgressJson,
+			&i.Owner,
+			&i.LeaseExpiresAt,
+			&i.CreatedBy,
+			&i.SupersededBy,
+			&i.Revision,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSchematicRules = `-- name: ListSchematicRules :many
-SELECT id, name, description, scope_kind, cluster_id, topology_node_id, selector_json, pool_id, machine_id, schematic_id, priority, created_at, updated_at FROM schematic_rules ORDER BY priority ASC, name ASC
+SELECT id, name, description, scope_kind, cluster_id, topology_node_id, selector_json, pool_id, machine_id, schematic_id, priority, created_at, updated_at, extensions_json, overlay FROM schematic_rules ORDER BY priority ASC, name ASC
 `
 
 func (q *Queries) ListSchematicRules(ctx context.Context) ([]SchematicRule, error) {
@@ -1978,6 +2628,8 @@ func (q *Queries) ListSchematicRules(ctx context.Context) ([]SchematicRule, erro
 			&i.Priority,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ExtensionsJson,
+			&i.Overlay,
 		); err != nil {
 			return nil, err
 		}
@@ -2105,7 +2757,7 @@ func (q *Queries) ListTalosReleaseArtifacts(ctx context.Context, talosVersion st
 }
 
 const listTalosReleases = `-- name: ListTalosReleases :many
-SELECT version, minor, source, released_at, discovered_at FROM talos_releases ORDER BY version
+SELECT version, minor, source, released_at, discovered_at, artifacts_synced_at FROM talos_releases ORDER BY version
 `
 
 func (q *Queries) ListTalosReleases(ctx context.Context) ([]TalosRelease, error) {
@@ -2123,6 +2775,7 @@ func (q *Queries) ListTalosReleases(ctx context.Context) ([]TalosRelease, error)
 			&i.Source,
 			&i.ReleasedAt,
 			&i.DiscoveredAt,
+			&i.ArtifactsSyncedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2138,7 +2791,7 @@ func (q *Queries) ListTalosReleases(ctx context.Context) ([]TalosRelease, error)
 }
 
 const listTalosVersionsWithArtifacts = `-- name: ListTalosVersionsWithArtifacts :many
-SELECT DISTINCT talos_version FROM talos_release_artifacts ORDER BY talos_version
+SELECT version FROM talos_releases WHERE artifacts_synced_at IS NOT NULL ORDER BY version
 `
 
 func (q *Queries) ListTalosVersionsWithArtifacts(ctx context.Context) ([]string, error) {
@@ -2149,11 +2802,11 @@ func (q *Queries) ListTalosVersionsWithArtifacts(ctx context.Context) ([]string,
 	defer rows.Close()
 	items := []string{}
 	for rows.Next() {
-		var talos_version string
-		if err := rows.Scan(&talos_version); err != nil {
+		var version string
+		if err := rows.Scan(&version); err != nil {
 			return nil, err
 		}
-		items = append(items, talos_version)
+		items = append(items, version)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -2272,6 +2925,20 @@ func (q *Queries) PruneVersionSyncRuns(ctx context.Context, arg PruneVersionSync
 	return result.RowsAffected()
 }
 
+const releaseRolloutLease = `-- name: ReleaseRolloutLease :exec
+UPDATE rollouts SET owner = '', lease_expires_at = NULL WHERE id = ? AND owner = ?
+`
+
+type ReleaseRolloutLeaseParams struct {
+	ID    string
+	Owner string
+}
+
+func (q *Queries) ReleaseRolloutLease(ctx context.Context, arg ReleaseRolloutLeaseParams) error {
+	_, err := q.db.ExecContext(ctx, releaseRolloutLease, arg.ID, arg.Owner)
+	return err
+}
+
 const revokeServiceToken = `-- name: RevokeServiceToken :execrows
 UPDATE service_tokens SET revoked_at = ? WHERE id = ?
 `
@@ -2289,13 +2956,30 @@ func (q *Queries) RevokeServiceToken(ctx context.Context, arg RevokeServiceToken
 	return result.RowsAffected()
 }
 
+const setTalosArtifactsSyncedAt = `-- name: SetTalosArtifactsSyncedAt :execrows
+UPDATE talos_releases SET artifacts_synced_at = ? WHERE version = ?
+`
+
+type SetTalosArtifactsSyncedAtParams struct {
+	ArtifactsSyncedAt sql.NullString
+	Version           string
+}
+
+func (q *Queries) SetTalosArtifactsSyncedAt(ctx context.Context, arg SetTalosArtifactsSyncedAtParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setTalosArtifactsSyncedAt, arg.ArtifactsSyncedAt, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const updateCluster = `-- name: UpdateCluster :execrows
 UPDATE clusters SET
     name = ?, endpoint = ?, talos_version = ?, kubernetes_version = ?, installer_registry = ?,
     default_schematic_id = ?, gen_options_json = ?, kubeconfig_auth_json = ?,
     controlplane_selector_json = ?, worker_selector_json = ?, k8s_label_sync_json = ?,
     auto_hostname_config = ?, reconcile_policy = ?, secrets_bundle_enc = ?, secrets_nonce = ?,
-    secrets_key_id = ?, revision = ?, updated_at = ?
+    secrets_key_id = ?, revision = ?, updated_at = ?, rollout_policy_id = ?
 WHERE id = ?
 `
 
@@ -2318,6 +3002,7 @@ type UpdateClusterParams struct {
 	SecretsKeyID             string
 	Revision                 int64
 	UpdatedAt                string
+	RolloutPolicyID          sql.NullString
 	ID                       string
 }
 
@@ -2341,6 +3026,7 @@ func (q *Queries) UpdateCluster(ctx context.Context, arg UpdateClusterParams) (i
 		arg.SecretsKeyID,
 		arg.Revision,
 		arg.UpdatedAt,
+		arg.RolloutPolicyID,
 		arg.ID,
 	)
 	if err != nil {
@@ -2456,7 +3142,7 @@ func (q *Queries) UpdateMachine(ctx context.Context, arg UpdateMachineParams) (i
 const updateMachinePool = `-- name: UpdateMachinePool :execrows
 UPDATE machine_pools SET
     name = ?, cluster_id = ?, role = ?, provider_type = ?, topology_node_id = ?,
-    labels_json = ?, schematic_id = ?, bootstrap_token_hash = ?, updated_at = ?
+    labels_json = ?, schematic_id = ?, bootstrap_token_hash = ?, updated_at = ?, rollout_policy_id = ?
 WHERE id = ?
 `
 
@@ -2470,6 +3156,7 @@ type UpdateMachinePoolParams struct {
 	SchematicID        string
 	BootstrapTokenHash string
 	UpdatedAt          string
+	RolloutPolicyID    sql.NullString
 	ID                 string
 }
 
@@ -2484,6 +3171,7 @@ func (q *Queries) UpdateMachinePool(ctx context.Context, arg UpdateMachinePoolPa
 		arg.SchematicID,
 		arg.BootstrapTokenHash,
 		arg.UpdatedAt,
+		arg.RolloutPolicyID,
 		arg.ID,
 	)
 	if err != nil {
@@ -2600,10 +3288,91 @@ func (q *Queries) UpdatePatchBinding(ctx context.Context, arg UpdatePatchBinding
 	return result.RowsAffected()
 }
 
+const updateRollout = `-- name: UpdateRollout :execrows
+UPDATE rollouts SET
+    target_talos_version = ?, target_kubernetes_version = ?, target_key = ?, state = ?, state_reason = ?,
+    state_entered_at = ?, approved = ?, current_wave = ?, policy_json = ?, plan_json = ?, progress_json = ?,
+    superseded_by = ?, revision = ?, updated_at = ?, finished_at = ?
+WHERE id = ? AND revision = ?
+`
+
+type UpdateRolloutParams struct {
+	TargetTalosVersion      string
+	TargetKubernetesVersion string
+	TargetKey               string
+	State                   string
+	StateReason             string
+	StateEnteredAt          string
+	Approved                int64
+	CurrentWave             int64
+	PolicyJson              string
+	PlanJson                string
+	ProgressJson            string
+	SupersededBy            string
+	Revision                int64
+	UpdatedAt               string
+	FinishedAt              sql.NullString
+	ID                      string
+	Revision_2              int64
+}
+
+func (q *Queries) UpdateRollout(ctx context.Context, arg UpdateRolloutParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateRollout,
+		arg.TargetTalosVersion,
+		arg.TargetKubernetesVersion,
+		arg.TargetKey,
+		arg.State,
+		arg.StateReason,
+		arg.StateEnteredAt,
+		arg.Approved,
+		arg.CurrentWave,
+		arg.PolicyJson,
+		arg.PlanJson,
+		arg.ProgressJson,
+		arg.SupersededBy,
+		arg.Revision,
+		arg.UpdatedAt,
+		arg.FinishedAt,
+		arg.ID,
+		arg.Revision_2,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateRolloutPolicy = `-- name: UpdateRolloutPolicy :execrows
+UPDATE rollout_policies SET name = ?, description = ?, spec_json = ?, updated_at = ? WHERE id = ?
+`
+
+type UpdateRolloutPolicyParams struct {
+	Name        string
+	Description string
+	SpecJson    string
+	UpdatedAt   string
+	ID          string
+}
+
+func (q *Queries) UpdateRolloutPolicy(ctx context.Context, arg UpdateRolloutPolicyParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateRolloutPolicy,
+		arg.Name,
+		arg.Description,
+		arg.SpecJson,
+		arg.UpdatedAt,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const updateSchematicRule = `-- name: UpdateSchematicRule :execrows
 UPDATE schematic_rules SET
     name = ?, description = ?, scope_kind = ?, cluster_id = ?, topology_node_id = ?,
-    selector_json = ?, pool_id = ?, machine_id = ?, schematic_id = ?, priority = ?, updated_at = ?
+    selector_json = ?, pool_id = ?, machine_id = ?, schematic_id = ?, priority = ?, updated_at = ?,
+    extensions_json = ?, overlay = ?
 WHERE id = ?
 `
 
@@ -2619,6 +3388,8 @@ type UpdateSchematicRuleParams struct {
 	SchematicID    string
 	Priority       int64
 	UpdatedAt      string
+	ExtensionsJson string
+	Overlay        string
 	ID             string
 }
 
@@ -2635,6 +3406,8 @@ func (q *Queries) UpdateSchematicRule(ctx context.Context, arg UpdateSchematicRu
 		arg.SchematicID,
 		arg.Priority,
 		arg.UpdatedAt,
+		arg.ExtensionsJson,
+		arg.Overlay,
 		arg.ID,
 	)
 	if err != nil {
@@ -2729,6 +3502,94 @@ func (q *Queries) UpsertClusterAccessPolicy(ctx context.Context, arg UpsertClust
 		arg.MaxK8sTtlSeconds,
 		arg.CreatedAt,
 		arg.UpdatedAt,
+	)
+	return err
+}
+
+const upsertClusterStatus = `-- name: UpsertClusterStatus :exec
+INSERT INTO cluster_status (cluster_id, drift_since_json, hold_json, updated_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT (cluster_id) DO UPDATE SET
+    drift_since_json = excluded.drift_since_json, hold_json = excluded.hold_json, updated_at = excluded.updated_at
+`
+
+type UpsertClusterStatusParams struct {
+	ClusterID      string
+	DriftSinceJson string
+	HoldJson       string
+	UpdatedAt      string
+}
+
+func (q *Queries) UpsertClusterStatus(ctx context.Context, arg UpsertClusterStatusParams) error {
+	_, err := q.db.ExecContext(ctx, upsertClusterStatus,
+		arg.ClusterID,
+		arg.DriftSinceJson,
+		arg.HoldJson,
+		arg.UpdatedAt,
+	)
+	return err
+}
+
+const upsertMachineStatus = `-- name: UpsertMachineStatus :exec
+INSERT INTO machine_status (
+    machine_id, cluster_id, health, health_detail, last_seen_at, probed_at, catchup_k8s_version, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (machine_id) DO UPDATE SET
+    cluster_id = excluded.cluster_id, health = excluded.health, health_detail = excluded.health_detail,
+    last_seen_at = excluded.last_seen_at, probed_at = excluded.probed_at,
+    catchup_k8s_version = excluded.catchup_k8s_version, updated_at = excluded.updated_at
+`
+
+type UpsertMachineStatusParams struct {
+	MachineID         string
+	ClusterID         string
+	Health            string
+	HealthDetail      string
+	LastSeenAt        sql.NullString
+	ProbedAt          sql.NullString
+	CatchupK8sVersion string
+	UpdatedAt         string
+}
+
+func (q *Queries) UpsertMachineStatus(ctx context.Context, arg UpsertMachineStatusParams) error {
+	_, err := q.db.ExecContext(ctx, upsertMachineStatus,
+		arg.MachineID,
+		arg.ClusterID,
+		arg.Health,
+		arg.HealthDetail,
+		arg.LastSeenAt,
+		arg.ProbedAt,
+		arg.CatchupK8sVersion,
+		arg.UpdatedAt,
+	)
+	return err
+}
+
+const upsertRolloutSuppression = `-- name: UpsertRolloutSuppression :exec
+INSERT INTO rollout_suppressions (cluster_id, kind, target_key, rollout_id, reason, created_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT (cluster_id, kind) DO UPDATE SET
+    target_key = excluded.target_key, rollout_id = excluded.rollout_id, reason = excluded.reason,
+    created_at = excluded.created_at
+`
+
+type UpsertRolloutSuppressionParams struct {
+	ClusterID string
+	Kind      string
+	TargetKey string
+	RolloutID string
+	Reason    string
+	CreatedAt string
+}
+
+func (q *Queries) UpsertRolloutSuppression(ctx context.Context, arg UpsertRolloutSuppressionParams) error {
+	_, err := q.db.ExecContext(ctx, upsertRolloutSuppression,
+		arg.ClusterID,
+		arg.Kind,
+		arg.TargetKey,
+		arg.RolloutID,
+		arg.Reason,
+		arg.CreatedAt,
 	)
 	return err
 }

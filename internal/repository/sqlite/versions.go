@@ -82,7 +82,9 @@ func (s *Store) GetRelease(ctx context.Context, kind, version string) (*store.Re
 		if err != nil {
 			return nil, mapErr(err)
 		}
-		return toRelease(kind, r.Version, r.Minor, r.Source, r.ReleasedAt, r.DiscoveredAt), nil
+		rel := toRelease(kind, r.Version, r.Minor, r.Source, r.ReleasedAt, r.DiscoveredAt)
+		rel.ArtifactsSyncedAt = fromNullTime(r.ArtifactsSyncedAt)
+		return rel, nil
 	case store.ReleaseKindKubernetes:
 		r, err := s.reader().GetKubernetesRelease(ctx, version)
 		if err != nil {
@@ -104,7 +106,9 @@ func (s *Store) ListReleases(ctx context.Context, kind string) ([]*store.Release
 		}
 		out := make([]*store.Release, 0, len(rows))
 		for _, r := range rows {
-			out = append(out, toRelease(kind, r.Version, r.Minor, r.Source, r.ReleasedAt, r.DiscoveredAt))
+			rel := toRelease(kind, r.Version, r.Minor, r.Source, r.ReleasedAt, r.DiscoveredAt)
+			rel.ArtifactsSyncedAt = fromNullTime(r.ArtifactsSyncedAt)
+			out = append(out, rel)
 		}
 		return out, nil
 	case store.ReleaseKindKubernetes:
@@ -140,7 +144,11 @@ func (s *Store) ReplaceTalosReleaseArtifacts(ctx context.Context, talosVersion s
 				return mapErr(err)
 			}
 		}
-		return nil
+		now := time.Now().UTC()
+		_, err := st.q.SetTalosArtifactsSyncedAt(ctx, sqlcgen.SetTalosArtifactsSyncedAtParams{
+			ArtifactsSyncedAt: toNullTime(&now), Version: talosVersion,
+		})
+		return mapErr(err)
 	})
 }
 

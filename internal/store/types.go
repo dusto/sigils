@@ -98,6 +98,7 @@ type Cluster struct {
 	K8sLabelSync         K8sLabelSyncConfig   `json:"k8s_label_sync"`
 	AutoHostnameConfig   bool                 `json:"auto_hostname_config"`
 	ReconcilePolicy      string               `json:"reconcile_policy"`
+	RolloutPolicyID      *string              `json:"rollout_policy_id,omitempty"`
 	SecretsBundleEnc     []byte               `json:"secrets_bundle_enc"`
 	SecretsNonce         []byte               `json:"secrets_nonce"`
 	SecretsKeyID         string               `json:"secrets_key_id"`
@@ -116,6 +117,7 @@ type MachinePool struct {
 	TopologyNodeID     *string           `json:"topology_node_id,omitempty"`
 	Labels             map[string]string `json:"labels"`
 	SchematicID        string            `json:"schematic_id"`
+	RolloutPolicyID    *string           `json:"rollout_policy_id,omitempty"`
 	BootstrapTokenHash string            `json:"bootstrap_token_hash"`
 	CreatedAt          time.Time         `json:"created_at"`
 	UpdatedAt          time.Time         `json:"updated_at"`
@@ -248,9 +250,13 @@ type SchematicRule struct {
 	PoolID         *string           `json:"pool_id,omitempty"`
 	MachineID      *string           `json:"machine_id,omitempty"`
 	SchematicID    string            `json:"schematic_id"`
-	Priority       int               `json:"priority"`
-	CreatedAt      time.Time         `json:"created_at"`
-	UpdatedAt      time.Time         `json:"updated_at"`
+	// Extensions and Overlay are the Image Factory system extensions and overlay the schematic
+	// requires; rollouts check they are published for each target release (S-0015 R7).
+	Extensions []string  `json:"extensions,omitempty"`
+	Overlay    string    `json:"overlay,omitempty"`
+	Priority   int       `json:"priority"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // Operation records a persistent node/cluster lifecycle operation.
@@ -362,6 +368,8 @@ type Release struct {
 	Source       string     `json:"source"`
 	ReleasedAt   *time.Time `json:"released_at,omitempty"`
 	DiscoveredAt time.Time  `json:"discovered_at"`
+	// ArtifactsSyncedAt is set when the release's Image Factory artifact list was recorded (Talos only).
+	ArtifactsSyncedAt *time.Time `json:"artifacts_synced_at,omitempty"`
 }
 
 // Image Factory artifact kinds stored per Talos release.
