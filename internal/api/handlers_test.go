@@ -622,10 +622,10 @@ func TestWatchOperationDeliversTerminalUnderBurstOverflowAndRecoversExecutorFail
 	}
 }
 
-func TestExecutorPollingFinalizesKubernetesUpgradeClusterVersion(t *testing.T) {
+func TestExecutorPollingFinalizesKubernetesUpgradeObservedVersion(t *testing.T) {
 	ctx := context.Background()
 	exec := &spyExecutor{status: "RUNNING"}
-	_, _, srv, _ := newTestControlPlane(t, exec)
+	st, _, srv, _ := newTestControlPlane(t, exec)
 
 	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
 	ops := sigilsv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
@@ -660,14 +660,21 @@ func TestExecutorPollingFinalizesKubernetesUpgradeClusterVersion(t *testing.T) {
 		t.Fatalf("expected SUCCEEDED from executor polling, got %q", gotOp.Msg.GetOperation().GetStatus())
 	}
 
-	// Cluster kubernetes_version MUST be updated to v1.33.0 atomically on polling finalization!
+	// Polling finalization never writes the desired cluster.kubernetes_version (S-0015 R1).
 	gotCluster, err := clusters.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: cID}))
 	if err != nil {
 		t.Fatalf("GetCluster: %v", err)
 	}
-	if gotCluster.Msg.GetCluster().GetKubernetesVersion() != "v1.33.0" {
-		t.Fatalf("executor polling finalized SUCCEEDED without updating cluster.kubernetes_version: got %q want v1.33.0",
+	if gotCluster.Msg.GetCluster().GetKubernetesVersion() != "v1.32.0" {
+		t.Fatalf("executor polling finalization wrote desired cluster.kubernetes_version: got %q want v1.32.0",
 			gotCluster.Msg.GetCluster().GetKubernetesVersion())
+	}
+	persisted, err := st.GetOperation(ctx, opID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recorded, _ := persisted.Progress["observed_recorded"].(bool); !recorded {
+		t.Fatalf("polling finalization did not record the observed version: %+v", persisted.Progress)
 	}
 
 	// Subsequent delayed SUCCEEDED callback stays an idempotent no-op.
@@ -1228,25 +1235,25 @@ func TestTransientRemotePollingErrorDoesNotFailUnattachedLiveUpgrade(t *testing.
 	ctx := context.Background()
 
 	tests := []struct {
-		name               string
-		pollErr            error
-		wantPolledStatus   string
-		sendCallback       bool
-		wantClusterVersion string
+		name             string
+		pollErr          error
+		wantPolledStatus string
+		sendCallback     bool
+		wantObservedK8s  string
 	}{
 		{
-			name:               "transient deadline exceeded keeps PENDING and accepts later SUCCEEDED callback",
-			pollErr:            connect.NewError(connect.CodeDeadlineExceeded, context.DeadlineExceeded),
-			wantPolledStatus:   "PENDING",
-			sendCallback:       true,
-			wantClusterVersion: "v1.33.0",
+			name:             "transient deadline exceeded keeps PENDING and accepts later SUCCEEDED callback",
+			pollErr:          connect.NewError(connect.CodeDeadlineExceeded, context.DeadlineExceeded),
+			wantPolledStatus: "PENDING",
+			sendCallback:     true,
+			wantObservedK8s:  "v1.33.0",
 		},
 		{
-			name:               "confirmed NotFound after lease expiry recovers to FAILED",
-			pollErr:            connect.NewError(connect.CodeNotFound, store.ErrNotFound),
-			wantPolledStatus:   "FAILED",
-			sendCallback:       false,
-			wantClusterVersion: "v1.32.0",
+			name:             "confirmed NotFound after lease expiry recovers to FAILED",
+			pollErr:          connect.NewError(connect.CodeNotFound, store.ErrNotFound),
+			wantPolledStatus: "FAILED",
+			sendCallback:     false,
+			wantObservedK8s:  "",
 		},
 	}
 
@@ -1271,9 +1278,14 @@ func TestTransientRemotePollingErrorDoesNotFailUnattachedLiveUpgrade(t *testing.
 			}
 			cID := cResp.Msg.GetCluster().GetId()
 
+			m := &store.Machine{Name: "remote-transient-cp", ClusterID: &cID, Role: "controlplane"}
+			if err := st.CreateMachine(ctx, m); err != nil {
+				t.Fatal(err)
+			}
 			op := &store.Operation{
 				Kind:          "UPGRADE_KUBERNETES",
 				ClusterID:     cID,
+				MachineIDs:    []string{m.ID},
 				TargetVersion: "v1.33.0",
 				Status:        "PENDING",
 				Progress: map[string]any{
@@ -1307,8 +1319,15 @@ func TestTransientRemotePollingErrorDoesNotFailUnattachedLiveUpgrade(t *testing.
 			if err != nil {
 				t.Fatalf("GetCluster: %v", err)
 			}
-			if gotCluster.Msg.GetCluster().GetKubernetesVersion() != tc.wantClusterVersion {
-				t.Fatalf("cluster kubernetes_version = %q, want %q", gotCluster.Msg.GetCluster().GetKubernetesVersion(), tc.wantClusterVersion)
+			if gotCluster.Msg.GetCluster().GetKubernetesVersion() != "v1.32.0" {
+				t.Fatalf("cluster kubernetes_version = %q, want the desired v1.32.0 untouched", gotCluster.Msg.GetCluster().GetKubernetesVersion())
+			}
+			gotM, err := st.GetMachine(ctx, m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotM.ObservedK8sVersion != tc.wantObservedK8s {
+				t.Fatalf("observed_k8s_version = %q, want %q", gotM.ObservedK8sVersion, tc.wantObservedK8s)
 			}
 		})
 	}

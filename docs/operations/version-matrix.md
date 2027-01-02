@@ -50,10 +50,10 @@ Talos v1.12 / K8s v1.34  →  Talos v1.13  →  K8s v1.35 → K8s v1.36  →  Ta
 ```
 
 Version edits through `UpdateCluster` are refused with `FailedPrecondition` while an upgrade operation on
-the cluster is running. If the other component still changes during an upgrade (for example two upgrades
-run concurrently), the finished upgrade does not advance the cluster version when the resulting pair is
-unsupported. The operation fails with the SDK rejection and its progress shows `version_rejected`, with
-either executor. Re-plan the next step from the cluster's recorded versions.
+the cluster is running. A finished upgrade records only observed versions (each machine's
+`observed_talos_version`, or `observed_k8s_version` after `upgrade-k8s`); it never writes the cluster's
+desired `talos_version` / `kubernetes_version`, which stay owned by whoever applies them through the API
+(`S-0015 R1`). Re-plan the next step from the machines' observed versions.
 
 Dry-run any step before starting it:
 

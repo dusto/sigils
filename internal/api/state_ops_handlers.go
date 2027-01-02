@@ -24,7 +24,6 @@ import (
 	"github.com/dusto/sigils/internal/state"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
-	"github.com/dusto/sigils/internal/versions"
 	"github.com/dusto/sigils/internal/versions/catalog"
 )
 
@@ -1330,7 +1329,7 @@ func (h *OperationsHandler) ReportOperationProgress(ctx context.Context, req *co
 			}
 		}
 
-		if _, err := finalizeClusterUpgradeVersion(ctx, tx, op, dryRun, wasTerminal); err != nil {
+		if _, err := recordUpgradeObservation(ctx, tx, op, dryRun, wasTerminal); err != nil {
 			return err
 		}
 		return tx.UpdateOperation(ctx, op)
@@ -1507,52 +1506,39 @@ func normalizeExecutorStatus(raw string) string {
 	}
 }
 
-// finalizeClusterUpgradeVersion atomically advances clusters.talos_version or
-// clusters.kubernetes_version conditioned on previous_version inside the active transaction
-// when an upgrade operation reaches SUCCEEDED (shared by callback and executor-polling paths).
-func finalizeClusterUpgradeVersion(ctx context.Context, tx store.Store, op *store.Operation, dryRun, wasTerminal bool) (bool, error) {
-	if op == nil || dryRun || wasTerminal || op.Status != "SUCCEEDED" || op.ClusterID == "" || op.TargetVersion == "" {
+// recordUpgradeObservation records the observed outcome of a finished upgrade inside the active
+// transaction (shared by callback and executor-polling paths). Finished upgrades never write the
+// cluster's desired talos_version / kubernetes_version (S-0015 R1): Talos upgrades record each
+// machine's observed version from its own report, and a succeeded UPGRADE_KUBERNETES records
+// observed_k8s_version on every machine it covered. It reports whether it recorded anything.
+func recordUpgradeObservation(ctx context.Context, tx store.Store, op *store.Operation, dryRun, wasTerminal bool) (bool, error) {
+	if op == nil || dryRun || wasTerminal || op.Status != "SUCCEEDED" || op.Kind != "UPGRADE_KUBERNETES" || op.TargetVersion == "" {
 		return false, nil
 	}
 	if op.Progress == nil {
+		op.Progress = map[string]any{}
+	}
+	if recorded, _ := op.Progress["observed_recorded"].(bool); recorded {
 		return false, nil
 	}
-	versionApplied, _ := op.Progress["version_applied"].(bool)
-	if versionApplied {
-		return false, nil
-	}
-	prevVersion, _ := op.Progress["previous_version"].(string)
-	if prevVersion == "" || prevVersion == op.TargetVersion {
-		return false, nil
-	}
-	component := catalog.ComponentTalos
-	switch op.Kind {
-	case "UPGRADE_TALOS":
-	case "UPGRADE_KUBERNETES":
-		component = catalog.ComponentKubernetes
-	default:
-		return false, nil
-	}
-	// The other component may have moved while this upgrade ran (a concurrent upgrade of the
-	// other component, or a state import). Never persist a pair the SDK rejects (S-0014 R1), and
-	// fail the operation so every executor reports the same outcome: the local executor's own
-	// re-check runs after the last machine report has already completed the operation here.
-	applied, err := catalog.AdvanceClusterVersion(ctx, tx, op.ClusterID, component, prevVersion, op.TargetVersion)
-	if ce, ok := errors.AsType[*versions.CheckError](err); ok {
-		op.Progress["version_applied"] = false
-		op.Progress["version_rejected"] = ce.Error()
-		op.Status = "FAILED"
-		op.ErrorMessage = err.Error()
-		if _, relErr := releaseOwnedMachinesOnTerminalOp(ctx, tx, op, op.Status); relErr != nil {
-			return false, relErr
+	for _, id := range op.MachineIDs {
+		m, err := tx.GetMachine(ctx, id)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
 		}
-		return false, nil
+		if err != nil {
+			return false, err
+		}
+		if m.ClusterID == nil || *m.ClusterID != op.ClusterID || m.ObservedK8sVersion == op.TargetVersion {
+			continue
+		}
+		m.ObservedK8sVersion = op.TargetVersion
+		if err := tx.UpdateMachine(ctx, m); err != nil {
+			return false, err
+		}
 	}
-	if err != nil {
-		return false, err
-	}
-	op.Progress["version_applied"] = applied
-	return applied, nil
+	op.Progress["observed_recorded"] = true
+	return true, nil
 }
 
 // reconcileExecutorStatus polls the configured executor for non-terminal operations so
@@ -1700,9 +1686,9 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 				return relErr
 			}
 		}
-		// Run the same transactional cluster-version finalization as ReportOperationProgress
-		// so polling-driven completion never leaves clusters.talos_version / kubernetes_version stale.
-		versionSwapped, err := finalizeClusterUpgradeVersion(ctx, tx, cur, dryRun, false)
+		// Record the same observed outcome as ReportOperationProgress so polling-driven
+		// completion never leaves observed versions stale.
+		observedRecorded, err := recordUpgradeObservation(ctx, tx, cur, dryRun, false)
 		if err != nil {
 			return err
 		}
@@ -1725,8 +1711,8 @@ func (h *OperationsHandler) reconcileExecutorStatus(ctx context.Context, op *sto
 		if len(releasedMachines) > 0 {
 			auditDetail["released_machine_ids"] = releasedMachines
 		}
-		if versionSwapped {
-			auditDetail["cluster_version_updated"] = true
+		if observedRecorded {
+			auditDetail["observed_version_recorded"] = true
 			auditDetail["target_version"] = cur.TargetVersion
 		}
 		if cur.ErrorMessage != "" {

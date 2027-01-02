@@ -981,13 +981,13 @@ func TestOperationReadReconciliationMutationsAreAudited(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
-		name               string
-		trigger            string // "get" | "list" | "watch"
-		opKind             string
-		execStatus         string
-		wantFinalStatus    string
-		wantReleasedClaim  bool
-		wantVersionUpdated bool
+		name              string
+		trigger           string // "get" | "list" | "watch"
+		opKind            string
+		execStatus        string
+		wantFinalStatus   string
+		wantReleasedClaim bool
+		upgradeSucceeded  bool
 	}{
 		{
 			name:              "GetOperation reconciles terminal FAILED, releases claim, and audits",
@@ -998,12 +998,12 @@ func TestOperationReadReconciliationMutationsAreAudited(t *testing.T) {
 			wantReleasedClaim: true,
 		},
 		{
-			name:               "ListOperations reconciles UPGRADE_TALOS SUCCEEDED, updates cluster version, and audits",
-			trigger:            "list",
-			opKind:             "UPGRADE_TALOS",
-			execStatus:         "SUCCEEDED",
-			wantFinalStatus:    "SUCCEEDED",
-			wantVersionUpdated: true,
+			name:             "ListOperations reconciles UPGRADE_TALOS SUCCEEDED without writing the desired version, and audits",
+			trigger:          "list",
+			opKind:           "UPGRADE_TALOS",
+			execStatus:       "SUCCEEDED",
+			wantFinalStatus:  "SUCCEEDED",
+			upgradeSucceeded: true,
 		},
 		{
 			name:              "WatchOperation reconciles terminal CANCELLED, releases claim, and audits",
@@ -1051,7 +1051,7 @@ func TestOperationReadReconciliationMutationsAreAudited(t *testing.T) {
 				"machine_states": map[string]any{m.ID: "RUNNING"},
 			}
 			targetVer := ""
-			if tc.wantVersionUpdated {
+			if tc.upgradeSucceeded {
 				targetVer = "v1.14.10"
 				progress["previous_version"] = "v1.14.9"
 				progress["machine_states"] = map[string]any{m.ID: "SUCCEEDED"}
@@ -1163,13 +1163,14 @@ func TestOperationReadReconciliationMutationsAreAudited(t *testing.T) {
 					t.Fatalf("expected machine ApplyingOwner to be released, got %q", afterM.ApplyingOwner)
 				}
 			}
-			if tc.wantVersionUpdated {
+			if tc.upgradeSucceeded {
 				afterC, err := st.GetCluster(ctx, c.ID)
 				if err != nil {
 					t.Fatalf("GetCluster: %v", err)
 				}
-				if afterC.TalosVersion != "v1.14.10" {
-					t.Fatalf("expected cluster TalosVersion v1.14.10, got %q", afterC.TalosVersion)
+				// Finished upgrades never write the IaC-owned desired version (S-0015 R1).
+				if afterC.TalosVersion != "v1.14.9" {
+					t.Fatalf("expected desired cluster TalosVersion v1.14.9 untouched, got %q", afterC.TalosVersion)
 				}
 			}
 
@@ -1203,9 +1204,9 @@ func TestOperationReadReconciliationMutationsAreAudited(t *testing.T) {
 					t.Fatalf("expected audit detail released_machine_ids to contain %q, got %v", m.ID, ev.Detail["released_machine_ids"])
 				}
 			}
-			if tc.wantVersionUpdated {
-				if ev.Detail["cluster_version_updated"] != true || ev.Detail["target_version"] != "v1.14.10" {
-					t.Fatalf("expected cluster_version_updated=true and target_version=v1.14.10 in audit detail, got %+v", ev.Detail)
+			if tc.upgradeSucceeded {
+				if _, ok := ev.Detail["cluster_version_updated"]; ok {
+					t.Fatalf("audit detail still reports a cluster version update: %+v", ev.Detail)
 				}
 			}
 		})

@@ -477,7 +477,31 @@ func TestMultiMachineOperationProgressWatchAndMembershipValidation(t *testing.T)
 		t.Fatalf("empty-operation callback mutated unrelated machine: %+v", untouched)
 	}
 
-	// 7. Delayed/retried and overlapping upgrade callbacks MUST NOT roll back recorded cluster version.
+	// 7. Finished upgrades record observed versions only; delayed/retried and overlapping callbacks
+	// MUST NOT roll back observed versions, and the desired cluster versions are never written (S-0015 R1).
+	desiredTalos := func() string {
+		gotC, _ := clusterCli.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: cID}))
+		return gotC.Msg.GetCluster().GetTalosVersion()
+	}
+	startTalos := desiredTalos()
+	observed := func(id string) (string, string) {
+		m, err := st.GetMachine(ctx, id)
+		if err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		}
+		return m.ObservedTalosVersion, m.ObservedK8sVersion
+	}
+	requireObservedTalos := func(step, want string) {
+		t.Helper()
+		for _, id := range []string{m1ID, m2ID} {
+			if got, _ := observed(id); got != want {
+				t.Fatalf("%s: machine %s observed_talos_version = %q, want %q", step, id, got, want)
+			}
+		}
+		if got := desiredTalos(); got != startTalos {
+			t.Fatalf("%s: desired cluster talos_version changed to %q", step, got)
+		}
+	}
 	upgA, err := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 		ClusterId:          cID,
 		TargetTalosVersion: "v1.14.10",
@@ -492,10 +516,7 @@ func TestMultiMachineOperationProgressWatchAndMembershipValidation(t *testing.T)
 			t.Fatalf("ReportOperationProgress A (%s): %v", id, err)
 		}
 	}
-	gotC, _ := clusterCli.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: cID}))
-	if gotC.Msg.GetCluster().GetTalosVersion() != "v1.14.10" {
-		t.Fatalf("expected cluster TalosVersion v1.14.10 after upgrade A, got %q", gotC.Msg.GetCluster().GetTalosVersion())
-	}
+	requireObservedTalos("after upgrade A", "v1.14.10")
 
 	upgB, err := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 		ClusterId:          cID,
@@ -511,10 +532,7 @@ func TestMultiMachineOperationProgressWatchAndMembershipValidation(t *testing.T)
 			t.Fatalf("ReportOperationProgress B (%s): %v", id, err)
 		}
 	}
-	gotC, _ = clusterCli.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: cID}))
-	if gotC.Msg.GetCluster().GetTalosVersion() != "v1.14.11" {
-		t.Fatalf("expected cluster TalosVersion v1.14.11 after upgrade B, got %q", gotC.Msg.GetCluster().GetTalosVersion())
-	}
+	requireObservedTalos("after upgrade B", "v1.14.11")
 
 	// Retry upgrade A's terminal SUCCEEDED callback: MUST be idempotent and MUST NOT roll back v1.14.11 -> v1.14.10!
 	if _, err := opsCli.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
@@ -522,10 +540,7 @@ func TestMultiMachineOperationProgressWatchAndMembershipValidation(t *testing.T)
 	})); err != nil {
 		t.Fatalf("expected idempotent retry of terminal callback to succeed, got %v", err)
 	}
-	gotC, _ = clusterCli.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: cID}))
-	if gotC.Msg.GetCluster().GetTalosVersion() != "v1.14.11" {
-		t.Fatalf("retried terminal callback rolled back cluster TalosVersion to %q", gotC.Msg.GetCluster().GetTalosVersion())
-	}
+	requireObservedTalos("after retried terminal callback", "v1.14.11")
 
 	// Overlapping upgrades C (v1.14.11 -> v1.14.12) and D (v1.14.11 -> v1.14.13): D completes first, then C completes.
 	// C MUST NOT roll back v1.14.13 to v1.14.12 because C no longer owns the v1.14.11 transition.
@@ -541,10 +556,7 @@ func TestMultiMachineOperationProgressWatchAndMembershipValidation(t *testing.T)
 			OperationId: upgC.Msg.GetOperation().GetId(), MachineId: id, Status: "SUCCEEDED", ObservedTalosVersion: "v1.14.12",
 		}))
 	}
-	gotC, _ = clusterCli.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: cID}))
-	if gotC.Msg.GetCluster().GetTalosVersion() != "v1.14.13" {
-		t.Fatalf("overlapping stale upgrade rolled back cluster TalosVersion to %q", gotC.Msg.GetCluster().GetTalosVersion())
-	}
+	requireObservedTalos("after overlapping stale upgrade", "v1.14.13")
 
 	// Delayed retry of K8s upgrade A after K8s upgrade B completed MUST NOT roll back KubernetesVersion.
 	k8sA, _ := opsCli.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: cID, TargetK8SVersion: "v1.33.1"}))
@@ -558,9 +570,14 @@ func TestMultiMachineOperationProgressWatchAndMembershipValidation(t *testing.T)
 	_, _ = opsCli.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
 		OperationId: k8sA.Msg.GetOperation().GetId(), Status: "SUCCEEDED", Step: "upgrade_k8s", ObservedK8SVersion: "v1.33.1",
 	}))
-	gotC, _ = clusterCli.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: cID}))
-	if gotC.Msg.GetCluster().GetKubernetesVersion() != "v1.34.0" {
-		t.Fatalf("retried k8s upgrade callback rolled back KubernetesVersion to %q", gotC.Msg.GetCluster().GetKubernetesVersion())
+	for _, id := range []string{m1ID, m2ID} {
+		if _, k8s := observed(id); k8s != "v1.34.0" {
+			t.Fatalf("retried k8s upgrade callback: machine %s observed_k8s_version = %q, want v1.34.0", id, k8s)
+		}
+	}
+	gotC, _ := clusterCli.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: cID}))
+	if gotC.Msg.GetCluster().GetKubernetesVersion() == "v1.34.0" {
+		t.Fatal("finished Kubernetes upgrades wrote the desired cluster kubernetes_version")
 	}
 }
 

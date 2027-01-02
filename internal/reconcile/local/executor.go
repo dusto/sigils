@@ -18,8 +18,6 @@ import (
 	"github.com/dusto/sigils/internal/rollout"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
-	"github.com/dusto/sigils/internal/versions"
-	"github.com/dusto/sigils/internal/versions/catalog"
 )
 
 // ProgressReporter receives step progress updates from the local executor (mirroring ReportOperationProgress).
@@ -1169,17 +1167,13 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 // list is empty, for older callers): control-plane nodes strictly one by one first, then workers one
 // failure-domain wave at a time with up to max_concurrency_per_domain workers of a wave in parallel.
 // Wave planning beyond that lives in Sigils core; the executor only follows the machine set and
-// targets it is given (S-0015 R3). cluster.TalosVersion is updated atomically via CompareAndSwap ONLY
-// after every node completes and verifies, so failed, cancelled, or overlapping rollouts never
-// publish an unverified version or roll back another rollout's recorded version.
+// targets it is given (S-0015 R3). It records observed versions only and never writes the
+// cluster's desired versions (S-0015 R1).
 func (e *Executor) runUpgradeTalos(ctx context.Context, req *pluginv1.StartOperationRequest) error {
 	cluster, err := e.store.GetCluster(ctx, req.GetClusterId())
 	if err != nil {
 		return err
 	}
-	prevTalosVersion := cluster.TalosVersion
-	targetVersion := req.GetTargetVersion()
-
 	clusterMachines, err := e.store.ListMachines(ctx, store.MachineFilter{ClusterID: cluster.ID})
 	if err != nil {
 		return err
@@ -1224,14 +1218,8 @@ func (e *Executor) runUpgradeTalos(ctx context.Context, req *pluginv1.StartOpera
 		}
 	}
 
-	// Atomically record targetVersion ONLY after every node has upgraded and passed verification.
-	if !req.GetDryRun() && targetVersion != "" && prevTalosVersion != targetVersion {
-		// Shared with API finalization: re-checks the pair against the current Kubernetes version
-		// and writes only if neither version moved (S-0014 R1).
-		if err := e.advanceClusterVersion(ctx, req, catalog.ComponentTalos, prevTalosVersion); err != nil {
-			return err
-		}
-	}
+	// Finished upgrades record only observed per-machine versions (reported by upgradeSingleNode);
+	// the cluster's desired talos_version is owned by the API caller (S-0015 R1).
 	return nil
 }
 
@@ -1422,7 +1410,6 @@ func (e *Executor) runUpgradeKubernetes(ctx context.Context, req *pluginv1.Start
 		return err
 	}
 
-	prevK8sVersion := cluster.KubernetesVersion
 	tcYAML, err := e.mintEphemeralTalosConfig(ctx, cluster.ID, cpAddr)
 	if err != nil {
 		return err
@@ -1430,41 +1417,9 @@ func (e *Executor) runUpgradeKubernetes(ctx context.Context, req *pluginv1.Start
 	if err := e.nodeClient.UpgradeKubernetes(ctx, cpAddr, tcYAML, req.GetTargetVersion(), req.GetDryRun()); err != nil {
 		return err
 	}
-	if !req.GetDryRun() && req.GetTargetVersion() != "" && prevK8sVersion != req.GetTargetVersion() {
-		if err := e.advanceClusterVersion(ctx, req, catalog.ComponentKubernetes, prevK8sVersion); err != nil {
-			return err
-		}
-	}
+	// API finalization records observed_k8s_version on every covered machine when the operation
+	// succeeds; the cluster's desired kubernetes_version is never written (S-0015 R1).
 	return nil
-}
-
-// advanceClusterVersion records a finished upgrade through the checked, two-column write shared
-// with API finalization. An SDK rejection is recorded on the operation as version_rejected, as API
-// finalization does, and returned so the operation fails (S-0014 R1).
-func (e *Executor) advanceClusterVersion(ctx context.Context, req *pluginv1.StartOperationRequest, component, previous string) error {
-	_, err := catalog.AdvanceClusterVersion(ctx, e.store, req.GetClusterId(), component, previous, req.GetTargetVersion())
-	ce, ok := errors.AsType[*versions.CheckError](err)
-	if !ok {
-		return err
-	}
-	if recErr := e.store.WithTx(ctx, func(tx store.Store) error {
-		op, gErr := tx.GetOperationForUpdate(ctx, req.GetOperationId())
-		if gErr != nil {
-			return gErr
-		}
-		if op.Progress == nil {
-			op.Progress = map[string]any{}
-		}
-		if _, done := op.Progress["version_rejected"]; done {
-			return nil
-		}
-		op.Progress["version_applied"] = false
-		op.Progress["version_rejected"] = ce.Error()
-		return tx.UpdateOperation(ctx, op)
-	}); recErr != nil && !errors.Is(recErr, store.ErrNotFound) {
-		return errors.Join(err, fmt.Errorf("record version rejection: %w", recErr))
-	}
-	return err
 }
 
 func (e *Executor) report(ctx context.Context, ev *ProgressUpdate) error {
