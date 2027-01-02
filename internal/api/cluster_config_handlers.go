@@ -164,7 +164,9 @@ func (h *ClusterHandler) GetCluster(ctx context.Context, req *connect.Request[si
 	if err != nil {
 		return nil, toConnectErr(err)
 	}
-	return connect.NewResponse(&sigilsv1.GetClusterResponse{Cluster: protoCluster(c)}), nil
+	pc := protoCluster(c)
+	pc.RolloutStatus = clusterRolloutStatus(ctx, h.store, c)
+	return connect.NewResponse(&sigilsv1.GetClusterResponse{Cluster: pc}), nil
 }
 
 // ListClusters handles the ListClusters ConnectRPC method.
@@ -175,7 +177,9 @@ func (h *ClusterHandler) ListClusters(ctx context.Context, _ *connect.Request[si
 	}
 	resp := &sigilsv1.ListClustersResponse{}
 	for _, c := range clusters {
-		resp.Clusters = append(resp.Clusters, protoCluster(c))
+		pc := protoCluster(c)
+		pc.RolloutStatus = clusterRolloutStatus(ctx, h.store, c)
+		resp.Clusters = append(resp.Clusters, pc)
 	}
 	return connect.NewResponse(resp), nil
 }

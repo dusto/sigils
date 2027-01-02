@@ -3,8 +3,18 @@
 ## Requirements
 
 ### Requirement: Failure-domain-aware rolling Talos upgrades
-The system SHALL expose `OperationsService.UpgradeTalos` to upgrade cluster nodes to a
-target `talos_version` using each machine's resolved hardware `SchematicRule`,
+The system SHALL expose `OperationsService.UpgradeTalos` to start an imperative rollout
+(`trigger = imperative`) that upgrades cluster nodes to a target `talos_version` using each
+machine's resolved hardware `SchematicRule`, planned by the same planner, lock, and gates as
+declarative rollouts and dispatched one wave per operation. A `failure_domain_kind` /
+`max_concurrency_per_domain` request without a policy maps to a single-level policy that
+reproduces one failure domain at a time; combining them with `rollout_policy_id` /
+`rollout_policy` SHALL fail with `CodeInvalidArgument`. A target other than the cluster's
+desired version SHALL fail with `CodeFailedPrecondition` unless `hold` is set, which places a
+rollout hold; a second upgrade while a rollout is active SHALL fail with `CodeAlreadyExists`.
+`max_unavailable` and `ignore_window` MAY override the policy; quorum, version, and extension
+checks are never bypassed. `dry_run` plans an operation without touching nodes. The upgrade
+covers the cluster's nodes
 upgrading control-plane nodes strictly one at a time with etcd/Talos health
 verification and upgrading workers across at most one `TopologyNode` failure domain
 (`failure_domain_kind`, e.g., `cab-pair` or `availability-zone`) at a time. The local
@@ -12,11 +22,19 @@ executor SHALL upgrade exactly the machines listed in the operation's `machine_i
 (every cluster machine when the list is empty), and SHALL run up to
 `max_concurrency_per_domain` (default 1) workers of the current failure domain in
 parallel; after a failure no further worker starts.
-(Constrained by: `S-0004 R1`, `S-0006 R1`, `S-0015 R3`)
+(Constrained by: `S-0004 R1`, `S-0006 R1`, `S-0003 R3`, `S-0015 R2`, `S-0015 R3`)
 
 #### Scenario: Rolling upgrade respects cab-pair failure domains by topology node identity
 - **WHEN** `UpgradeTalos` runs on a cluster spanning `site:dc1/cab-pair:pair-01` and `site:dc2/cab-pair:pair-01` with `failure_domain_kind = "cab-pair"`
-- **THEN** control-plane nodes upgrade one by one with etcd quorum checks, and workers are grouped by `TopologyNode` ID (`domain_id`) rather than bare node name so identically named domains across sites execute in separate sequential waves
+- **THEN** control-plane nodes upgrade one by one with etcd quorum checks, and workers are grouped by `TopologyNode` ID rather than bare node name so identically named domains across sites execute in separate sequential waves
+
+#### Scenario: Imperative target other than desired
+- **WHEN** `UpgradeTalos` targets `v1.14.10` on a cluster whose desired Talos is `v1.14.9`
+- **THEN** the call fails with `CodeFailedPrecondition`; with `hold = true` a held imperative rollout starts and declarative rollouts stay suppressed until the hold is released or desired changes
+
+#### Scenario: Overlapping upgrades
+- **WHEN** a second `UpgradeTalos` is requested while the cluster's rollout is active
+- **THEN** it fails with `CodeAlreadyExists` and `sigils_rollout_rejections_total{trigger="imperative",reason="active_rollout"}` increases
 
 #### Scenario: Only the requested machines upgrade
 - **WHEN** an `UPGRADE_TALOS` operation lists two of a cluster's eight machines

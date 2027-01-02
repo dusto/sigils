@@ -101,6 +101,9 @@ type Progress struct {
 	Targeted int `json:"targeted"`
 	// Order is the component order when both versions change.
 	Order string `json:"order,omitempty"`
+	// Desired is the cluster's desired pair when an imperative rollout started; a later
+	// desired change supersedes it.
+	Desired *Pair `json:"desired,omitempty"`
 }
 
 // ParseProgress decodes progress_json (an empty document is a fresh rollout).

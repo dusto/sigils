@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dusto/sigils/internal/store"
@@ -56,12 +57,15 @@ type Controller struct {
 	owner      string
 	leaseTTL   time.Duration
 	now        func() time.Time
+
+	tickMu  sync.Mutex
+	ticking map[string]bool // clusters with a tick in progress on this replica
 }
 
 // NewController constructs a Controller; owner identifies this replica for leases.
 func NewController(s store.Store, d Dispatcher, checker *versions.Checker, m *Metrics, owner string) *Controller {
 	return &Controller{store: s, dispatcher: d, checker: checker, metrics: m, owner: owner,
-		logger: slog.Default(), leaseTTL: 2 * time.Minute, now: time.Now}
+		logger: slog.Default(), leaseTTL: 2 * time.Minute, now: time.Now, ticking: map[string]bool{}}
 }
 
 // SetLogger configures the logger.
@@ -148,9 +152,58 @@ type transitionEvent struct {
 	detail           map[string]any
 }
 
+// Nudge advances clusterID's rollout now, after an operation it dispatched finished, instead of
+// waiting for the next reconcile tick. It is a no-op while this replica is already ticking the
+// cluster (for example when a synchronous executor reports from inside a dispatch).
+func (c *Controller) Nudge(ctx context.Context, clusterID string) {
+	if err := c.Settle(ctx, clusterID, 8); err != nil && ctx.Err() == nil {
+		c.logger.Warn("rollout nudge failed", "cluster_id", clusterID, "error", err)
+	}
+}
+
+// Settle ticks clusterID until a tick changes nothing (everything in flight is waiting on
+// executors, soaks, or windows) or maxTicks is reached.
+func (c *Controller) Settle(ctx context.Context, clusterID string, maxTicks int) error {
+	var last string
+	for range max(maxTicks, 1) {
+		if err := c.TickCluster(ctx, clusterID); err != nil {
+			return err
+		}
+		r, err := c.store.GetActiveRollout(ctx, clusterID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		sig := fmt.Sprintf("%s/%d", r.ID, r.Revision)
+		if sig == last {
+			return nil
+		}
+		last = sig
+	}
+	return nil
+}
+
 // TickCluster advances one cluster: drift detection, rollout creation, and stepping the active
 // rollout. It never returns an error for constraint failures; those become rollout states.
 func (c *Controller) TickCluster(ctx context.Context, clusterID string) error {
+	c.tickMu.Lock()
+	if c.ticking[clusterID] {
+		c.tickMu.Unlock()
+		return nil
+	}
+	c.ticking[clusterID] = true
+	c.tickMu.Unlock()
+	defer func() {
+		c.tickMu.Lock()
+		delete(c.ticking, clusterID)
+		c.tickMu.Unlock()
+	}()
+	return c.tickCluster(ctx, clusterID)
+}
+
+func (c *Controller) tickCluster(ctx context.Context, clusterID string) error {
 	cl, err := c.store.GetCluster(ctx, clusterID)
 	if err != nil {
 		return err
@@ -586,7 +639,10 @@ func (c *Controller) step(ctx context.Context, ts *tickState, d *Drift) error {
 		return nil
 	}
 	if prog.Wave != nil {
-		return c.advanceWave(ctx, ts)
+		if err := c.advanceWave(ctx, ts); err != nil || prog.Wave != nil || r.State != store.RolloutProgressing {
+			return err
+		}
+		// The wave finished without a soak: plan the next one in the same tick.
 	}
 	if r.State == store.RolloutSoaking {
 		if prog.SoakUntil != nil && now.Before(*prog.SoakUntil) {
@@ -617,8 +673,14 @@ func (c *Controller) superseded(ts *tickState, d *Drift) bool {
 		return false
 	}
 	r := ts.r
+	if r.Trigger == store.RolloutTriggerImperative {
+		// An imperative (held) target may differ from desired; only a desired change since
+		// it started supersedes it.
+		des := ts.prog.Desired
+		return des != nil && (des.Talos != ts.cluster.TalosVersion || des.Kubernetes != ts.cluster.KubernetesVersion)
+	}
 	if r.Kind == KindTalos {
-		return r.TargetTalosVersion != ts.cluster.TalosVersion || (r.Trigger == store.RolloutTriggerDeclarative && r.TargetKey != d.TalosKey)
+		return r.TargetTalosVersion != ts.cluster.TalosVersion || r.TargetKey != d.TalosKey
 	}
 	return r.TargetKubernetesVersion != ts.cluster.KubernetesVersion
 }

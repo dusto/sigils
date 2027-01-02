@@ -30,7 +30,7 @@ One PR per slice, stacked in order. Each slice ships the metrics for the code it
    the safety self-check (`S-0015 R2`–`R7`). `Get/List/Watch/Approve/Pause/Resume/Abort/Retry/RetryMachine/SkipMachine`
    RPCs and `sigils rollout` commands. Adds the scrape-time collector and lifecycle, safety, controller, lease,
    catch-up, and lagging metrics.
-9. [ ] Imperative `UpgradeTalos` / `UpgradeKubernetes` create rollouts (`trigger=imperative`); `--hold` and
+9. [x] Imperative `UpgradeTalos` / `UpgradeKubernetes` create rollouts (`trigger=imperative`); `--hold` and
    `SetClusterRolloutHold`; pause/resume/abort/retry CLI. Adds `sigils_rollout_rejections_total`.
 10. [ ] Kubernetes version reconciliation: cluster-wide `UPGRADE_KUBERNETES` rollouts ordered by the §2 SDK rule, with
     observed Kubernetes recorded on success.

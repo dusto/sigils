@@ -632,6 +632,7 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 			if versionSyncer != nil {
 				rolloutCtrl.SetArtifactFetcher(versionSyncer)
 			}
+			svcs.Operations.SetRolloutController(rolloutCtrl)
 			healthObserver := local.NewHealthObserver(st, km, nil, nil, rolloutMetrics)
 			healthObserver.SetLogger(logger)
 			bgTasks = append(bgTasks, func(bgCtx context.Context) error { return healthObserver.Run(bgCtx, probeInterval) })

@@ -152,3 +152,19 @@ lease, and catch-up metrics listed in `docs/design/rollouts.md` (state gauges fr
 #### Scenario: Metric cardinality
 - **WHEN** a rollout upgrades 100 machines
 - **THEN** no rollout metric series carries a machine or rollout identifier label
+
+### Requirement: Imperative upgrades and holds share rollouts
+Imperative `UpgradeTalos` / `UpgradeKubernetes` SHALL create rollouts with `trigger = imperative` in the same table,
+under the same one-active-rollout lock, planner, and gates as declarative rollouts, and dispatch their first wave before
+returning. A declarative rollout still waiting for approval SHALL yield to an imperative one. `SetClusterRolloutHold`
+(and imperative `hold`) SHALL suppress declarative rollout creation until the hold is cleared, expires, or desired state
+changes; an imperative held rollout is superseded only by a desired change. `GetCluster` / `ListClusters` SHALL report
+a read-only rollout status: observed Talos versions, the observed Kubernetes version, drift kinds with `drift_since`,
+`target_suppressed:<rollout_id>` while a target is suppressed, the active rollout, and the hold. A finished rollout
+operation SHALL nudge its cluster's rollout so the next wave does not wait for the reconcile interval.
+(Constrained by: `S-0015 R1`, `S-0015 R2`, `S-0015 R5`, `S-0003 R3`, `S-0012 R1`, `S-0009 R3`)
+
+#### Scenario: A hold ends on a desired change
+- **WHEN** a cluster is held against desired Talos `v1.14.9` and desired then changes
+- **THEN** the hold is cleared on the next tick and declarative rollouts toward the new desired state may start
+

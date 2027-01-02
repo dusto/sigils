@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -640,11 +641,13 @@ func TestExecutorPollingFinalizesKubernetesUpgradeObservedVersion(t *testing.T) 
 		t.Fatalf("CreateCluster: %v", err)
 	}
 	cID := cResp.Msg.GetCluster().GetId()
+	if err := st.CreateMachine(ctx, &store.Machine{Name: "k8s-poll-cp", ClusterID: &cID, Role: "controlplane", ObservedTalosVersion: "v1.14.9"}); err != nil {
+		t.Fatal(err)
+	}
 
 	upgResp, err := ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{
 		ClusterId:        cID,
-		TargetK8SVersion: "v1.33.0",
-	}))
+		TargetK8SVersion: "v1.33.0", Hold: true}))
 	if err != nil {
 		t.Fatalf("UpgradeKubernetes: %v", err)
 	}
@@ -1211,17 +1214,32 @@ func TestGetOperationRecoversCrashedLocalExecutorUnknownStatus(t *testing.T) {
 	t.Run("failed unrelated UpgradeTalos dispatch does not clear live apply claim", func(t *testing.T) {
 		st, exec, ops, _, cID, mID := seedCrashFixture(t)
 		m, _ := st.GetMachine(ctx, mID)
+		m.ObservedTalosVersion = "v1.14.9"
 		m.SyncStatus = "applying"
 		m.ApplyingOwner = liveReconcileOwner
 		if err := st.UpdateMachine(ctx, m); err != nil {
 			t.Fatalf("UpdateMachine: %v", err)
 		}
 		exec.startErr = connect.NewError(connect.CodeUnavailable, context.DeadlineExceeded)
-		if _, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
+		// The rollout records the failed dispatch on the machine and retries it later; no
+		// operation owns the machine.
+		resp, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 			ClusterId:          cID,
-			TargetTalosVersion: "v1.14.10",
-		})); err == nil {
-			t.Fatalf("expected UpgradeTalos to fail when StartOperation errors")
+			TargetTalosVersion: "v1.14.10", Hold: true}))
+		if err != nil {
+			t.Fatalf("UpgradeTalos: %v", err)
+		}
+		if resp.Msg.GetOperation() != nil {
+			t.Fatalf("a failed dispatch returned operation %s", resp.Msg.GetOperation().GetId())
+		}
+		dispatchFailed := false
+		for _, rm := range resp.Msg.GetRollout().GetMachines() {
+			if strings.Contains(rm.GetLastError(), "dispatch") {
+				dispatchFailed = true
+			}
+		}
+		if !dispatchFailed {
+			t.Fatalf("rollout does not record the failed dispatch: %+v", resp.Msg.GetRollout().GetMachines())
 		}
 		afterM, _ := st.GetMachine(ctx, mID)
 		if afterM.SyncStatus != "applying" || afterM.ApplyingOwner != liveReconcileOwner {
@@ -1689,7 +1707,13 @@ func TestParallelOperationFailureOrCancellationReleasesSiblingMachines(t *testin
 			m1ID := m1Resp.Msg.GetMachine().GetId()
 			m2ID := m2Resp.Msg.GetMachine().GetId()
 
+			m1, _ := st.GetMachine(ctx, m1ID)
+			m1.ObservedTalosVersion = "v1.14.9"
+			if err := st.UpdateMachine(ctx, m1); err != nil {
+				t.Fatalf("UpdateMachine w1: %v", err)
+			}
 			m2, _ := st.GetMachine(ctx, m2ID)
+			m2.ObservedTalosVersion = "v1.14.9"
 			m2.SyncStatus = "bootstrap_applied"
 			if err := st.UpdateMachine(ctx, m2); err != nil {
 				t.Fatalf("UpdateMachine w2: %v", err)
@@ -1697,8 +1721,7 @@ func TestParallelOperationFailureOrCancellationReleasesSiblingMachines(t *testin
 
 			upg, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 				ClusterId:          cID,
-				TargetTalosVersion: "v1.14.10",
-			}))
+				TargetTalosVersion: "v1.14.10", Hold: true, RolloutPolicy: "workers: {max_unavailable: 100%}"}))
 			if err != nil {
 				t.Fatalf("UpgradeTalos: %v", err)
 			}
@@ -1860,7 +1883,7 @@ func TestApplyMachineConfigSerializationRetryRecordsUpdatedBootstrapStatus(t *te
 
 func TestUpgradeTalosGroupsIdenticallyNamedFailureDomainsAcrossSitesSeparately(t *testing.T) {
 	ctx := context.Background()
-	_, _, srv, _ := newTestControlPlane(t, nil)
+	st, _, srv, _ := newTestControlPlane(t, nil)
 
 	clusters := sigilsv1connect.NewClusterServiceClient(srv.Client(), srv.URL)
 	machines := sigilsv1connect.NewMachineServiceClient(srv.Client(), srv.URL)
@@ -1877,43 +1900,59 @@ func TestUpgradeTalosGroupsIdenticallyNamedFailureDomainsAcrossSitesSeparately(t
 		t.Fatalf("CreateCluster: %v", err)
 	}
 	// Two distinct sites each containing a cab-pair named "pair-01".
-	if _, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+	m1Resp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
 		Name:              "dc1-w1",
 		ManagementAddress: "10.1.0.1",
 		TopologyPath:      "site:dc1/cab-pair:pair-01/cabinet:cab-a",
 		ManualLabels:      map[string]string{"env": "prod"},
-	})); err != nil {
+	}))
+	if err != nil {
 		t.Fatalf("CreateMachine dc1-w1: %v", err)
 	}
-	if _, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
+	m2Resp, err := machines.CreateMachine(ctx, connect.NewRequest(&sigilsv1.CreateMachineRequest{
 		Name:              "dc2-w1",
 		ManagementAddress: "10.2.0.1",
 		TopologyPath:      "site:dc2/cab-pair:pair-01/cabinet:cab-a",
 		ManualLabels:      map[string]string{"env": "prod"},
-	})); err != nil {
+	}))
+	if err != nil {
 		t.Fatalf("CreateMachine dc2-w1: %v", err)
 	}
+	for _, id := range []string{m1Resp.Msg.GetMachine().GetId(), m2Resp.Msg.GetMachine().GetId()} {
+		m, _ := st.GetMachine(ctx, id)
+		m.ObservedTalosVersion = "v1.14.9"
+		if err := st.UpdateMachine(ctx, m); err != nil {
+			t.Fatalf("UpdateMachine %s: %v", id, err)
+		}
+	}
 
-	upgResp, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
+	// The legacy failure_domain_kind maps to a single-level rollout policy: one cab-pair at a time,
+	// grouped by TopologyNode identity so identically named domains never share a wave (S-0015 R3).
+	rollouts := sigilsv1connect.NewRolloutServiceClient(srv.Client(), srv.URL)
+	planResp, err := rollouts.PlanRollout(ctx, connect.NewRequest(&sigilsv1.PlanRolloutRequest{
 		ClusterId:          cResp.Msg.GetCluster().GetId(),
 		TargetTalosVersion: "v1.14.10",
 		FailureDomainKind:  "cab-pair",
 	}))
 	if err != nil {
+		t.Fatalf("PlanRollout: %v", err)
+	}
+	waves := planResp.Msg.GetPlan().GetWaves()
+	if len(waves) != 2 || len(waves[0].GetMachines()) != 1 || len(waves[1].GetMachines()) != 1 {
+		t.Fatalf("expected 2 separate failure-domain waves for dc1/pair-01 and dc2/pair-01, got %+v", waves)
+	}
+	w0 := map[string]any{"domain": waves[0].GetMachines()[0].GetDomain()}
+	w1 := map[string]any{"domain": waves[1].GetMachines()[0].GetDomain()}
+	// The imperative upgrade dispatches the first domain's wave.
+	upgResp, err := ops.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
+		ClusterId:          cResp.Msg.GetCluster().GetId(),
+		TargetTalosVersion: "v1.14.10",
+		FailureDomainKind:  "cab-pair", Hold: true}))
+	if err != nil {
 		t.Fatalf("UpgradeTalos: %v", err)
 	}
-	var prog map[string]any
-	if err := json.Unmarshal([]byte(upgResp.Msg.GetOperation().GetProgressJson()), &prog); err != nil {
-		t.Fatalf("unmarshal progress: %v", err)
-	}
-	waves, _ := prog["upgrade_waves"].([]any)
-	if len(waves) != 2 {
-		t.Fatalf("expected 2 separate failure-domain waves for dc1/pair-01 and dc2/pair-01, got %d: %+v", len(waves), waves)
-	}
-	w0, _ := waves[0].(map[string]any)
-	w1, _ := waves[1].(map[string]any)
-	if w0["domain_id"] == "" || w1["domain_id"] == "" || w0["domain_id"] == w1["domain_id"] {
-		t.Fatalf("expected distinct topology node domain_ids for waves, got %+v and %+v", w0, w1)
+	if ids := upgResp.Msg.GetOperation().GetMachineIds(); len(ids) != 1 || ids[0] != waves[0].GetMachines()[0].GetMachineId() {
+		t.Fatalf("first dispatched wave = %v, want the dc1 machine", ids)
 	}
 	if w0["domain"] != "site:dc1/cab-pair:pair-01" || w1["domain"] != "site:dc2/cab-pair:pair-01" {
 		t.Fatalf("unexpected wave labels: %+v and %+v", w0["domain"], w1["domain"])
@@ -5142,6 +5181,14 @@ func TestCallbackCorrectnessAndFreshnessGuards(t *testing.T) {
 			t.Fatalf("CreateMachine: %v", err)
 		}
 		mID := mResp.Msg.GetMachine().GetId()
+		if mRec, err := st.GetMachine(ctx, mID); err != nil {
+			t.Fatalf("GetMachine: %v", err)
+		} else {
+			mRec.ObservedTalosVersion = "v1.14.9"
+			if err := st.UpdateMachine(ctx, mRec); err != nil {
+				t.Fatalf("UpdateMachine observed Talos: %v", err)
+			}
+		}
 
 		// Complete a prior ApplyMachineConfig so m.OperationGeneration > 0.
 		rendered, err := talos.NewEngine(st, km).RenderMachineConfig(ctx, mID)
@@ -5168,8 +5215,7 @@ func TestCallbackCorrectnessAndFreshnessGuards(t *testing.T) {
 		// Dispatch UpgradeKubernetes and report per-machine RUNNING + SUCCEEDED.
 		upgResp, err := ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{
 			ClusterId:        cID,
-			TargetK8SVersion: "v1.34.0",
-		}))
+			TargetK8SVersion: "v1.34.0", Hold: true}))
 		if err != nil {
 			t.Fatalf("UpgradeKubernetes: %v", err)
 		}
@@ -5453,7 +5499,17 @@ func TestCallbackOwnershipEndpointAndCompletionGuards(t *testing.T) {
 		cID := createCluster(t, e, "k8s-strand-c", map[string]string{"kst": "1"})
 		mID := createMachine(t, e, "kst-w1", "10.16.3.1", map[string]string{"kst": "1"})
 		mIdle := createMachine(t, e, "kst-w2", "10.16.3.2", map[string]string{"kst": "1"})
-		upgResp, err := e.ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: cID, TargetK8SVersion: "v1.34.0"}))
+		for _, id := range []string{mID, mIdle} {
+			mRec, err := e.st.GetMachine(ctx, id)
+			if err != nil {
+				t.Fatalf("GetMachine %s: %v", id, err)
+			}
+			mRec.ObservedTalosVersion = "v1.14.9"
+			if err := e.st.UpdateMachine(ctx, mRec); err != nil {
+				t.Fatalf("UpdateMachine %s: %v", id, err)
+			}
+		}
+		upgResp, err := e.ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: cID, TargetK8SVersion: "v1.34.0", Hold: true}))
 		if err != nil {
 			t.Fatalf("UpgradeKubernetes: %v", err)
 		}

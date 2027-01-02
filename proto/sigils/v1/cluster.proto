@@ -34,6 +34,29 @@ message Cluster {
   google.protobuf.Timestamp updated_at = 17;
   // IaC-owned RolloutPolicy attachment; empty uses the built-in default (manual trigger) (S-0015).
   string rollout_policy_id = 18;
+  // Sigils-owned observed rollout status; read-only, never part of IaC desired state (S-0015 R1).
+  ClusterRolloutStatus rollout_status = 19;
+}
+
+message ClusterRolloutHold {
+  string reason = 1;
+  string by = 2;
+  google.protobuf.Timestamp until = 3;
+  google.protobuf.Timestamp created_at = 4;
+}
+
+message ClusterRolloutStatus {
+  // Machines per observed Talos version.
+  map<string, int32> observed_talos_versions = 1;
+  // Lowest observed Kubernetes version across control-plane machines.
+  string observed_kubernetes_version = 2;
+  bool version_drift = 3;
+  // Drift kinds (talos, schematic, kubernetes) and when each was first detected.
+  map<string, google.protobuf.Timestamp> drift_since = 4;
+  // "target_suppressed:<rollout_id>" while an aborted target suppresses automatic rollouts.
+  string drift_reason = 5;
+  string active_rollout_id = 6;
+  ClusterRolloutHold hold = 7;
 }
 
 message CreateClusterRequest {

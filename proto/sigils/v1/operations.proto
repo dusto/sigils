@@ -4,6 +4,7 @@ package sigils.v1;
 
 import "google/protobuf/timestamp.proto";
 import "sigils/v1/options.proto";
+import "sigils/v1/rollout.proto";
 
 message Operation {
   string id = 1;
@@ -95,20 +96,37 @@ message UpgradeTalosRequest {
   string failure_domain_kind = 3;
   int32 max_concurrency_per_domain = 4;
   bool dry_run = 5;
+  // Rollout policy for this upgrade: an existing policy, or an inline spec (JSON or YAML).
+  // Mutually exclusive with failure_domain_kind / max_concurrency_per_domain (S-0015).
+  string rollout_policy_id = 6;
+  string rollout_policy = 7;
+  // Targeting a version other than the cluster's desired one requires hold, which suppresses
+  // declarative rollouts until cleared or desired changes.
+  bool hold = 8;
+  string hold_reason = 9;
+  // Policy overrides. Quorum, version, and extension checks are never bypassed.
+  string max_unavailable = 10;
+  bool ignore_window = 11;
 }
 
 message UpgradeTalosResponse {
+  // The first dispatched wave's operation (unset when the rollout is waiting or blocked).
   Operation operation = 1;
+  Rollout rollout = 2;
 }
 
 message UpgradeKubernetesRequest {
   string cluster_id = 1;
   string target_k8s_version = 2;
   bool dry_run = 3;
+  bool hold = 4;
+  string hold_reason = 5;
+  bool ignore_window = 6;
 }
 
 message UpgradeKubernetesResponse {
   Operation operation = 1;
+  Rollout rollout = 2;
 }
 
 message ReportOperationProgressRequest {

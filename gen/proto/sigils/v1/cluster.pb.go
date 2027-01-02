@@ -119,8 +119,10 @@ type Cluster struct {
 	UpdatedAt            *timestamppb.Timestamp `protobuf:"bytes,17,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
 	// IaC-owned RolloutPolicy attachment; empty uses the built-in default (manual trigger) (S-0015).
 	RolloutPolicyId string `protobuf:"bytes,18,opt,name=rollout_policy_id,json=rolloutPolicyId,proto3" json:"rollout_policy_id,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Sigils-owned observed rollout status; read-only, never part of IaC desired state (S-0015 R1).
+	RolloutStatus *ClusterRolloutStatus `protobuf:"bytes,19,opt,name=rollout_status,json=rolloutStatus,proto3" json:"rollout_status,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Cluster) Reset() {
@@ -279,6 +281,177 @@ func (x *Cluster) GetRolloutPolicyId() string {
 	return ""
 }
 
+func (x *Cluster) GetRolloutStatus() *ClusterRolloutStatus {
+	if x != nil {
+		return x.RolloutStatus
+	}
+	return nil
+}
+
+type ClusterRolloutHold struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Reason        string                 `protobuf:"bytes,1,opt,name=reason,proto3" json:"reason,omitempty"`
+	By            string                 `protobuf:"bytes,2,opt,name=by,proto3" json:"by,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=until,proto3" json:"until,omitempty"`
+	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClusterRolloutHold) Reset() {
+	*x = ClusterRolloutHold{}
+	mi := &file_sigils_v1_cluster_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClusterRolloutHold) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClusterRolloutHold) ProtoMessage() {}
+
+func (x *ClusterRolloutHold) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_cluster_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClusterRolloutHold.ProtoReflect.Descriptor instead.
+func (*ClusterRolloutHold) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *ClusterRolloutHold) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *ClusterRolloutHold) GetBy() string {
+	if x != nil {
+		return x.By
+	}
+	return ""
+}
+
+func (x *ClusterRolloutHold) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
+func (x *ClusterRolloutHold) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
+type ClusterRolloutStatus struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Machines per observed Talos version.
+	ObservedTalosVersions map[string]int32 `protobuf:"bytes,1,rep,name=observed_talos_versions,json=observedTalosVersions,proto3" json:"observed_talos_versions,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	// Lowest observed Kubernetes version across control-plane machines.
+	ObservedKubernetesVersion string `protobuf:"bytes,2,opt,name=observed_kubernetes_version,json=observedKubernetesVersion,proto3" json:"observed_kubernetes_version,omitempty"`
+	VersionDrift              bool   `protobuf:"varint,3,opt,name=version_drift,json=versionDrift,proto3" json:"version_drift,omitempty"`
+	// Drift kinds (talos, schematic, kubernetes) and when each was first detected.
+	DriftSince map[string]*timestamppb.Timestamp `protobuf:"bytes,4,rep,name=drift_since,json=driftSince,proto3" json:"drift_since,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// "target_suppressed:<rollout_id>" while an aborted target suppresses automatic rollouts.
+	DriftReason     string              `protobuf:"bytes,5,opt,name=drift_reason,json=driftReason,proto3" json:"drift_reason,omitempty"`
+	ActiveRolloutId string              `protobuf:"bytes,6,opt,name=active_rollout_id,json=activeRolloutId,proto3" json:"active_rollout_id,omitempty"`
+	Hold            *ClusterRolloutHold `protobuf:"bytes,7,opt,name=hold,proto3" json:"hold,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ClusterRolloutStatus) Reset() {
+	*x = ClusterRolloutStatus{}
+	mi := &file_sigils_v1_cluster_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClusterRolloutStatus) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClusterRolloutStatus) ProtoMessage() {}
+
+func (x *ClusterRolloutStatus) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_cluster_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClusterRolloutStatus.ProtoReflect.Descriptor instead.
+func (*ClusterRolloutStatus) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ClusterRolloutStatus) GetObservedTalosVersions() map[string]int32 {
+	if x != nil {
+		return x.ObservedTalosVersions
+	}
+	return nil
+}
+
+func (x *ClusterRolloutStatus) GetObservedKubernetesVersion() string {
+	if x != nil {
+		return x.ObservedKubernetesVersion
+	}
+	return ""
+}
+
+func (x *ClusterRolloutStatus) GetVersionDrift() bool {
+	if x != nil {
+		return x.VersionDrift
+	}
+	return false
+}
+
+func (x *ClusterRolloutStatus) GetDriftSince() map[string]*timestamppb.Timestamp {
+	if x != nil {
+		return x.DriftSince
+	}
+	return nil
+}
+
+func (x *ClusterRolloutStatus) GetDriftReason() string {
+	if x != nil {
+		return x.DriftReason
+	}
+	return ""
+}
+
+func (x *ClusterRolloutStatus) GetActiveRolloutId() string {
+	if x != nil {
+		return x.ActiveRolloutId
+	}
+	return ""
+}
+
+func (x *ClusterRolloutStatus) GetHold() *ClusterRolloutHold {
+	if x != nil {
+		return x.Hold
+	}
+	return nil
+}
+
 type CreateClusterRequest struct {
 	state                protoimpl.MessageState `protogen:"open.v1"`
 	Name                 string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
@@ -302,7 +475,7 @@ type CreateClusterRequest struct {
 
 func (x *CreateClusterRequest) Reset() {
 	*x = CreateClusterRequest{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[2]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -314,7 +487,7 @@ func (x *CreateClusterRequest) String() string {
 func (*CreateClusterRequest) ProtoMessage() {}
 
 func (x *CreateClusterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[2]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -327,7 +500,7 @@ func (x *CreateClusterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateClusterRequest.ProtoReflect.Descriptor instead.
 func (*CreateClusterRequest) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{2}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *CreateClusterRequest) GetName() string {
@@ -444,7 +617,7 @@ type CreateClusterResponse struct {
 
 func (x *CreateClusterResponse) Reset() {
 	*x = CreateClusterResponse{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[3]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -456,7 +629,7 @@ func (x *CreateClusterResponse) String() string {
 func (*CreateClusterResponse) ProtoMessage() {}
 
 func (x *CreateClusterResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[3]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -469,7 +642,7 @@ func (x *CreateClusterResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateClusterResponse.ProtoReflect.Descriptor instead.
 func (*CreateClusterResponse) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{3}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *CreateClusterResponse) GetCluster() *Cluster {
@@ -499,7 +672,7 @@ type ImportClusterRequest struct {
 
 func (x *ImportClusterRequest) Reset() {
 	*x = ImportClusterRequest{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[4]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -511,7 +684,7 @@ func (x *ImportClusterRequest) String() string {
 func (*ImportClusterRequest) ProtoMessage() {}
 
 func (x *ImportClusterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[4]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -524,7 +697,7 @@ func (x *ImportClusterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportClusterRequest.ProtoReflect.Descriptor instead.
 func (*ImportClusterRequest) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{4}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ImportClusterRequest) GetName() string {
@@ -620,7 +793,7 @@ type ImportClusterResponse struct {
 
 func (x *ImportClusterResponse) Reset() {
 	*x = ImportClusterResponse{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[5]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -632,7 +805,7 @@ func (x *ImportClusterResponse) String() string {
 func (*ImportClusterResponse) ProtoMessage() {}
 
 func (x *ImportClusterResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[5]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -645,7 +818,7 @@ func (x *ImportClusterResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportClusterResponse.ProtoReflect.Descriptor instead.
 func (*ImportClusterResponse) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{5}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ImportClusterResponse) GetCluster() *Cluster {
@@ -665,7 +838,7 @@ type GetClusterRequest struct {
 
 func (x *GetClusterRequest) Reset() {
 	*x = GetClusterRequest{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[6]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -677,7 +850,7 @@ func (x *GetClusterRequest) String() string {
 func (*GetClusterRequest) ProtoMessage() {}
 
 func (x *GetClusterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[6]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -690,7 +863,7 @@ func (x *GetClusterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetClusterRequest.ProtoReflect.Descriptor instead.
 func (*GetClusterRequest) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{6}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *GetClusterRequest) GetId() string {
@@ -716,7 +889,7 @@ type GetClusterResponse struct {
 
 func (x *GetClusterResponse) Reset() {
 	*x = GetClusterResponse{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[7]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -728,7 +901,7 @@ func (x *GetClusterResponse) String() string {
 func (*GetClusterResponse) ProtoMessage() {}
 
 func (x *GetClusterResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[7]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -741,7 +914,7 @@ func (x *GetClusterResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetClusterResponse.ProtoReflect.Descriptor instead.
 func (*GetClusterResponse) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{7}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *GetClusterResponse) GetCluster() *Cluster {
@@ -759,7 +932,7 @@ type ListClustersRequest struct {
 
 func (x *ListClustersRequest) Reset() {
 	*x = ListClustersRequest{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[8]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -771,7 +944,7 @@ func (x *ListClustersRequest) String() string {
 func (*ListClustersRequest) ProtoMessage() {}
 
 func (x *ListClustersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[8]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -784,7 +957,7 @@ func (x *ListClustersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListClustersRequest.ProtoReflect.Descriptor instead.
 func (*ListClustersRequest) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{8}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{10}
 }
 
 type ListClustersResponse struct {
@@ -796,7 +969,7 @@ type ListClustersResponse struct {
 
 func (x *ListClustersResponse) Reset() {
 	*x = ListClustersResponse{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[9]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -808,7 +981,7 @@ func (x *ListClustersResponse) String() string {
 func (*ListClustersResponse) ProtoMessage() {}
 
 func (x *ListClustersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[9]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -821,7 +994,7 @@ func (x *ListClustersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListClustersResponse.ProtoReflect.Descriptor instead.
 func (*ListClustersResponse) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{9}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ListClustersResponse) GetClusters() []*Cluster {
@@ -856,7 +1029,7 @@ type UpdateClusterRequest struct {
 
 func (x *UpdateClusterRequest) Reset() {
 	*x = UpdateClusterRequest{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[10]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -868,7 +1041,7 @@ func (x *UpdateClusterRequest) String() string {
 func (*UpdateClusterRequest) ProtoMessage() {}
 
 func (x *UpdateClusterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[10]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -881,7 +1054,7 @@ func (x *UpdateClusterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateClusterRequest.ProtoReflect.Descriptor instead.
 func (*UpdateClusterRequest) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{10}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *UpdateClusterRequest) GetId() string {
@@ -1005,7 +1178,7 @@ type UpdateClusterResponse struct {
 
 func (x *UpdateClusterResponse) Reset() {
 	*x = UpdateClusterResponse{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[11]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1017,7 +1190,7 @@ func (x *UpdateClusterResponse) String() string {
 func (*UpdateClusterResponse) ProtoMessage() {}
 
 func (x *UpdateClusterResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[11]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1030,7 +1203,7 @@ func (x *UpdateClusterResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateClusterResponse.ProtoReflect.Descriptor instead.
 func (*UpdateClusterResponse) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{11}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *UpdateClusterResponse) GetCluster() *Cluster {
@@ -1050,7 +1223,7 @@ type DeleteClusterRequest struct {
 
 func (x *DeleteClusterRequest) Reset() {
 	*x = DeleteClusterRequest{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[12]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1062,7 +1235,7 @@ func (x *DeleteClusterRequest) String() string {
 func (*DeleteClusterRequest) ProtoMessage() {}
 
 func (x *DeleteClusterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[12]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1075,7 +1248,7 @@ func (x *DeleteClusterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteClusterRequest.ProtoReflect.Descriptor instead.
 func (*DeleteClusterRequest) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{12}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *DeleteClusterRequest) GetId() string {
@@ -1100,7 +1273,7 @@ type DeleteClusterResponse struct {
 
 func (x *DeleteClusterResponse) Reset() {
 	*x = DeleteClusterResponse{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[13]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1112,7 +1285,7 @@ func (x *DeleteClusterResponse) String() string {
 func (*DeleteClusterResponse) ProtoMessage() {}
 
 func (x *DeleteClusterResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[13]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1125,7 +1298,7 @@ func (x *DeleteClusterResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteClusterResponse.ProtoReflect.Descriptor instead.
 func (*DeleteClusterResponse) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{13}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{15}
 }
 
 type ListClusterMachinesRequest struct {
@@ -1137,7 +1310,7 @@ type ListClusterMachinesRequest struct {
 
 func (x *ListClusterMachinesRequest) Reset() {
 	*x = ListClusterMachinesRequest{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[14]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1149,7 +1322,7 @@ func (x *ListClusterMachinesRequest) String() string {
 func (*ListClusterMachinesRequest) ProtoMessage() {}
 
 func (x *ListClusterMachinesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[14]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1162,7 +1335,7 @@ func (x *ListClusterMachinesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListClusterMachinesRequest.ProtoReflect.Descriptor instead.
 func (*ListClusterMachinesRequest) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{14}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ListClusterMachinesRequest) GetClusterId() string {
@@ -1181,7 +1354,7 @@ type ListClusterMachinesResponse struct {
 
 func (x *ListClusterMachinesResponse) Reset() {
 	*x = ListClusterMachinesResponse{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[15]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1193,7 +1366,7 @@ func (x *ListClusterMachinesResponse) String() string {
 func (*ListClusterMachinesResponse) ProtoMessage() {}
 
 func (x *ListClusterMachinesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[15]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1206,7 +1379,7 @@ func (x *ListClusterMachinesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListClusterMachinesResponse.ProtoReflect.Descriptor instead.
 func (*ListClusterMachinesResponse) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{15}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ListClusterMachinesResponse) GetMachines() []*Machine {
@@ -1227,7 +1400,7 @@ type SelectorMatch struct {
 
 func (x *SelectorMatch) Reset() {
 	*x = SelectorMatch{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[16]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1239,7 +1412,7 @@ func (x *SelectorMatch) String() string {
 func (*SelectorMatch) ProtoMessage() {}
 
 func (x *SelectorMatch) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[16]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1252,7 +1425,7 @@ func (x *SelectorMatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SelectorMatch.ProtoReflect.Descriptor instead.
 func (*SelectorMatch) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{16}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *SelectorMatch) GetMachineId() string {
@@ -1287,7 +1460,7 @@ type SelectorConflict struct {
 
 func (x *SelectorConflict) Reset() {
 	*x = SelectorConflict{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[17]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1299,7 +1472,7 @@ func (x *SelectorConflict) String() string {
 func (*SelectorConflict) ProtoMessage() {}
 
 func (x *SelectorConflict) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[17]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1312,7 +1485,7 @@ func (x *SelectorConflict) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SelectorConflict.ProtoReflect.Descriptor instead.
 func (*SelectorConflict) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{17}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *SelectorConflict) GetMachineId() string {
@@ -1347,7 +1520,7 @@ type PreviewSelectorMatchesRequest struct {
 
 func (x *PreviewSelectorMatchesRequest) Reset() {
 	*x = PreviewSelectorMatchesRequest{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[18]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1359,7 +1532,7 @@ func (x *PreviewSelectorMatchesRequest) String() string {
 func (*PreviewSelectorMatchesRequest) ProtoMessage() {}
 
 func (x *PreviewSelectorMatchesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[18]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1372,7 +1545,7 @@ func (x *PreviewSelectorMatchesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PreviewSelectorMatchesRequest.ProtoReflect.Descriptor instead.
 func (*PreviewSelectorMatchesRequest) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{18}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *PreviewSelectorMatchesRequest) GetClusterId() string {
@@ -1406,7 +1579,7 @@ type PreviewSelectorMatchesResponse struct {
 
 func (x *PreviewSelectorMatchesResponse) Reset() {
 	*x = PreviewSelectorMatchesResponse{}
-	mi := &file_sigils_v1_cluster_proto_msgTypes[19]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1418,7 +1591,7 @@ func (x *PreviewSelectorMatchesResponse) String() string {
 func (*PreviewSelectorMatchesResponse) ProtoMessage() {}
 
 func (x *PreviewSelectorMatchesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sigils_v1_cluster_proto_msgTypes[19]
+	mi := &file_sigils_v1_cluster_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1431,7 +1604,7 @@ func (x *PreviewSelectorMatchesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PreviewSelectorMatchesResponse.ProtoReflect.Descriptor instead.
 func (*PreviewSelectorMatchesResponse) Descriptor() ([]byte, []int) {
-	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{19}
+	return file_sigils_v1_cluster_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *PreviewSelectorMatchesResponse) GetMatches() []*SelectorMatch {
@@ -1458,7 +1631,7 @@ const file_sigils_v1_cluster_proto_rawDesc = "" +
 	"\x10include_prefixes\x18\x02 \x03(\tR\x0fincludePrefixes\x12)\n" +
 	"\x10exclude_prefixes\x18\x03 \x03(\tR\x0fexcludePrefixes\x12!\n" +
 	"\finclude_keys\x18\x04 \x03(\tR\vincludeKeys\x12!\n" +
-	"\fexclude_keys\x18\x05 \x03(\tR\vexcludeKeys\"\xfa\a\n" +
+	"\fexclude_keys\x18\x05 \x03(\tR\vexcludeKeys\"\xc2\b\n" +
 	"\aCluster\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
@@ -1480,13 +1653,35 @@ const file_sigils_v1_cluster_proto_rawDesc = "" +
 	"created_at\x18\x10 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
 	"updated_at\x18\x11 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12*\n" +
-	"\x11rollout_policy_id\x18\x12 \x01(\tR\x0frolloutPolicyId\x1aG\n" +
+	"\x11rollout_policy_id\x18\x12 \x01(\tR\x0frolloutPolicyId\x12F\n" +
+	"\x0erollout_status\x18\x13 \x01(\v2\x1f.sigils.v1.ClusterRolloutStatusR\rrolloutStatus\x1aG\n" +
 	"\x19ControlplaneSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
 	"\x13WorkerSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x95\a\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa9\x01\n" +
+	"\x12ClusterRolloutHold\x12\x16\n" +
+	"\x06reason\x18\x01 \x01(\tR\x06reason\x12\x0e\n" +
+	"\x02by\x18\x02 \x01(\tR\x02by\x120\n" +
+	"\x05until\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\x05until\x129\n" +
+	"\n" +
+	"created_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\xe8\x04\n" +
+	"\x14ClusterRolloutStatus\x12r\n" +
+	"\x17observed_talos_versions\x18\x01 \x03(\v2:.sigils.v1.ClusterRolloutStatus.ObservedTalosVersionsEntryR\x15observedTalosVersions\x12>\n" +
+	"\x1bobserved_kubernetes_version\x18\x02 \x01(\tR\x19observedKubernetesVersion\x12#\n" +
+	"\rversion_drift\x18\x03 \x01(\bR\fversionDrift\x12P\n" +
+	"\vdrift_since\x18\x04 \x03(\v2/.sigils.v1.ClusterRolloutStatus.DriftSinceEntryR\n" +
+	"driftSince\x12!\n" +
+	"\fdrift_reason\x18\x05 \x01(\tR\vdriftReason\x12*\n" +
+	"\x11active_rollout_id\x18\x06 \x01(\tR\x0factiveRolloutId\x121\n" +
+	"\x04hold\x18\a \x01(\v2\x1d.sigils.v1.ClusterRolloutHoldR\x04hold\x1aH\n" +
+	"\x1aObservedTalosVersionsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01\x1aY\n" +
+	"\x0fDriftSinceEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x120\n" +
+	"\x05value\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\x05value:\x028\x01\"\x95\a\n" +
 	"\x14CreateClusterRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1a\n" +
 	"\bendpoint\x18\x02 \x01(\tR\bendpoint\x12#\n" +
@@ -1636,86 +1831,97 @@ func file_sigils_v1_cluster_proto_rawDescGZIP() []byte {
 	return file_sigils_v1_cluster_proto_rawDescData
 }
 
-var file_sigils_v1_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
+var file_sigils_v1_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 34)
 var file_sigils_v1_cluster_proto_goTypes = []any{
 	(*K8SLabelSyncConfig)(nil),             // 0: sigils.v1.K8sLabelSyncConfig
 	(*Cluster)(nil),                        // 1: sigils.v1.Cluster
-	(*CreateClusterRequest)(nil),           // 2: sigils.v1.CreateClusterRequest
-	(*CreateClusterResponse)(nil),          // 3: sigils.v1.CreateClusterResponse
-	(*ImportClusterRequest)(nil),           // 4: sigils.v1.ImportClusterRequest
-	(*ImportClusterResponse)(nil),          // 5: sigils.v1.ImportClusterResponse
-	(*GetClusterRequest)(nil),              // 6: sigils.v1.GetClusterRequest
-	(*GetClusterResponse)(nil),             // 7: sigils.v1.GetClusterResponse
-	(*ListClustersRequest)(nil),            // 8: sigils.v1.ListClustersRequest
-	(*ListClustersResponse)(nil),           // 9: sigils.v1.ListClustersResponse
-	(*UpdateClusterRequest)(nil),           // 10: sigils.v1.UpdateClusterRequest
-	(*UpdateClusterResponse)(nil),          // 11: sigils.v1.UpdateClusterResponse
-	(*DeleteClusterRequest)(nil),           // 12: sigils.v1.DeleteClusterRequest
-	(*DeleteClusterResponse)(nil),          // 13: sigils.v1.DeleteClusterResponse
-	(*ListClusterMachinesRequest)(nil),     // 14: sigils.v1.ListClusterMachinesRequest
-	(*ListClusterMachinesResponse)(nil),    // 15: sigils.v1.ListClusterMachinesResponse
-	(*SelectorMatch)(nil),                  // 16: sigils.v1.SelectorMatch
-	(*SelectorConflict)(nil),               // 17: sigils.v1.SelectorConflict
-	(*PreviewSelectorMatchesRequest)(nil),  // 18: sigils.v1.PreviewSelectorMatchesRequest
-	(*PreviewSelectorMatchesResponse)(nil), // 19: sigils.v1.PreviewSelectorMatchesResponse
-	nil,                                    // 20: sigils.v1.Cluster.ControlplaneSelectorEntry
-	nil,                                    // 21: sigils.v1.Cluster.WorkerSelectorEntry
-	nil,                                    // 22: sigils.v1.CreateClusterRequest.ControlplaneSelectorEntry
-	nil,                                    // 23: sigils.v1.CreateClusterRequest.WorkerSelectorEntry
-	nil,                                    // 24: sigils.v1.ImportClusterRequest.ControlplaneSelectorEntry
-	nil,                                    // 25: sigils.v1.ImportClusterRequest.WorkerSelectorEntry
-	nil,                                    // 26: sigils.v1.UpdateClusterRequest.ControlplaneSelectorEntry
-	nil,                                    // 27: sigils.v1.UpdateClusterRequest.WorkerSelectorEntry
-	nil,                                    // 28: sigils.v1.PreviewSelectorMatchesRequest.ControlplaneSelectorEntry
-	nil,                                    // 29: sigils.v1.PreviewSelectorMatchesRequest.WorkerSelectorEntry
-	(*timestamppb.Timestamp)(nil),          // 30: google.protobuf.Timestamp
-	(*Machine)(nil),                        // 31: sigils.v1.Machine
+	(*ClusterRolloutHold)(nil),             // 2: sigils.v1.ClusterRolloutHold
+	(*ClusterRolloutStatus)(nil),           // 3: sigils.v1.ClusterRolloutStatus
+	(*CreateClusterRequest)(nil),           // 4: sigils.v1.CreateClusterRequest
+	(*CreateClusterResponse)(nil),          // 5: sigils.v1.CreateClusterResponse
+	(*ImportClusterRequest)(nil),           // 6: sigils.v1.ImportClusterRequest
+	(*ImportClusterResponse)(nil),          // 7: sigils.v1.ImportClusterResponse
+	(*GetClusterRequest)(nil),              // 8: sigils.v1.GetClusterRequest
+	(*GetClusterResponse)(nil),             // 9: sigils.v1.GetClusterResponse
+	(*ListClustersRequest)(nil),            // 10: sigils.v1.ListClustersRequest
+	(*ListClustersResponse)(nil),           // 11: sigils.v1.ListClustersResponse
+	(*UpdateClusterRequest)(nil),           // 12: sigils.v1.UpdateClusterRequest
+	(*UpdateClusterResponse)(nil),          // 13: sigils.v1.UpdateClusterResponse
+	(*DeleteClusterRequest)(nil),           // 14: sigils.v1.DeleteClusterRequest
+	(*DeleteClusterResponse)(nil),          // 15: sigils.v1.DeleteClusterResponse
+	(*ListClusterMachinesRequest)(nil),     // 16: sigils.v1.ListClusterMachinesRequest
+	(*ListClusterMachinesResponse)(nil),    // 17: sigils.v1.ListClusterMachinesResponse
+	(*SelectorMatch)(nil),                  // 18: sigils.v1.SelectorMatch
+	(*SelectorConflict)(nil),               // 19: sigils.v1.SelectorConflict
+	(*PreviewSelectorMatchesRequest)(nil),  // 20: sigils.v1.PreviewSelectorMatchesRequest
+	(*PreviewSelectorMatchesResponse)(nil), // 21: sigils.v1.PreviewSelectorMatchesResponse
+	nil,                                    // 22: sigils.v1.Cluster.ControlplaneSelectorEntry
+	nil,                                    // 23: sigils.v1.Cluster.WorkerSelectorEntry
+	nil,                                    // 24: sigils.v1.ClusterRolloutStatus.ObservedTalosVersionsEntry
+	nil,                                    // 25: sigils.v1.ClusterRolloutStatus.DriftSinceEntry
+	nil,                                    // 26: sigils.v1.CreateClusterRequest.ControlplaneSelectorEntry
+	nil,                                    // 27: sigils.v1.CreateClusterRequest.WorkerSelectorEntry
+	nil,                                    // 28: sigils.v1.ImportClusterRequest.ControlplaneSelectorEntry
+	nil,                                    // 29: sigils.v1.ImportClusterRequest.WorkerSelectorEntry
+	nil,                                    // 30: sigils.v1.UpdateClusterRequest.ControlplaneSelectorEntry
+	nil,                                    // 31: sigils.v1.UpdateClusterRequest.WorkerSelectorEntry
+	nil,                                    // 32: sigils.v1.PreviewSelectorMatchesRequest.ControlplaneSelectorEntry
+	nil,                                    // 33: sigils.v1.PreviewSelectorMatchesRequest.WorkerSelectorEntry
+	(*timestamppb.Timestamp)(nil),          // 34: google.protobuf.Timestamp
+	(*Machine)(nil),                        // 35: sigils.v1.Machine
 }
 var file_sigils_v1_cluster_proto_depIdxs = []int32{
-	20, // 0: sigils.v1.Cluster.controlplane_selector:type_name -> sigils.v1.Cluster.ControlplaneSelectorEntry
-	21, // 1: sigils.v1.Cluster.worker_selector:type_name -> sigils.v1.Cluster.WorkerSelectorEntry
+	22, // 0: sigils.v1.Cluster.controlplane_selector:type_name -> sigils.v1.Cluster.ControlplaneSelectorEntry
+	23, // 1: sigils.v1.Cluster.worker_selector:type_name -> sigils.v1.Cluster.WorkerSelectorEntry
 	0,  // 2: sigils.v1.Cluster.k8s_label_sync:type_name -> sigils.v1.K8sLabelSyncConfig
-	30, // 3: sigils.v1.Cluster.created_at:type_name -> google.protobuf.Timestamp
-	30, // 4: sigils.v1.Cluster.updated_at:type_name -> google.protobuf.Timestamp
-	22, // 5: sigils.v1.CreateClusterRequest.controlplane_selector:type_name -> sigils.v1.CreateClusterRequest.ControlplaneSelectorEntry
-	23, // 6: sigils.v1.CreateClusterRequest.worker_selector:type_name -> sigils.v1.CreateClusterRequest.WorkerSelectorEntry
-	0,  // 7: sigils.v1.CreateClusterRequest.k8s_label_sync:type_name -> sigils.v1.K8sLabelSyncConfig
-	1,  // 8: sigils.v1.CreateClusterResponse.cluster:type_name -> sigils.v1.Cluster
-	24, // 9: sigils.v1.ImportClusterRequest.controlplane_selector:type_name -> sigils.v1.ImportClusterRequest.ControlplaneSelectorEntry
-	25, // 10: sigils.v1.ImportClusterRequest.worker_selector:type_name -> sigils.v1.ImportClusterRequest.WorkerSelectorEntry
-	1,  // 11: sigils.v1.ImportClusterResponse.cluster:type_name -> sigils.v1.Cluster
-	1,  // 12: sigils.v1.GetClusterResponse.cluster:type_name -> sigils.v1.Cluster
-	1,  // 13: sigils.v1.ListClustersResponse.clusters:type_name -> sigils.v1.Cluster
-	26, // 14: sigils.v1.UpdateClusterRequest.controlplane_selector:type_name -> sigils.v1.UpdateClusterRequest.ControlplaneSelectorEntry
-	27, // 15: sigils.v1.UpdateClusterRequest.worker_selector:type_name -> sigils.v1.UpdateClusterRequest.WorkerSelectorEntry
-	0,  // 16: sigils.v1.UpdateClusterRequest.k8s_label_sync:type_name -> sigils.v1.K8sLabelSyncConfig
-	1,  // 17: sigils.v1.UpdateClusterResponse.cluster:type_name -> sigils.v1.Cluster
-	31, // 18: sigils.v1.ListClusterMachinesResponse.machines:type_name -> sigils.v1.Machine
-	28, // 19: sigils.v1.PreviewSelectorMatchesRequest.controlplane_selector:type_name -> sigils.v1.PreviewSelectorMatchesRequest.ControlplaneSelectorEntry
-	29, // 20: sigils.v1.PreviewSelectorMatchesRequest.worker_selector:type_name -> sigils.v1.PreviewSelectorMatchesRequest.WorkerSelectorEntry
-	16, // 21: sigils.v1.PreviewSelectorMatchesResponse.matches:type_name -> sigils.v1.SelectorMatch
-	17, // 22: sigils.v1.PreviewSelectorMatchesResponse.conflicts:type_name -> sigils.v1.SelectorConflict
-	2,  // 23: sigils.v1.ClusterService.CreateCluster:input_type -> sigils.v1.CreateClusterRequest
-	4,  // 24: sigils.v1.ClusterService.ImportCluster:input_type -> sigils.v1.ImportClusterRequest
-	6,  // 25: sigils.v1.ClusterService.GetCluster:input_type -> sigils.v1.GetClusterRequest
-	8,  // 26: sigils.v1.ClusterService.ListClusters:input_type -> sigils.v1.ListClustersRequest
-	10, // 27: sigils.v1.ClusterService.UpdateCluster:input_type -> sigils.v1.UpdateClusterRequest
-	12, // 28: sigils.v1.ClusterService.DeleteCluster:input_type -> sigils.v1.DeleteClusterRequest
-	14, // 29: sigils.v1.ClusterService.ListClusterMachines:input_type -> sigils.v1.ListClusterMachinesRequest
-	18, // 30: sigils.v1.ClusterService.PreviewSelectorMatches:input_type -> sigils.v1.PreviewSelectorMatchesRequest
-	3,  // 31: sigils.v1.ClusterService.CreateCluster:output_type -> sigils.v1.CreateClusterResponse
-	5,  // 32: sigils.v1.ClusterService.ImportCluster:output_type -> sigils.v1.ImportClusterResponse
-	7,  // 33: sigils.v1.ClusterService.GetCluster:output_type -> sigils.v1.GetClusterResponse
-	9,  // 34: sigils.v1.ClusterService.ListClusters:output_type -> sigils.v1.ListClustersResponse
-	11, // 35: sigils.v1.ClusterService.UpdateCluster:output_type -> sigils.v1.UpdateClusterResponse
-	13, // 36: sigils.v1.ClusterService.DeleteCluster:output_type -> sigils.v1.DeleteClusterResponse
-	15, // 37: sigils.v1.ClusterService.ListClusterMachines:output_type -> sigils.v1.ListClusterMachinesResponse
-	19, // 38: sigils.v1.ClusterService.PreviewSelectorMatches:output_type -> sigils.v1.PreviewSelectorMatchesResponse
-	31, // [31:39] is the sub-list for method output_type
-	23, // [23:31] is the sub-list for method input_type
-	23, // [23:23] is the sub-list for extension type_name
-	23, // [23:23] is the sub-list for extension extendee
-	0,  // [0:23] is the sub-list for field type_name
+	34, // 3: sigils.v1.Cluster.created_at:type_name -> google.protobuf.Timestamp
+	34, // 4: sigils.v1.Cluster.updated_at:type_name -> google.protobuf.Timestamp
+	3,  // 5: sigils.v1.Cluster.rollout_status:type_name -> sigils.v1.ClusterRolloutStatus
+	34, // 6: sigils.v1.ClusterRolloutHold.until:type_name -> google.protobuf.Timestamp
+	34, // 7: sigils.v1.ClusterRolloutHold.created_at:type_name -> google.protobuf.Timestamp
+	24, // 8: sigils.v1.ClusterRolloutStatus.observed_talos_versions:type_name -> sigils.v1.ClusterRolloutStatus.ObservedTalosVersionsEntry
+	25, // 9: sigils.v1.ClusterRolloutStatus.drift_since:type_name -> sigils.v1.ClusterRolloutStatus.DriftSinceEntry
+	2,  // 10: sigils.v1.ClusterRolloutStatus.hold:type_name -> sigils.v1.ClusterRolloutHold
+	26, // 11: sigils.v1.CreateClusterRequest.controlplane_selector:type_name -> sigils.v1.CreateClusterRequest.ControlplaneSelectorEntry
+	27, // 12: sigils.v1.CreateClusterRequest.worker_selector:type_name -> sigils.v1.CreateClusterRequest.WorkerSelectorEntry
+	0,  // 13: sigils.v1.CreateClusterRequest.k8s_label_sync:type_name -> sigils.v1.K8sLabelSyncConfig
+	1,  // 14: sigils.v1.CreateClusterResponse.cluster:type_name -> sigils.v1.Cluster
+	28, // 15: sigils.v1.ImportClusterRequest.controlplane_selector:type_name -> sigils.v1.ImportClusterRequest.ControlplaneSelectorEntry
+	29, // 16: sigils.v1.ImportClusterRequest.worker_selector:type_name -> sigils.v1.ImportClusterRequest.WorkerSelectorEntry
+	1,  // 17: sigils.v1.ImportClusterResponse.cluster:type_name -> sigils.v1.Cluster
+	1,  // 18: sigils.v1.GetClusterResponse.cluster:type_name -> sigils.v1.Cluster
+	1,  // 19: sigils.v1.ListClustersResponse.clusters:type_name -> sigils.v1.Cluster
+	30, // 20: sigils.v1.UpdateClusterRequest.controlplane_selector:type_name -> sigils.v1.UpdateClusterRequest.ControlplaneSelectorEntry
+	31, // 21: sigils.v1.UpdateClusterRequest.worker_selector:type_name -> sigils.v1.UpdateClusterRequest.WorkerSelectorEntry
+	0,  // 22: sigils.v1.UpdateClusterRequest.k8s_label_sync:type_name -> sigils.v1.K8sLabelSyncConfig
+	1,  // 23: sigils.v1.UpdateClusterResponse.cluster:type_name -> sigils.v1.Cluster
+	35, // 24: sigils.v1.ListClusterMachinesResponse.machines:type_name -> sigils.v1.Machine
+	32, // 25: sigils.v1.PreviewSelectorMatchesRequest.controlplane_selector:type_name -> sigils.v1.PreviewSelectorMatchesRequest.ControlplaneSelectorEntry
+	33, // 26: sigils.v1.PreviewSelectorMatchesRequest.worker_selector:type_name -> sigils.v1.PreviewSelectorMatchesRequest.WorkerSelectorEntry
+	18, // 27: sigils.v1.PreviewSelectorMatchesResponse.matches:type_name -> sigils.v1.SelectorMatch
+	19, // 28: sigils.v1.PreviewSelectorMatchesResponse.conflicts:type_name -> sigils.v1.SelectorConflict
+	34, // 29: sigils.v1.ClusterRolloutStatus.DriftSinceEntry.value:type_name -> google.protobuf.Timestamp
+	4,  // 30: sigils.v1.ClusterService.CreateCluster:input_type -> sigils.v1.CreateClusterRequest
+	6,  // 31: sigils.v1.ClusterService.ImportCluster:input_type -> sigils.v1.ImportClusterRequest
+	8,  // 32: sigils.v1.ClusterService.GetCluster:input_type -> sigils.v1.GetClusterRequest
+	10, // 33: sigils.v1.ClusterService.ListClusters:input_type -> sigils.v1.ListClustersRequest
+	12, // 34: sigils.v1.ClusterService.UpdateCluster:input_type -> sigils.v1.UpdateClusterRequest
+	14, // 35: sigils.v1.ClusterService.DeleteCluster:input_type -> sigils.v1.DeleteClusterRequest
+	16, // 36: sigils.v1.ClusterService.ListClusterMachines:input_type -> sigils.v1.ListClusterMachinesRequest
+	20, // 37: sigils.v1.ClusterService.PreviewSelectorMatches:input_type -> sigils.v1.PreviewSelectorMatchesRequest
+	5,  // 38: sigils.v1.ClusterService.CreateCluster:output_type -> sigils.v1.CreateClusterResponse
+	7,  // 39: sigils.v1.ClusterService.ImportCluster:output_type -> sigils.v1.ImportClusterResponse
+	9,  // 40: sigils.v1.ClusterService.GetCluster:output_type -> sigils.v1.GetClusterResponse
+	11, // 41: sigils.v1.ClusterService.ListClusters:output_type -> sigils.v1.ListClustersResponse
+	13, // 42: sigils.v1.ClusterService.UpdateCluster:output_type -> sigils.v1.UpdateClusterResponse
+	15, // 43: sigils.v1.ClusterService.DeleteCluster:output_type -> sigils.v1.DeleteClusterResponse
+	17, // 44: sigils.v1.ClusterService.ListClusterMachines:output_type -> sigils.v1.ListClusterMachinesResponse
+	21, // 45: sigils.v1.ClusterService.PreviewSelectorMatches:output_type -> sigils.v1.PreviewSelectorMatchesResponse
+	38, // [38:46] is the sub-list for method output_type
+	30, // [30:38] is the sub-list for method input_type
+	30, // [30:30] is the sub-list for extension type_name
+	30, // [30:30] is the sub-list for extension extendee
+	0,  // [0:30] is the sub-list for field type_name
 }
 
 func init() { file_sigils_v1_cluster_proto_init() }
@@ -1725,14 +1931,14 @@ func file_sigils_v1_cluster_proto_init() {
 	}
 	file_sigils_v1_machine_proto_init()
 	file_sigils_v1_options_proto_init()
-	file_sigils_v1_cluster_proto_msgTypes[10].OneofWrappers = []any{}
+	file_sigils_v1_cluster_proto_msgTypes[12].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sigils_v1_cluster_proto_rawDesc), len(file_sigils_v1_cluster_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   30,
+			NumMessages:   34,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

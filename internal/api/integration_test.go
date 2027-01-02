@@ -477,6 +477,8 @@ func TestMultiMachineOperationProgressWatchAndMembershipValidation(t *testing.T)
 		t.Fatalf("empty-operation callback mutated unrelated machine: %+v", untouched)
 	}
 
+	// The test machines stay in one wave so each upgrade is a single operation.
+	const wideWave = "workers: {max_unavailable: 100%}"
 	// 7. Finished upgrades record observed versions only; delayed/retried and overlapping callbacks
 	// MUST NOT roll back observed versions, and the desired cluster versions are never written (S-0015 R1).
 	desiredTalos := func() string {
@@ -502,10 +504,16 @@ func TestMultiMachineOperationProgressWatchAndMembershipValidation(t *testing.T)
 			t.Fatalf("%s: desired cluster talos_version changed to %q", step, got)
 		}
 	}
+	for _, id := range []string{m1ID, m2ID} {
+		m, _ := st.GetMachine(ctx, id)
+		m.ObservedTalosVersion = startTalos
+		if err := st.UpdateMachine(ctx, m); err != nil {
+			t.Fatalf("UpdateMachine %s: %v", id, err)
+		}
+	}
 	upgA, err := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 		ClusterId:          cID,
-		TargetTalosVersion: "v1.14.10",
-	}))
+		TargetTalosVersion: "v1.14.10", Hold: true, RolloutPolicy: wideWave}))
 	if err != nil {
 		t.Fatalf("UpgradeTalos A: %v", err)
 	}
@@ -520,8 +528,7 @@ func TestMultiMachineOperationProgressWatchAndMembershipValidation(t *testing.T)
 
 	upgB, err := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 		ClusterId:          cID,
-		TargetTalosVersion: "v1.14.11",
-	}))
+		TargetTalosVersion: "v1.14.11", Hold: true, RolloutPolicy: wideWave}))
 	if err != nil {
 		t.Fatalf("UpgradeTalos B: %v", err)
 	}
@@ -542,28 +549,28 @@ func TestMultiMachineOperationProgressWatchAndMembershipValidation(t *testing.T)
 	}
 	requireObservedTalos("after retried terminal callback", "v1.14.11")
 
-	// Overlapping upgrades C (v1.14.11 -> v1.14.12) and D (v1.14.11 -> v1.14.13): D completes first, then C completes.
-	// C MUST NOT roll back v1.14.13 to v1.14.12 because C no longer owns the v1.14.11 transition.
-	upgC, _ := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: cID, TargetTalosVersion: "v1.14.12"}))
-	upgD, _ := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: cID, TargetTalosVersion: "v1.14.13"}))
-	for _, id := range []string{m1ID, m2ID} {
-		_, _ = opsCli.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-			OperationId: upgD.Msg.GetOperation().GetId(), MachineId: id, Status: "SUCCEEDED", ObservedTalosVersion: "v1.14.13",
-		}))
+	// Overlapping upgrades are refused by the store's one-active-rollout constraint (S-0015 R2):
+	// C runs, D is rejected with AlreadyExists while C is active, and C's results are recorded.
+	upgC, err := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: cID, TargetTalosVersion: "v1.14.13", Hold: true, RolloutPolicy: wideWave}))
+	if err != nil {
+		t.Fatalf("UpgradeTalos C: %v", err)
+	}
+	if _, err := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{ClusterId: cID, TargetTalosVersion: "v1.14.12", Hold: true, RolloutPolicy: wideWave})); connect.CodeOf(err) != connect.CodeAlreadyExists {
+		t.Fatalf("overlapping UpgradeTalos D = %v, want AlreadyExists", err)
 	}
 	for _, id := range []string{m1ID, m2ID} {
 		_, _ = opsCli.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-			OperationId: upgC.Msg.GetOperation().GetId(), MachineId: id, Status: "SUCCEEDED", ObservedTalosVersion: "v1.14.12",
+			OperationId: upgC.Msg.GetOperation().GetId(), MachineId: id, Status: "SUCCEEDED", ObservedTalosVersion: "v1.14.13",
 		}))
 	}
 	requireObservedTalos("after overlapping stale upgrade", "v1.14.13")
 
 	// Delayed retry of K8s upgrade A after K8s upgrade B completed MUST NOT roll back KubernetesVersion.
-	k8sA, _ := opsCli.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: cID, TargetK8SVersion: "v1.33.1"}))
+	k8sA, _ := opsCli.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: cID, TargetK8SVersion: "v1.33.1", Hold: true}))
 	_, _ = opsCli.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
 		OperationId: k8sA.Msg.GetOperation().GetId(), Status: "SUCCEEDED", Step: "upgrade_k8s", ObservedK8SVersion: "v1.33.1",
 	}))
-	k8sB, _ := opsCli.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: cID, TargetK8SVersion: "v1.34.0"}))
+	k8sB, _ := opsCli.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: cID, TargetK8SVersion: "v1.34.0", Hold: true}))
 	_, _ = opsCli.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
 		OperationId: k8sB.Msg.GetOperation().GetId(), Status: "SUCCEEDED", Step: "upgrade_k8s", ObservedK8SVersion: "v1.34.0",
 	}))

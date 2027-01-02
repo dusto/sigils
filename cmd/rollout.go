@@ -8,10 +8,12 @@ import (
 	"os"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
 	"github.com/dusto/sigils/gen/proto/sigils/v1/sigilsv1connect"
@@ -492,4 +494,65 @@ func newRolloutPolicyCmd(gf *globalFlags) *cobra.Command {
 
 	cmd.AddCommand(create, get, list, update, del)
 	return cmd
+}
+
+// newClusterHoldCmds builds `cluster hold` and `cluster release`.
+func newClusterHoldCmds(gf *globalFlags) []*cobra.Command {
+	var cluster, reason, until string
+	hold := &cobra.Command{
+		Use:   "hold",
+		Short: "Hold declarative rollouts for a cluster (until released, --until, or a desired change)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cli, err := newRolloutClients(gf)
+			if err != nil {
+				return err
+			}
+			id, err := cli.clusterID(cmd.Context(), cluster)
+			if err != nil {
+				return err
+			}
+			req := &sigilsv1.SetClusterRolloutHoldRequest{ClusterId: id, Hold: true, Reason: reason}
+			if until != "" {
+				d, err := time.ParseDuration(until)
+				if err != nil {
+					return fmt.Errorf("--until: %w", err)
+				}
+				req.Until = timestamppb.New(time.Now().Add(d))
+			}
+			resp, err := cli.rollout.SetClusterRolloutHold(cmd.Context(), connect.NewRequest(req))
+			if err != nil {
+				return err
+			}
+			return printProto(cmd, resp.Msg)
+		},
+	}
+	hold.Flags().StringVar(&cluster, "cluster", "", "Cluster ID or name")
+	hold.Flags().StringVar(&reason, "reason", "", "Why declarative rollouts are held")
+	hold.Flags().StringVar(&until, "until", "", "Release automatically after this duration (e.g. 24h)")
+	_ = hold.MarkFlagRequired("cluster")
+	_ = hold.MarkFlagRequired("reason")
+
+	var relCluster string
+	release := &cobra.Command{
+		Use:   "release",
+		Short: "Release a cluster's rollout hold",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cli, err := newRolloutClients(gf)
+			if err != nil {
+				return err
+			}
+			id, err := cli.clusterID(cmd.Context(), relCluster)
+			if err != nil {
+				return err
+			}
+			if _, err := cli.rollout.SetClusterRolloutHold(cmd.Context(), connect.NewRequest(&sigilsv1.SetClusterRolloutHoldRequest{ClusterId: id})); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), "hold released")
+			return err
+		},
+	}
+	release.Flags().StringVar(&relCluster, "cluster", "", "Cluster ID or name")
+	_ = release.MarkFlagRequired("cluster")
+	return []*cobra.Command{hold, release}
 }

@@ -227,8 +227,7 @@ func TestPhase5EndToEndChainedEnrichmentCELStage2AndFailureDomainUpgrade(t *test
 	upgResp, err := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 		ClusterId:          clusterID,
 		TargetTalosVersion: "v1.14.9",
-		FailureDomainKind:  "cab-pair",
-	}))
+		FailureDomainKind:  "cab-pair", Hold: true}))
 	if err != nil {
 		t.Fatalf("UpgradeTalos: %v", err)
 	}
@@ -255,8 +254,7 @@ func TestPhase5EndToEndChainedEnrichmentCELStage2AndFailureDomainUpgrade(t *test
 	// 5. Orchestrated Kubernetes upgrade records observed versions; desired stays IaC-owned (S-0015 R1).
 	if _, err := opsCli.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{
 		ClusterId:        clusterID,
-		TargetK8SVersion: "v1.33.1",
-	})); err != nil {
+		TargetK8SVersion: "v1.33.1", Hold: true})); err != nil {
 		t.Fatalf("UpgradeKubernetes: %v", err)
 	}
 	gotC, _ := clusterCli.GetCluster(ctx, connect.NewRequest(&sigilsv1.GetClusterRequest{Id: clusterID}))
@@ -377,10 +375,11 @@ func TestRemoteMoveCommitsMembershipOnlyOnMaintenanceReady(t *testing.T) {
 
 	// Complete the first move before dispatching the subsequent move back to srcID.
 	if _, err := opsCli.ReportOperationProgress(ctx, connect.NewRequest(&sigilsv1.ReportOperationProgressRequest{
-		OperationId: opID,
-		MachineId:   mID,
-		Status:      "SUCCEEDED",
-		Step:        "apply_destination",
+		OperationId:          opID,
+		MachineId:            mID,
+		Status:               "SUCCEEDED",
+		Step:                 "apply_destination",
+		ObservedTalosVersion: "v1.14.9",
 	})); err != nil {
 		t.Fatalf("ReportOperationProgress(SUCCEEDED): %v", err)
 	}
@@ -388,8 +387,7 @@ func TestRemoteMoveCommitsMembershipOnlyOnMaintenanceReady(t *testing.T) {
 	// Verify UpgradeTalos populates secret-free target-version upgrade_targets (NOT cluster's old version).
 	upgResp, err := opsCli.UpgradeTalos(ctx, connect.NewRequest(&sigilsv1.UpgradeTalosRequest{
 		ClusterId:          dstID,
-		TargetTalosVersion: "v1.14.10",
-	}))
+		TargetTalosVersion: "v1.14.10", Hold: true}))
 	if err != nil {
 		t.Fatalf("UpgradeTalos: %v", err)
 	}
