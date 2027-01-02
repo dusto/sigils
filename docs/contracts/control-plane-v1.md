@@ -88,9 +88,17 @@
 - `ReconcileCluster`
 - `DecommissionMachine` (idempotent drain + etcd leave + Talos reset)
 - `MoveMachine` (guarded by `cluster_locked` / `managed_by` unless `force=true` — `S-0005 R3`)
-- `UpgradeTalos`, `UpgradeKubernetes` (Phase 5 failure-domain-aware rolling upgrades); targets are checked before any wave is planned: one minor at a time, no Kubernetes minor downgrade, SDK upgrade path, and the other component's compatibility ("upgrade Talos/Kubernetes first"). Finished upgrades record observed versions only (per-machine `observed_talos_version`, and `observed_k8s_version` on every covered machine after `upgrade-k8s`) and never write the cluster's desired versions, for every executor (`S-0014 R1`, `S-0014 R2`, `S-0015 R1`)
+- `UpgradeTalos`, `UpgradeKubernetes` start imperative rollouts (`trigger = imperative`, same lock, planner, and gates as declarative rollouts; the response carries the `Rollout` and the first wave's `Operation`). `failure_domain_kind` / `max_concurrency_per_domain` map to a single-level policy and are mutually exclusive with `rollout_policy_id` / `rollout_policy`; a target other than desired needs `hold`; `max_unavailable` and `ignore_window` override the policy; a second upgrade while a rollout is active fails with `AlreadyExists` (`S-0015 R2`, `S-0015 R3`). Targets are checked before any wave is planned: one minor at a time, no Kubernetes minor downgrade, SDK upgrade path, and the other component's compatibility ("upgrade Talos/Kubernetes first"). Finished upgrades record observed versions only (per-machine `observed_talos_version`, and `observed_k8s_version` on every covered machine after `upgrade-k8s`) and never write the cluster's desired versions, for every executor (`S-0014 R1`, `S-0014 R2`, `S-0015 R1`)
 - `ReportOperationProgress` (callback RPC for remote/Temporal executors to update step state, `applied_config_hash`, `observed_talos_version`, `observed_k8s_version`, `observed_schematic_id`)
 - `GetOperation`, `ListOperations`, `WatchOperation` (server-streaming progress events; the stream ends with an event carrying the operation's terminal status, which can differ from the status of the executor report that ended it, e.g. `FAILED` after a rejected upgrade pair; nothing is sent after it, even progress events that were published late)
+
+### `RolloutService` *(declarative rollouts — `S-0015 R1`–`R8`)*
+- `PlanRollout` *(admin, operator, viewer)*: read-only dry run with optional hypothetical targets, an existing or inline policy, or the legacy failure-domain mapping; returns waves, hop chains, skipped machines, and violations with `S-0014` reason codes
+- `CreateRolloutPolicy`, `UpdateRolloutPolicy`, `DeleteRolloutPolicy` *(admin, operator, audited)*; `GetRolloutPolicy`, `ListRolloutPolicies` *(admin, operator, viewer)*. Specs are JSON or YAML, strictly validated, and never contain version fields; attached policies cannot be deleted
+- `GetRollout`, `ListRollouts`, `WatchRollout` *(admin, operator, viewer; `WatchRollout` streams on change and closes on drain, `S-0013 R1`)*
+- `ApproveRollout`, `PauseRollout`, `ResumeRollout`, `AbortRollout` (suppresses the target), `RetryRollout` (clears a suppression), `RetryRolloutMachine`, `SkipRolloutMachine`, `SetClusterRolloutHold` *(admin, operator, audited)*
+- `Cluster.rollout_policy_id` and `MachinePool.rollout_policy_id` attach policies; `Cluster.rollout_status` is read-only observed status (observed versions, drift, suppression, active rollout, hold)
+- `SchematicRule.extensions` / `overlay` declare required Image Factory artifacts; `VersionService.ImportTalosArtifacts` *(admin, audited)* records them for manual releases and `GetTalosRelease` reports `artifacts_synced_at`
 
 ### `VersionService` *(Talos/Kubernetes version matrix — `S-0014 R1`–`R4`)*
 - `ListVersions` *(any authenticated)*: known Talos and Kubernetes releases with SDK-computed support (`supported`, `needs_sigils_upgrade`, Kubernetes range per Talos minor / Talos minors per Kubernetes release), the SDK version and Talos ceiling, and the resolved default
@@ -112,7 +120,8 @@
 | Unsupported Talos/Kubernetes pair, minor-skipping or cross-minor-downgrade upgrade, SDK-denied Talos upgrade path, or malformed version | `CodeInvalidArgument` |
 | Talos above the SDK ceiling, "upgrade the other component first", unknown patch in a synced minor, or unusable default pair | `CodeFailedPrecondition` |
 | Unknown resource ID or identifier | `CodeNotFound` |
-| Duplicate unique name or `(kind, value)` identifier | `CodeAlreadyExists` |
+| Duplicate unique name or `(kind, value)` identifier, or an imperative upgrade while a rollout is active | `CodeAlreadyExists` |
+| Required extension/overlay proven absent for the target release (`missing_extension`), imperative target other than desired without `hold`, or an action not allowed in the rollout's state | `CodeFailedPrecondition` |
 
 ## Changelog
 
@@ -122,3 +131,4 @@
 | 2026-12-29 | Added additive `proto/sigils/v1/options.proto` (`sigils.v1.rpc_auth`) method options across all 81 `sigils.v1` RPCs (`S-0012 R1`–`R4`) |
 | 2026-12-30 | Added Kubernetes `/healthz` and `/readyz` HTTP probes, dynamic `grpc.health.v1.Health`, and zero-downtime TLS/mTLS and config hot-reload (`S-0013 R1`–`R3`) |
 | 2027-01-01 | Added `VersionService` (8 RPCs) and SDK-derived version checks on `CreateCluster`, `ImportCluster`, `UpdateCluster`, `UpgradeTalos`, and `UpgradeKubernetes` (`S-0014 R1`–`R4`) |
+| 2027-01-02 | Added `RolloutService` (17 RPCs), `VersionService.ImportTalosArtifacts`, rollout policy attachments, `Cluster.rollout_status`, `SchematicRule` artifact requirements; `UpgradeTalos` / `UpgradeKubernetes` create rollouts (`S-0015 R1`–`R8`) |

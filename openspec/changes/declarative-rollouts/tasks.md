@@ -34,7 +34,7 @@ One PR per slice, stacked in order. Each slice ships the metrics for the code it
    `SetClusterRolloutHold`; pause/resume/abort/retry CLI. Adds `sigils_rollout_rejections_total`.
 10. [ ] Kubernetes version reconciliation: cluster-wide `UPGRADE_KUBERNETES` rollouts ordered by the §2 SDK rule, with
     observed Kubernetes recorded on success.
-11. [ ] Ops docs: `docs/operations/prometheus/rollout-rules.yaml`, dashboard JSON, `docs/operations/rollouts.md`,
+11. [x] Ops docs: `docs/operations/prometheus/rollout-rules.yaml`, dashboard JSON, `docs/operations/rollouts.md`,
     `docs/design/rollouts.md`, metrics reference in `docs/design/system-overview.md`, contract updates.
 12. [ ] Integration scenarios on the multi-container Talos harness, each asserting metric deltas and ending with
     `sigils_rollout_safety_violations_total == 0`.
