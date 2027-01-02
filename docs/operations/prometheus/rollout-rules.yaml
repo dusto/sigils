@@ -1,0 +1,156 @@
+# Example alerts for Sigils declarative, topology-aware rollouts (S-0015).
+# See docs/operations/rollouts.md. State gauges (drift, rollout state, budget, health) come from a
+# scrape-time collector and every replica reports the same values, so they are aggregated with
+# max by (cluster, ...). Counters and histograms are emitted by the replica that observed the
+# event and are aggregated with sum.
+#
+# Thresholds assume the default reconcile.interval of 30s and reconcile.health_probe_interval of
+# 1m; adjust the 150s (5 x 30s) and 180s (3 x 1m) constants if you change them. Clusters whose
+# policy trigger is maintenance_window may legitimately drift for days: SigilsDriftNotReconciling
+# excludes them, and SigilsDriftOutsideWindowTooLong covers them with a longer threshold.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: sigils-rollouts
+  labels:
+    app.kubernetes.io/name: sigils
+spec:
+  groups:
+    - name: sigils-rollouts
+      rules:
+        # Drift exists and nothing is acting on it: the controller is broken.
+        - alert: SigilsDriftNotReconciling
+          expr: |
+            max by (cluster, kind) (sigils_cluster_drift_age_seconds) > 3600
+            unless on (cluster) max by (cluster) (sigils_rollouts_active) > 0
+            unless on (cluster) max by (cluster) (sigils_cluster_rollout_hold) > 0
+            unless on (cluster) max by (cluster) (sigils_cluster_target_suppressed) > 0
+            unless on (cluster) max by (cluster) (sigils_cluster_rollout_trigger{trigger=~"manual|maintenance_window"}) > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Cluster {{ $labels.cluster }} has unreconciled {{ $labels.kind }} drift with no active rollout"
+            description: "Observed state has differed from desired for over an hour, the policy is automatic, and nothing holds or suppresses it. Check the rollout controller logs and sigils_reconcile_last_success_timestamp_seconds."
+
+        - alert: SigilsDriftOutsideWindowTooLong
+          expr: |
+            max by (cluster, kind) (sigils_cluster_drift_age_seconds) > 8 * 86400
+            and on (cluster) max by (cluster) (sigils_cluster_rollout_trigger{trigger="maintenance_window"}) > 0
+          for: 1h
+          labels:
+            severity: ticket
+          annotations:
+            summary: "Cluster {{ $labels.cluster }} has waited over a week for a maintenance window"
+            description: "Drift on a maintenance-window cluster has persisted longer than any weekly window. Check the policy's windows and `sigils rollout list --cluster {{ $labels.cluster }} --active`."
+
+        - alert: SigilsReprovisionAwaitingApproval
+          expr: max by (cluster) (sigils_cluster_lagging_machines{status="awaiting_reprovision"}) > 0
+          for: 1h
+          labels:
+            severity: ticket
+          annotations:
+            summary: "Cluster {{ $labels.cluster }} has machines waiting for reprovision approval"
+            description: "Approve with `sigils rollout approve <rollout-id> --machine <id>` or skip them. Only these machines are held; the rest of the rollout proceeds."
+
+        - alert: SigilsCatchUpStuck
+          expr: |
+            max by (cluster) (sigils_cluster_lagging_machines{status="catching_up"}) > 0
+            unless on () sum(increase(sigils_rollout_catchup_hops_total[6h])) > 0
+          for: 6h
+          labels:
+            severity: warning
+          annotations:
+            summary: "Catch-up hops in {{ $labels.cluster }} have not advanced for 6h"
+            description: "A lagging machine is mid-chain but no hop finished. Check the machine's health and sync status (a hop waits for the re-rendered config to be in_sync)."
+
+        - alert: SigilsRolloutMissingExtension
+          expr: max by (cluster) (sigils_rollout_blocked_violations{constraint=~"missing_extension|extension_data_missing"}) > 0
+          for: 1h
+          labels:
+            severity: ticket
+          annotations:
+            summary: "Rollout in {{ $labels.cluster }} is blocked on Image Factory extension/overlay availability"
+            description: "Fix the SchematicRule, run `sigils versions sync`, or `sigils versions import-artifacts` for the target release. `sigils rollout get` names the machines and artifacts."
+
+        # By definition (S-0015 R5), paused needs a human.
+        - alert: SigilsRolloutPaused
+          expr: max by (cluster, kind) (sigils_rollouts_active{state="paused"}) == 1
+          for: 5m
+          labels:
+            severity: page
+          annotations:
+            summary: "{{ $labels.kind }} rollout in {{ $labels.cluster }} is paused"
+            description: "A failure could not be verified safe (wave_failed, canary_unrecovered, safety_violation) or an operator paused it. Inspect `sigils rollout get`, then resume, retry, skip, or abort."
+
+        - alert: SigilsRolloutBlockedTooLong
+          expr: max by (cluster, kind) (sigils_rollout_state_age_seconds{state="blocked"}) > 3600
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.kind }} rollout in {{ $labels.cluster }} has been blocked for over an hour"
+            description: "Blocked rollouts resume on their own once constraints allow a wave. See sigils_rollout_blocked_violations for the constraint."
+
+        # 2 x health.timeout (15m) x max hops (3).
+        - alert: SigilsRolloutStalled
+          expr: |
+            max by (cluster, kind) (sigils_rollouts_active{state="progressing"}) == 1
+            and max by (cluster, kind) (changes(sigils_rollout_progress_ratio[90m])) == 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.kind }} rollout in {{ $labels.cluster }} has made no progress for 90m"
+            description: "The rollout is progressing but no machine finished. Check the in-flight operations with `sigils rollout get`."
+
+        - alert: SigilsRolloutAborted
+          expr: sum by (kind) (increase(sigils_rollouts_completed_total{outcome="aborted"}[1h])) > 0
+          labels:
+            severity: ticket
+          annotations:
+            summary: "A {{ $labels.kind }} rollout was aborted"
+            description: "A canary fell back, or an operator aborted. The target stays suppressed until desired changes or `sigils rollout retry --cluster <cluster>`."
+
+        # Must always be 0: any increment is a bug (S-0015 R4).
+        - alert: SigilsRolloutSafetyViolation
+          expr: sum by (cluster, constraint) (increase(sigils_rollout_safety_violations_total[5m])) > 0
+          labels:
+            severity: page
+          annotations:
+            summary: "Rollout safety self-check breached {{ $labels.constraint }} in {{ $labels.cluster }}"
+            description: "In-flight work exceeded the policy's budget or control-plane limit. The rollout paused itself. This indicates a Sigils bug; capture the controller logs."
+
+        - alert: SigilsReconcileLoopStalled
+          expr: time() - max(sigils_reconcile_last_success_timestamp_seconds) > 150
+          for: 5m
+          labels:
+            severity: page
+          annotations:
+            summary: "The Sigils reconcile loop has not completed a successful tick for over 5 intervals"
+            description: "Neither machine reconciliation nor rollouts are advancing. Check reconcile.disabled and the server logs."
+
+        - alert: SigilsHealthObserverStale
+          expr: max by (cluster) (sigils_machine_health_oldest_observation_seconds) > 180
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Machine health in {{ $labels.cluster }} is stale"
+            description: "The Talos health observer has not probed some machines for over 3 probe intervals. Rollouts re-plan from health, so budgets may be computed from stale data."
+
+        - alert: SigilsEtcdNoMargin
+          expr: max by (cluster) (sigils_etcd_quorum_margin) == 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "etcd in {{ $labels.cluster }} has no quorum margin"
+            description: "No control-plane node can be disrupted; control-plane waves block until an unhealthy control plane recovers. Single-node control planes always report 0."
+
+        - alert: SigilsRolloutLeaseFlapping
+          expr: sum(rate(sigils_rollout_lease_events_total{event="lost"}[15m])) > 0.1
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Rollout leases are being lost between Sigils replicas"
+            description: "Operator actions and controller writes keep conflicting, or replicas stall longer than the lease TTL. Check replica health and database latency."

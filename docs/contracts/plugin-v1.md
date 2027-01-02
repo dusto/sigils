@@ -47,7 +47,7 @@ Implemented in-process (`local` executor inside Sigils core — `S-0008 R2`), as
 ### RPCs
 
 - **`StartOperation(StartOperationRequest) returns (StartOperationResponse)`**
-  - Request fields: `operation_id`, `kind` (`APPLY_CONFIG` | `BOOTSTRAP_CLUSTER` | `DECOMMISSION_MACHINE` | `MOVE_MACHINE` | `UPGRADE_TALOS` | `UPGRADE_KUBERNETES`), `cluster_id`, `machine_ids[]`, `desired_config_hash`, `apply_mode` (`NO_REBOOT` | `AUTO` | `STAGED` | `REBOOT` | `TRY`), `try_timeout_seconds`, `insecure_maintenance_mode`, `dry_run`, `failure_domain_kind`, `target_version`, `callback_endpoint`.
+  - Request fields: `operation_id`, `kind` (`APPLY_CONFIG` | `BOOTSTRAP_CLUSTER` | `DECOMMISSION_MACHINE` | `MOVE_MACHINE` | `UPGRADE_TALOS` | `UPGRADE_KUBERNETES`), `cluster_id`, `machine_ids[]`, `desired_config_hash`, `apply_mode` (`NO_REBOOT` | `AUTO` | `STAGED` | `REBOOT` | `TRY`), `try_timeout_seconds`, `insecure_maintenance_mode`, `dry_run`, `failure_domain_kind`, `target_version`, `callback_endpoint`, `max_concurrency_per_domain`. Rollout waves arrive as ordinary `UPGRADE_TALOS` / `UPGRADE_KUBERNETES` operations whose `machine_ids` are exactly the wave and whose `progress.upgrade_targets` carry the resolved per-machine installer for the current hop; executors must upgrade exactly those machines and never compute topology, version, hop, or artifact policy (`S-0015 R3`).
   - Response fields: `external_execution_id` (e.g., Temporal `workflow_id`), `external_run_id`, `accepted_at`.
 - **`GetOperationStatus(GetOperationStatusRequest) returns (OperationStatus)`**
   - Returns current state (`PENDING` | `RUNNING` | `WAITING_APPROVAL` | `SUCCEEDED` | `FAILED` | `CANCELLED`), per-machine step statuses, and error detail.
