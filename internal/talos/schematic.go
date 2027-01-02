@@ -2,6 +2,7 @@ package talos
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -14,6 +15,11 @@ type ResolvedSchematic struct {
 	SchematicID    string
 	InstallerImage string
 	MatchedRule    string
+	// MatchedRuleID, Extensions, and Overlay come from the winning SchematicRule; a pool or
+	// cluster-default schematic declares no required artifacts (S-0015 R7).
+	MatchedRuleID string
+	Extensions    []string
+	Overlay       string
 }
 
 // ResolveSchematic selects the highest-precedence SchematicRule for a machine (S-0006 R1).
@@ -32,6 +38,7 @@ func ResolveSchematic(
 		priority  int
 		name      string
 		schematic string
+		rule      *store.SchematicRule
 	}
 
 	var matched []candidate
@@ -39,36 +46,37 @@ func ResolveSchematic(
 		switch r.ScopeKind {
 		case "machine":
 			if machine != nil && r.MachineID != nil && *r.MachineID == machine.ID {
-				matched = append(matched, candidate{scopeRank: 5, priority: r.Priority, name: r.Name, schematic: r.SchematicID})
+				matched = append(matched, candidate{scopeRank: 5, priority: r.Priority, name: r.Name, schematic: r.SchematicID, rule: r})
 			}
 		case "machine_pool":
 			if machine != nil && machine.PoolID != nil && r.PoolID != nil && *r.PoolID == *machine.PoolID {
-				matched = append(matched, candidate{scopeRank: 4, priority: r.Priority, name: r.Name, schematic: r.SchematicID})
+				matched = append(matched, candidate{scopeRank: 4, priority: r.Priority, name: r.Name, schematic: r.SchematicID, rule: r})
 			} else if pool != nil && r.PoolID != nil && *r.PoolID == pool.ID {
-				matched = append(matched, candidate{scopeRank: 4, priority: r.Priority, name: r.Name, schematic: r.SchematicID})
+				matched = append(matched, candidate{scopeRank: 4, priority: r.Priority, name: r.Name, schematic: r.SchematicID, rule: r})
 			}
 		case "label_selector":
 			if r.ClusterID != nil && *r.ClusterID != "" && *r.ClusterID != cluster.ID {
 				continue
 			}
 			if inventory.MatchesSelector(effectiveLabels, r.Selector) {
-				matched = append(matched, candidate{scopeRank: 3, priority: r.Priority, name: r.Name, schematic: r.SchematicID})
+				matched = append(matched, candidate{scopeRank: 3, priority: r.Priority, name: r.Name, schematic: r.SchematicID, rule: r})
 			}
 		case "topology_node":
 			if r.TopologyNodeID != nil {
 				if _, ok := ancestorIDs[*r.TopologyNodeID]; ok {
-					matched = append(matched, candidate{scopeRank: 2, priority: r.Priority, name: r.Name, schematic: r.SchematicID})
+					matched = append(matched, candidate{scopeRank: 2, priority: r.Priority, name: r.Name, schematic: r.SchematicID, rule: r})
 				}
 			}
 		case "cluster":
 			if r.ClusterID != nil && *r.ClusterID == cluster.ID {
-				matched = append(matched, candidate{scopeRank: 1, priority: r.Priority, name: r.Name, schematic: r.SchematicID})
+				matched = append(matched, candidate{scopeRank: 1, priority: r.Priority, name: r.Name, schematic: r.SchematicID, rule: r})
 			}
 		}
 	}
 
 	schematicID := cluster.DefaultSchematicID
 	matchedRule := ""
+	var winner *store.SchematicRule
 	if pool != nil && pool.SchematicID != "" {
 		schematicID = pool.SchematicID
 		matchedRule = "pool:" + pool.Name
@@ -86,13 +94,20 @@ func ResolveSchematic(
 		})
 		schematicID = matched[0].schematic
 		matchedRule = matched[0].name
+		winner = matched[0].rule
 	}
 
-	return ResolvedSchematic{
+	out := ResolvedSchematic{
 		SchematicID:    schematicID,
 		InstallerImage: BuildInstallerImage(cluster.InstallerRegistry, schematicID, cluster.TalosVersion),
 		MatchedRule:    matchedRule,
 	}
+	if winner != nil {
+		out.MatchedRuleID = winner.ID
+		out.Extensions = slices.Clone(winner.Extensions)
+		out.Overlay = winner.Overlay
+	}
+	return out
 }
 
 // BuildInstallerImage constructs the Talos installer OCI reference from registry, schematic ID, and version.

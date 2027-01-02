@@ -34,8 +34,10 @@ listener (default `:8888`), resolving machines by any registered identifier quer
 parameter (`uuid`, `mac`, `fqdn`, `instance_id`, `provider_id`, `serial`) without
 panicking on omitted parameters, returning Talos `v1.14+` multi-doc
 `application/yaml` with `X-Sigils-Config-Hash`, and safely recording unknown hosts as
-`discovered` when `auto_discover` is enabled.
-(Constrained by: `S-0003 R2`, `S-0004 R2`, `S-0006 R1`)
+`discovered` when `auto_discover` is enabled. Served configs follow the same observed-version
+contract as `RenderMachineConfig`; a machine that has never reported a version renders against
+the cluster's desired versions.
+(Constrained by: `S-0003 R2`, `S-0004 R2`, `S-0006 R1`, `S-0015 R1`)
 
 #### Scenario: Lookup by MAC without UUID parameter
 - **WHEN** a booting host requests `GET /machineconfig?mac=aa:bb:cc:dd:ee:02`

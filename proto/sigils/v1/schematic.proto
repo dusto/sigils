@@ -19,6 +19,10 @@ message SchematicRule {
   int32 priority = 11;
   google.protobuf.Timestamp created_at = 12;
   google.protobuf.Timestamp updated_at = 13;
+  // Image Factory system extensions and overlay the schematic requires. Rollouts only upgrade a
+  // machine when each is recorded as published for the target Talos release (S-0015 R7).
+  repeated string extensions = 14;
+  string overlay = 15;
 }
 
 message CreateSchematicRuleRequest {
@@ -32,6 +36,8 @@ message CreateSchematicRuleRequest {
   string machine_id = 8;
   string schematic_id = 9;
   int32 priority = 10;
+  repeated string extensions = 11;
+  string overlay = 12;
 }
 
 message CreateSchematicRuleResponse {
@@ -56,6 +62,9 @@ message UpdateSchematicRuleRequest {
   string machine_id = 9;
   string schematic_id = 10;
   int32 priority = 11;
+  // Replace the rule's required extensions and overlay (like selector, always written).
+  repeated string extensions = 12;
+  string overlay = 13;
 }
 
 message UpdateSchematicRuleResponse {
@@ -76,6 +85,8 @@ message ResolveMachineSchematicResponse {
   string schematic_id = 1;
   string installer_image = 2;
   string matched_rule = 3;
+  repeated string extensions = 4;
+  string overlay = 5;
 }
 
 service SchematicService {

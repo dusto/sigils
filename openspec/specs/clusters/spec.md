@@ -13,12 +13,16 @@ and `revision`, rather than storing plaintext static YAML configs. When `talos_v
 `kubernetes_version` are both omitted the resolved global default is used; when only one is given the
 other is the newest known release supported with it. The resulting pair (and any pair produced by
 `UpdateCluster`) SHALL pass the SDK compatibility check before anything is persisted, and the stored
-cluster versions act as the per-cluster override of the global default. When a cluster has assigned
-machines, `UpdateCluster` SHALL also check each changed version against the original cluster's upgrade
-path before committing the edit, and SHALL refuse version edits with `CodeFailedPrecondition` while an
-`UPGRADE_TALOS` or `UPGRADE_KUBERNETES` operation on the cluster is in progress. Empty clusters may
-select any supported pair.
-(Constrained by: `S-0002 R2`, `S-0005 R1`, `S-0006 R1`, `S-0014 R1`, `S-0014 R2`, `S-0014 R3`, `S-0014 R4`)
+cluster versions are the IaC-owned desired versions and the per-cluster override of the global default;
+the global default applies only when a cluster is created. When a cluster has assigned machines,
+`UpdateCluster` SHALL path-check the edit against the lowest observed version of the cluster's machines
+(machines more than one minor behind the current desired Talos version, which are being caught up, are
+excluded; the stored desired version is used only when nothing has been observed), SHALL require that an
+SDK-valid Talos/Kubernetes order exists when both change, and SHALL reject with `CodeFailedPrecondition`
+(`missing_extension`) a Talos target for which recorded artifact data proves that an extension or overlay
+required by a machine's `SchematicRule` is absent. Version edits SHALL be accepted while an upgrade or
+rollout on the cluster is in progress. Empty clusters may select any supported pair.
+(Constrained by: `S-0002 R2`, `S-0005 R1`, `S-0006 R1`, `S-0014 R1`, `S-0014 R2`, `S-0014 R3`, `S-0014 R4`, `S-0015 R1`, `S-0015 R6`, `S-0015 R7`)
 
 #### Scenario: Generate v2 cluster with encrypted secrets bundle
 - **WHEN** a new cluster is created
@@ -36,9 +40,17 @@ select any supported pair.
 - **WHEN** a cluster with an assigned machine on Talos `v1.12.4` and Kubernetes `v1.33.0` is edited to use Talos `v1.14.9` or Kubernetes `v1.35.2`
 - **THEN** the edit fails with `CodeInvalidArgument` and the machine still renders the original versions
 
-#### Scenario: Version edits wait for a running upgrade
+#### Scenario: The lowest observed machine bounds the edit
+- **WHEN** a cluster's desired Talos is `v1.13.5`, one worker still observes `v1.12.4`, and `UpdateCluster` sets `v1.14.9`
+- **THEN** the edit fails with `CodeInvalidArgument` (`minor_skip`), while a worker two minors behind (being caught up) does not lower the baseline
+
+#### Scenario: Version edits are accepted mid-upgrade
 - **WHEN** `UpdateCluster` changes `talos_version` while an `UpgradeKubernetes` operation on the cluster is still running
-- **THEN** the edit fails with `CodeFailedPrecondition`; edits that leave both versions unchanged still succeed
+- **THEN** the edit succeeds; machines keep rendering their observed versions until they are upgraded
+
+#### Scenario: Edit rejected when a required extension is absent
+- **WHEN** `UpdateCluster` raises `talos_version` to `v1.14.9`, a machine's `SchematicRule` requires `siderolabs/nvidia-container-toolkit`, and the synced artifacts for `v1.14.9` do not list it
+- **THEN** the edit fails with `CodeFailedPrecondition` (`missing_extension`) naming the machine, the extension, and the release, and nothing is persisted; with no artifact data for `v1.14.9` the edit is accepted
 
 ### Requirement: Transactional single-cluster membership invariant
 The system SHALL dynamically match machines to clusters via `controlplane_selector`
@@ -86,11 +98,18 @@ merged into the single Talos-generated `KubeNodeConfig`, preserving its other fi
 
 ### Requirement: Image Factory SchematicRules
 The system SHALL resolve each machine's Talos installer image by combining
-`cluster.talos_version` and `cluster.installer_registry` with the highest-precedence
+the Talos version being installed or rendered and `cluster.installer_registry` with the highest-precedence
 matching `SchematicRule` (`cluster`, `topology_node`, `label_selector`, `machine_pool`,
-or `machine`).
-(Constrained by: `S-0006 R1`)
+or `machine`). A rule MAY declare the system `extensions` and `overlay` its schematic requires;
+creating a rule, or changing a rule's requirements, SHALL fail with `CodeFailedPrecondition`
+(`missing_extension`) when recorded artifact data for the desired Talos version of a cluster with a
+machine the rule resolves proves a required artifact absent.
+(Constrained by: `S-0006 R1`, `S-0015 R7`)
 
 #### Scenario: Cluster version bump preserves hardware schematic
 - **WHEN** `cluster.talos_version` is updated from `v1.14.0` to `v1.14.1`
-- **THEN** a GPU worker matched to an NVIDIA `SchematicRule` resolves to `<installer_registry>/installer/<nvidia-schematic-id>:v1.14.1`
+- **THEN** a GPU worker matched to an NVIDIA `SchematicRule` resolves to `<installer_registry>/installer/<nvidia-schematic-id>:v1.14.1` as its upgrade target
+
+#### Scenario: Rule requiring an unpublished extension
+- **WHEN** a rule requiring `siderolabs/nvidia-container-toolkit` is created for a GPU worker whose cluster desires Talos `v1.14.9` and the synced artifacts of `v1.14.9` do not list it
+- **THEN** the call fails with `CodeFailedPrecondition` naming the machine and the extension, and the rule is not stored

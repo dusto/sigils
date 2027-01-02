@@ -23,7 +23,6 @@ import (
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
 	"github.com/dusto/sigils/internal/inventory"
 	"github.com/dusto/sigils/internal/store"
-	"github.com/dusto/sigils/internal/versions"
 )
 
 // RenderStage controls two-phase patch gating (S-0006 R3).
@@ -62,8 +61,9 @@ type RenderResult struct {
 
 // Engine executes the deterministic 7-stage Talos v1.14+ multi-document render pipeline (S-0006 R1..R4).
 type Engine struct {
-	store store.Store
-	km    sigilscrypto.KeyManager
+	store         store.Store
+	km            sigilscrypto.KeyManager
+	renderMetrics *RenderMetrics
 }
 
 // NewEngine returns a Talos configuration rendering Engine.
@@ -77,8 +77,11 @@ func (e *Engine) WithStore(s store.Store) *Engine {
 	if e == nil {
 		return nil
 	}
-	return &Engine{store: s, km: e.km}
+	return &Engine{store: s, km: e.km, renderMetrics: e.renderMetrics}
 }
+
+// SetRenderMetrics configures the render version fallback counter (nil disables it).
+func (e *Engine) SetRenderMetrics(m *RenderMetrics) { e.renderMetrics = m }
 
 // RenderBootstrapConfig executes Stage-1 rendering (excluding post_enrich patches) (S-0006 R3).
 func (e *Engine) RenderBootstrapConfig(ctx context.Context, clusterID, role string, coarseLabels map[string]string, topologyNodeID, providerType string) (*RenderResult, error) {
@@ -211,12 +214,16 @@ func (e *Engine) RenderMachineConfig(ctx context.Context, machineID string) (*Re
 }
 
 func (e *Engine) render(ctx context.Context, cluster *store.Cluster, m *store.Machine, pool *store.MachinePool, stage RenderStage) (*RenderResult, error) {
-	// State restored from a newer build may exceed this SDK's ceiling (S-0014 R3).
-	if cluster.TalosVersion != "" {
-		if err := versions.CheckTalosCeiling(versions.CheckNamePair, cluster.TalosVersion); err != nil {
-			return nil, err
-		}
+	// Stage 0 renders the versions the machine actually runs (observed, or desired before
+	// anything is observed); the rendered Talos version must stay within this SDK's ceiling,
+	// including state restored from a newer build (S-0006 R1, S-0014 R3, S-0015 R1).
+	rv, err := e.RenderVersions(ctx, cluster, m)
+	if err != nil {
+		return nil, err
 	}
+	rendered := *cluster
+	rendered.TalosVersion, rendered.KubernetesVersion = rv.Talos, rv.Kubernetes
+	cluster = &rendered
 	bundle, err := OpenSecretsBundle(ctx, e.km, cluster)
 	if err != nil {
 		return nil, err

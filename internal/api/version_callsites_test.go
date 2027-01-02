@@ -195,10 +195,9 @@ func TestUpdateClusterKeepsSupportedPair(t *testing.T) {
 	}
 }
 
-// TestUpgradeFinalizationKeepsSupportedPair covers the other component moving while an
-// upgrade runs: the API refuses version edits, and finalization refuses to persist a pair
-// the SDK rejects (S-0014 R1).
-func TestUpgradeFinalizationKeepsSupportedPair(t *testing.T) {
+// TestVersionEditsDuringUpgrades covers desired edits while an upgrade runs: they are accepted
+// (render follows observed versions, S-0015 R1), and finalization records observed state only.
+func TestVersionEditsDuringUpgrades(t *testing.T) {
 	ctx := context.Background()
 
 	newCluster := func(t *testing.T, st store.Store, name string) *store.Cluster {
@@ -217,7 +216,7 @@ func TestUpgradeFinalizationKeepsSupportedPair(t *testing.T) {
 		return c
 	}
 
-	t.Run("version edit refused while an upgrade runs", func(t *testing.T) {
+	t.Run("version edit accepted while an upgrade runs", func(t *testing.T) {
 		exec := &spyExecutor{status: "RUNNING"}
 		st, _, srv, _ := newTestControlPlane(t, exec)
 		c := newCluster(t, st, "inflight")
@@ -226,9 +225,9 @@ func TestUpgradeFinalizationKeepsSupportedPair(t *testing.T) {
 		if _, err := ops.UpgradeKubernetes(ctx, connect.NewRequest(&sigilsv1.UpgradeKubernetesRequest{ClusterId: c.ID, TargetK8SVersion: "v1.37.1"})); err != nil {
 			t.Fatalf("UpgradeKubernetes: %v", err)
 		}
-		_, err := clusters.UpdateCluster(ctx, connect.NewRequest(&sigilsv1.UpdateClusterRequest{Id: c.ID, TalosVersion: "v1.13.5"}))
-		if connect.CodeOf(err) != connect.CodeFailedPrecondition {
-			t.Fatalf("code = %v (%v), want FailedPrecondition", connect.CodeOf(err), err)
+		resp, err := clusters.UpdateCluster(ctx, connect.NewRequest(&sigilsv1.UpdateClusterRequest{Id: c.ID, TalosVersion: "v1.13.5"}))
+		if err != nil || resp.Msg.GetCluster().GetTalosVersion() != "v1.13.5" {
+			t.Fatalf("UpdateCluster during an upgrade = %v, %v; want the edit accepted", resp, err)
 		}
 		if _, err := clusters.UpdateCluster(ctx, connect.NewRequest(&sigilsv1.UpdateClusterRequest{Id: c.ID, Endpoint: "https://y:6443"})); err != nil {
 			t.Fatalf("non-version edit during upgrade: %v", err)

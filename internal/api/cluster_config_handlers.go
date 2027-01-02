@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"connectrpc.com/connect"
@@ -13,6 +14,7 @@ import (
 	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
 	sigilscrypto "github.com/dusto/sigils/internal/crypto"
 	"github.com/dusto/sigils/internal/inventory"
+	"github.com/dusto/sigils/internal/rollout"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
 	"github.com/dusto/sigils/internal/versions/catalog"
@@ -20,15 +22,19 @@ import (
 
 // ClusterHandler implements sigilsv1connect.ClusterServiceHandler.
 type ClusterHandler struct {
-	store    store.Store
-	km       sigilscrypto.KeyManager
-	versions *catalog.Catalog
+	store          store.Store
+	km             sigilscrypto.KeyManager
+	versions       *catalog.Catalog
+	rolloutMetrics *rollout.Metrics
 }
 
 // NewClusterHandler constructs or executes NewClusterHandler.
 func NewClusterHandler(s store.Store, km sigilscrypto.KeyManager) *ClusterHandler {
 	return &ClusterHandler{store: s, km: km, versions: catalog.New(s, nil, nil)}
 }
+
+// SetRolloutMetrics configures the metrics recorded by the extension edit gate (nil disables them).
+func (h *ClusterHandler) SetRolloutMetrics(m *rollout.Metrics) { h.rolloutMetrics = m }
 
 // SetVersionCatalog sets the catalog used to resolve and check cluster versions (S-0014).
 func (h *ClusterHandler) SetVersionCatalog(c *catalog.Catalog) {
@@ -248,34 +254,31 @@ func (h *ClusterHandler) updateVersions(ctx context.Context, tx store.Store, c *
 	if err != nil {
 		return err
 	}
-	// An empty cluster can be retargeted. Once machines are assigned, a version
-	// edit can reach them through reconciliation and must obey S-0014 R2.
+	if pair.Talos == c.TalosVersion && pair.Kubernetes == c.KubernetesVersion {
+		return nil
+	}
+	// An empty cluster can be retargeted. Once machines are assigned, the edit is path-checked
+	// against what the machines observably run, not the stored desired versions (S-0014 R2,
+	// S-0015 R6), and an SDK-valid Talos/Kubernetes order must exist. Edits are accepted while an
+	// upgrade or rollout is running: render follows observed versions, and the rollout controller
+	// supersedes the active rollout (S-0015 R1).
 	machines, err := tx.ListMachines(ctx, store.MachineFilter{ClusterID: c.ID})
 	if err != nil {
 		return err
 	}
 	if len(machines) > 0 {
-		if pair.Talos != c.TalosVersion || pair.Kubernetes != c.KubernetesVersion {
-			ops, err := tx.ListOperations(ctx, c.ID)
+		base := observedBaseline(c, machines)
+		if err := rollout.CheckDesiredEdit(h.versions.Checker(), base, rollout.Pair{Talos: pair.Talos, Kubernetes: pair.Kubernetes}); err != nil {
+			return err
+		}
+		if pair.Talos != c.TalosVersion {
+			gaps, err := clusterArtifactGaps(ctx, tx, c, pair.Talos, "")
 			if err != nil {
 				return err
 			}
-			for _, op := range ops {
-				if (op.Kind == "UPGRADE_TALOS" || op.Kind == "UPGRADE_KUBERNETES") && !isTerminalStatus(op.Status) {
-					return connect.NewError(connect.CodeFailedPrecondition,
-						fmt.Errorf("cluster %q has upgrade operation %s in progress; wait for it to finish before editing versions", c.Name, op.ID))
-				}
-			}
-		}
-		checker := h.versions.Checker()
-		if c.TalosVersion != "" && pair.Talos != c.TalosVersion {
-			if err := checker.CheckTalosUpgrade(c.TalosVersion, pair.Talos, c.KubernetesVersion); err != nil {
-				return err
-			}
-		}
-		if c.KubernetesVersion != "" && pair.Kubernetes != c.KubernetesVersion {
-			if err := checker.CheckKubernetesUpgrade(c.TalosVersion, c.KubernetesVersion, pair.Kubernetes); err != nil {
-				return err
+			if len(gaps) > 0 {
+				countArtifactRejections(h.rolloutMetrics, gaps)
+				return missingArtifactsError(gaps)
 			}
 		}
 	}
@@ -557,7 +560,50 @@ func (h *PatchHandler) DeletePatchBinding(ctx context.Context, req *connect.Requ
 
 // SchematicHandler implements sigilsv1connect.SchematicServiceHandler.
 type SchematicHandler struct {
-	store store.Store
+	store          store.Store
+	rolloutMetrics *rollout.Metrics
+}
+
+// SetRolloutMetrics configures the metrics recorded by the extension edit gate (nil disables them).
+func (h *SchematicHandler) SetRolloutMetrics(m *rollout.Metrics) { h.rolloutMetrics = m }
+
+// checkRuleArtifacts rejects a schematic rule write when recorded artifact data proves that a
+// machine resolved by the rule would need an artifact absent for its cluster's desired Talos
+// version (S-0015 R7).
+func (h *SchematicHandler) checkRuleArtifacts(ctx context.Context, tx store.Store, r *store.SchematicRule) error {
+	if len(r.Extensions) == 0 && strings.TrimSpace(r.Overlay) == "" {
+		return nil
+	}
+	clusters, err := tx.ListClusters(ctx)
+	if err != nil {
+		return err
+	}
+	var gaps []machineArtifactGap
+	for _, c := range clusters {
+		if r.ClusterID != nil && *r.ClusterID != "" && *r.ClusterID != c.ID {
+			continue
+		}
+		g, err := clusterArtifactGaps(ctx, tx, c, c.TalosVersion, r.ID)
+		if err != nil {
+			return err
+		}
+		gaps = append(gaps, g...)
+	}
+	if len(gaps) > 0 {
+		countArtifactRejections(h.rolloutMetrics, gaps)
+		return missingArtifactsError(gaps)
+	}
+	return nil
+}
+
+func cleanArtifactNames(in []string) []string {
+	var out []string
+	for _, n := range in {
+		if n = strings.TrimSpace(n); n != "" && !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // NewSchematicHandler constructs or executes NewSchematicHandler.
@@ -576,8 +622,15 @@ func (h *SchematicHandler) CreateSchematicRule(ctx context.Context, req *connect
 		MachineID:      ptrStr(req.Msg.GetMachineId()),
 		SchematicID:    req.Msg.GetSchematicId(),
 		Priority:       int(req.Msg.GetPriority()),
+		Extensions:     cleanArtifactNames(req.Msg.GetExtensions()),
+		Overlay:        strings.TrimSpace(req.Msg.GetOverlay()),
 	}
-	if err := h.store.CreateSchematicRule(ctx, r); err != nil {
+	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+		if err := tx.CreateSchematicRule(ctx, r); err != nil {
+			return err
+		}
+		return h.checkRuleArtifacts(ctx, tx, r)
+	}); err != nil {
 		return nil, toConnectErr(err)
 	}
 	return connect.NewResponse(&sigilsv1.CreateSchematicRuleResponse{Rule: protoSchematicRule(r)}), nil
@@ -618,7 +671,19 @@ func (h *SchematicHandler) UpdateSchematicRule(ctx context.Context, req *connect
 		r.SchematicID = req.Msg.GetSchematicId()
 	}
 	r.Priority = int(req.Msg.GetPriority())
-	if err := h.store.UpdateSchematicRule(ctx, r); err != nil {
+	prevExt, prevOverlay := r.Extensions, r.Overlay
+	r.Extensions = cleanArtifactNames(req.Msg.GetExtensions())
+	r.Overlay = strings.TrimSpace(req.Msg.GetOverlay())
+	if err := h.store.WithTx(ctx, func(tx store.Store) error {
+		if err := tx.UpdateSchematicRule(ctx, r); err != nil {
+			return err
+		}
+		// Only a changed requirement is gated, so unrelated edits of a rule still succeed.
+		if slices.Equal(prevExt, r.Extensions) && prevOverlay == r.Overlay {
+			return nil
+		}
+		return h.checkRuleArtifacts(ctx, tx, r)
+	}); err != nil {
 		return nil, toConnectErr(err)
 	}
 	return connect.NewResponse(&sigilsv1.UpdateSchematicRuleResponse{Rule: protoSchematicRule(r)}), nil
@@ -667,6 +732,8 @@ func (h *SchematicHandler) ResolveMachineSchematic(ctx context.Context, req *con
 		SchematicId:    resolved.SchematicID,
 		InstallerImage: resolved.InstallerImage,
 		MatchedRule:    resolved.MatchedRule,
+		Extensions:     resolved.Extensions,
+		Overlay:        resolved.Overlay,
 	}), nil
 }
 
