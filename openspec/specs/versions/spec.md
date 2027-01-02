@@ -17,6 +17,10 @@ Kubernetes range for that Talos minor. Persisted data SHALL NOT change the resul
 - **WHEN** a caller checks Talos `v1.15.0` on a build whose SDK is `v1.14.9`
 - **THEN** the check fails with `CodeFailedPrecondition` and a message stating that Talos `v1.15` requires a Sigils release built with Talos SDK ≥ `v1.15`
 
+#### Scenario: Restore a cluster from a newer SDK
+- **WHEN** a restored cluster uses a Talos minor above the receiving server's SDK ceiling
+- **THEN** bootstrap, pool and machine rendering fail with `CodeFailedPrecondition` before any configuration is generated
+
 ### Requirement: Release inventory and defaults
 The system SHALL keep a release inventory of Talos and Kubernetes patch releases (`source` = `seed`, `sync`, or
 `manual`), seeded at startup with the SDK's Talos version, the SDK's default Kubernetes version, and every existing
@@ -32,7 +36,7 @@ re-checked against the SDK and the inventory on every use and fail loudly when i
 
 #### Scenario: Stale pin after an SDK bump
 - **WHEN** the default is pinned to a pair the current SDK no longer supports
-- **THEN** `GetDefaultVersions` reports `valid = false` with the SDK rejection as `error_reason`
+- **THEN** creating a cluster without explicit versions fails with `CodeFailedPrecondition` and `sigils_version_default_invalid` is `1`
 
 #### Scenario: Unknown patch in a synced minor
 - **WHEN** the inventory holds synced Talos `v1.14.x` releases and a caller requests Talos `v1.14.99`
@@ -40,7 +44,7 @@ re-checked against the SDK and the inventory on every use and fail loudly when i
 
 #### Scenario: Pin to a patch that sync later shows does not exist
 - **WHEN** the default was pinned to Talos `v1.14.99` before any `v1.14` release was synced, and sync then records `v1.14.10`
-- **THEN** `GetDefaultVersions` reports `valid = false` with `error_reason = unknown_release`, matching the rejection of an explicit request for `v1.14.99`
+- **THEN** creating a cluster without explicit versions fails with `CodeFailedPrecondition` (`unknown_release`), exactly as an explicit request for `v1.14.99` does, and `sigils_version_default_invalid` is `1`
 
 ### Requirement: VersionService
 The system SHALL expose `VersionService` with `ListVersions`, `CheckVersions`, `GetDefaultVersions`,

@@ -22,12 +22,11 @@ type Store interface {
 	GetClusterByName(ctx context.Context, name string) (*Cluster, error)
 	ListClusters(ctx context.Context) ([]*Cluster, error)
 	UpdateCluster(ctx context.Context, c *Cluster) error
-	// CompareAndSwapClusterTalosVersion atomically updates clusters.talos_version ONLY when
-	// it currently equals expectedCurrent, without touching unrelated cluster fields.
-	CompareAndSwapClusterTalosVersion(ctx context.Context, clusterID, expectedCurrent, newVersion string) (bool, error)
-	// CompareAndSwapClusterKubernetesVersion atomically updates clusters.kubernetes_version ONLY when
-	// it currently equals expectedCurrent, without touching unrelated cluster fields.
-	CompareAndSwapClusterKubernetesVersion(ctx context.Context, clusterID, expectedCurrent, newVersion string) (bool, error)
+	// CompareAndSwapClusterVersions atomically sets clusters.talos_version and
+	// clusters.kubernetes_version ONLY when both currently equal expected, without touching
+	// unrelated cluster fields. Guarding both columns lets a caller validate the resulting
+	// pair first and know it was not combined with a concurrent change (S-0014 R1).
+	CompareAndSwapClusterVersions(ctx context.Context, clusterID string, expected, next ClusterVersions) (bool, error)
 	DeleteCluster(ctx context.Context, id string) error
 
 	// Machine Pools

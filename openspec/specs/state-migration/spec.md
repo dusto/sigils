@@ -9,11 +9,11 @@ serialize and transactionally restore all clusters (with PQC envelope-encrypted
 rules, schematic rules, access policies, manual releases and any pinned version default across storage
 backends. The target keeps its local seed, sync history and discovered releases. Importing a different
 pin over an existing pin SHALL report a conflict.
-(Constrained by: `S-0001 R4`, `S-0002 R2`, `S-0002 R3`, `S-0007 R3`, `S-0014 R4`)
+(Constrained by: `S-0001 R4`, `S-0002 R2`, `S-0002 R3`, `S-0007 R3`, `S-0014 R3`, `S-0014 R4`)
 
 #### Scenario: Import a version policy
 - **WHEN** the snapshot contains a manual release and a pinned default and the target uses `latest`
-- **THEN** the target adopts the pin without changing existing cluster versions
+- **THEN** the target adopts the pin and reports its validity against the target SDK after commit, without changing existing cluster versions
 
 #### Scenario: Cross-key state migration import
 - **WHEN** Server A exports state and Server B (using a different `KeyManager` master key) runs `ImportState`

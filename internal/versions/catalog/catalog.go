@@ -295,6 +295,41 @@ func newestOf(vs []string) string {
 	return bestS
 }
 
+// CheckTalosUpgrade validates an UpgradeTalos target for a cluster and returns it in canonical
+// form: SDK upgrade path, the one-minor rule, the Kubernetes cross-check (S-0014 R1, R2), and
+// the inventory existence check.
+func (c *Catalog) CheckTalosUpgrade(ctx context.Context, cluster *store.Cluster, target string) (string, error) {
+	const check = versions.CheckNameTalosUpgrade
+	canonical, err := versions.Canonical(target)
+	if err != nil {
+		return "", c.checker.Observe(invalidVersion(check, "target Talos", target, err))
+	}
+	if err := c.checker.CheckTalosUpgrade(cluster.TalosVersion, canonical, cluster.KubernetesVersion); err != nil {
+		return "", err
+	}
+	if err := c.CheckKnown(ctx, check, store.ReleaseKindTalos, canonical); err != nil {
+		return "", c.checker.Observe(err)
+	}
+	return canonical, nil
+}
+
+// CheckKubernetesUpgrade validates an UpgradeKubernetes target for a cluster and returns it in
+// canonical form (S-0014 R1, R2).
+func (c *Catalog) CheckKubernetesUpgrade(ctx context.Context, cluster *store.Cluster, target string) (string, error) {
+	const check = versions.CheckNameK8sUpgrade
+	canonical, err := versions.Canonical(target)
+	if err != nil {
+		return "", c.checker.Observe(invalidVersion(check, "target Kubernetes", target, err))
+	}
+	if err := c.checker.CheckKubernetesUpgrade(cluster.TalosVersion, cluster.KubernetesVersion, canonical); err != nil {
+		return "", err
+	}
+	if err := c.CheckKnown(ctx, check, store.ReleaseKindKubernetes, canonical); err != nil {
+		return "", c.checker.Observe(err)
+	}
+	return canonical, nil
+}
+
 // ResolveClusterVersions fills in missing cluster versions and validates the result, as used by
 // CreateCluster and ImportCluster. Both empty: the resolved default. Only Talos: the newest known
 // Kubernetes release supported with it. Only Kubernetes: the newest known Talos release at or below
