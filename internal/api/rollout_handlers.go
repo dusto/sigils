@@ -18,9 +18,11 @@ import (
 
 // RolloutHandler implements sigilsv1connect.RolloutServiceHandler (S-0015).
 type RolloutHandler struct {
-	store   store.Store
-	checker *versions.Checker
-	metrics *rollout.Metrics
+	store         store.Store
+	checker       *versions.Checker
+	metrics       *rollout.Metrics
+	drain         <-chan struct{}
+	watchInterval time.Duration
 }
 
 // NewRolloutHandler constructs a RolloutHandler.

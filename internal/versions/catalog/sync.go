@@ -756,3 +756,48 @@ func (s *Syncer) Status(ctx context.Context) (*SyncStatus, error) {
 	}
 	return out, nil
 }
+
+// FetchTalosArtifacts fetches one known Talos release's Image Factory extensions and overlays
+// on demand, outside the per-run fetch budget, and records them (setting artifacts_synced_at).
+// The rollout controller calls it for releases that block a rollout with extension_data_missing
+// (S-0015 R7). With a mirror configured, only the mirror document is consulted; a release it
+// does not list stays without data. It is a no-op when the release already has data.
+func (s *Syncer) FetchTalosArtifacts(ctx context.Context, version string) error {
+	if s == nil {
+		return errors.New("version sync is not configured")
+	}
+	st := s.cat.Store()
+	rel, err := st.GetRelease(ctx, store.ReleaseKindTalos, version)
+	if err != nil {
+		return err
+	}
+	if rel.ArtifactsSyncedAt != nil {
+		return nil
+	}
+	var arts []store.ReleaseArtifact
+	source := SourceImageFactory
+	if s.cfg.MirrorURL != "" {
+		source = SourceMirror
+		doc, err := s.fetch.mirror(ctx, s.cfg.MirrorURL)
+		if err != nil {
+			s.metrics.observeError(source, err)
+			return err
+		}
+		a, ok := doc.TalosArtifacts[version]
+		if !ok {
+			return fmt.Errorf("mirror document has no artifact data for Talos %s", version)
+		}
+		arts = append(toArtifacts(store.ArtifactKindExtension, a.Extensions), toArtifacts(store.ArtifactKindOverlay, a.Overlays)...)
+	} else {
+		arts, err = s.fetch.imageFactoryArtifacts(ctx, s.cfg.ImageFactoryURL, version)
+		if err != nil {
+			s.metrics.observeError(source, err)
+			return err
+		}
+	}
+	if err := st.ReplaceTalosReleaseArtifacts(ctx, version, arts); err != nil {
+		return err
+	}
+	s.metrics.observeDiscovered(MetricKindSchematic, source, 1)
+	return nil
+}

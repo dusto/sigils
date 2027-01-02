@@ -270,3 +270,7 @@ func (m *Metrics) ObservePlan(d time.Duration) {
 	}
 	m.plannerDuration.Observe(d.Seconds())
 }
+
+func ancestorsOf(ctx context.Context, s store.Store, nodeID string) ([]*store.TopologyNode, error) {
+	return inventory.Ancestors(ctx, s, nodeID)
+}

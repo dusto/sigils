@@ -1313,7 +1313,6 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 	if req.GetDryRun() {
 		return nil
 	}
-	started := time.Now()
 	tcYAML, err := e.mintEphemeralTalosConfig(ctx, cluster.ID, m.ManagementAddress)
 	if err != nil {
 		return err
@@ -1366,7 +1365,6 @@ func (e *Executor) upgradeSingleNode(ctx context.Context, req *pluginv1.StartOpe
 		return err
 	}
 	e.metrics.CountAttempt(rollout.KindTalos, rollout.StepVerify, rollout.AttemptSuccess)
-	e.metrics.ObserveMachineUpgrade(rollout.KindTalos, m.Role, 1, time.Since(started))
 	if err := e.report(ctx, &ProgressUpdate{
 		OperationID:          req.GetOperationId(),
 		MachineID:            m.ID,

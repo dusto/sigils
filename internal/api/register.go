@@ -93,6 +93,8 @@ func NewServices(deps Dependencies) *Services {
 	clusterHandler.SetRolloutMetrics(deps.RolloutMetrics)
 	schematicHandler := NewSchematicHandler(deps.Store)
 	schematicHandler.SetRolloutMetrics(deps.RolloutMetrics)
+	rolloutHandler := NewRolloutHandler(deps.Store, deps.VersionCatalog.Checker(), deps.RolloutMetrics)
+	rolloutHandler.SetDrain(opsHandler.Broker().Done())
 	stateHandler := NewStateHandler(deps.StateManager, deps.KeyManager)
 	stateHandler.SetVersionCatalog(deps.VersionCatalog)
 	return &Services{
@@ -107,7 +109,7 @@ func NewServices(deps Dependencies) *Services {
 		State:      stateHandler,
 		Operations: opsHandler,
 		Version:    NewVersionHandler(deps.VersionCatalog, deps.VersionSyncer),
-		Rollout:    NewRolloutHandler(deps.Store, deps.VersionCatalog.Checker(), deps.RolloutMetrics),
+		Rollout:    rolloutHandler,
 		Auth:       deps.AuthHandler,
 		Credential: deps.CredHandler,
 	}

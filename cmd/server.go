@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cobra"
 
@@ -622,6 +623,15 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				_ = cleanupEnrichers()
 				return err
 			}
+			// The rollout controller dispatches waves through the configured executor (local or
+			// remote) and holds a per-rollout lease, so multi-replica servers never double-drive
+			// a rollout (S-0015 R2, S-0013).
+			rolloutCtrl := rollout.NewController(st, svcs.Operations, versionChecker, rolloutMetrics, rolloutOwnerID())
+			rolloutCtrl.SetLogger(logger)
+			rolloutCtrl.SetAudit(auditLogger.Record)
+			if versionSyncer != nil {
+				rolloutCtrl.SetArtifactFetcher(versionSyncer)
+			}
 			healthObserver := local.NewHealthObserver(st, km, nil, nil, rolloutMetrics)
 			healthObserver.SetLogger(logger)
 			bgTasks = append(bgTasks, func(bgCtx context.Context) error { return healthObserver.Run(bgCtx, probeInterval) })
@@ -640,6 +650,15 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 					return fmt.Errorf("init remote executor: %w", err)
 				}
 				svcs.Operations.ConfigureExecutor(remoteExec, true, execIssuer, execSubject)
+				// No local reconcile loop runs with a remote executor; rollouts get their own loop.
+				if !fileCfg.Reconcile.Disabled {
+					interval, rErr := resolveReconcileInterval(cmd.Flags().Changed("reconcile-interval"), reconcileInterval, fileCfg.Reconcile.Interval)
+					if rErr != nil {
+						_ = cleanupEnrichers()
+						return rErr
+					}
+					bgTasks = append(bgTasks, func(bgCtx context.Context) error { return rolloutCtrl.Run(bgCtx, interval) })
+				}
 			} else {
 				localExec := local.NewExecutor(st, km, nil, talosEng, nil, func(ctx context.Context, ev *local.ProgressUpdate) error {
 					internalCtx := auth.WithPrincipal(ctx, &auth.Principal{
@@ -678,6 +697,8 @@ func newServerCmd(logger *slog.Logger, registry *prometheus.Registry, gf *global
 				reconcileUpdates = make(chan local.ReconcileSettings, 1)
 				reconcileCtrl := local.NewReconcileController(st, talosEng, nil, localExec)
 				reconcileCtrl.SetLogger(logger)
+				reconcileCtrl.SetMetrics(rolloutMetrics)
+				reconcileCtrl.SetAfterSweep(rolloutCtrl.Tick)
 				initialReconcile := local.ReconcileSettings{
 					Interval: interval,
 					Disabled: fileCfg.Reconcile.Disabled,
@@ -961,4 +982,13 @@ func resolveVersionSyncConfig(fc VersionsConfigFile, bootstrap, pqcOnly bool) (c
 	}
 	cfg.HTTPClient = client
 	return cfg, nil
+}
+
+// rolloutOwnerID identifies this replica in rollout leases (hostname plus a per-process suffix).
+func rolloutOwnerID() string {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "sigils"
+	}
+	return host + "/" + uuid.NewString()[:8]
 }
