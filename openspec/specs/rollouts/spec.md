@@ -106,8 +106,9 @@ effective trigger is not `manual` (or after `ApproveRollout`), waits for mainten
 wave or hop chain, re-plans from fresh observed state before every wave, dispatches each wave as `UPGRADE_TALOS` or
 `UPGRADE_KUBERNETES` operations with explicit `machine_ids` and per-machine targets, verifies health, soaks, and
 advances. It SHALL enter `blocked(reason)` when no valid wave exists and resume automatically; enter
-`aborted(canary_failed)` only when every failed canary is verified back on its previous version and schematic and
-healthy; otherwise enter `paused(canary_unrecovered)`; and enter `paused(wave_failed)` when a later wave fails. An
+`aborted(canary_failed)` only when every failed canary is verified, by a health probe taken after the failure, back on
+its previous version and schematic and healthy; otherwise (including no such probe within the health timeout) enter
+`paused(canary_unrecovered)`; and enter `paused(wave_failed)` when a later wave fails. An
 aborted target SHALL be suppressed until desired changes or `RetryRollout`. A desired change SHALL supersede the
 active rollout after its in-flight wave, and a rollout that ends `succeeded_with_skips` SHALL suppress its target like
 an abort. A catch-up machine SHALL hold its slot for its whole chain and get its next hop only after it is healthy on

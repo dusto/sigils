@@ -140,6 +140,7 @@ type tickState struct {
 	cluster  *store.Cluster
 	machines map[string]*store.Machine
 	health   map[string]string
+	probedAt map[string]*time.Time
 	policy   Policy
 	r        *store.Rollout
 	prog     *Progress
@@ -456,7 +457,8 @@ func (c *Controller) drive(ctx context.Context, cl *store.Cluster, r *store.Roll
 	if err != nil {
 		return err
 	}
-	ts := &tickState{cluster: cl, r: fresh, prog: ParseProgress(fresh.ProgressJSON), machines: map[string]*store.Machine{}, health: map[string]string{}}
+	ts := &tickState{cluster: cl, r: fresh, prog: ParseProgress(fresh.ProgressJSON), machines: map[string]*store.Machine{},
+		health: map[string]string{}, probedAt: map[string]*time.Time{}}
 	if ts.policy, err = ParsePolicy([]byte(fresh.PolicyJSON)); err != nil {
 		ts.policy = DefaultPolicy()
 	}
@@ -473,6 +475,7 @@ func (c *Controller) drive(ctx context.Context, cl *store.Cluster, r *store.Roll
 	}
 	for _, s := range sts {
 		ts.health[s.MachineID] = s.Health
+		ts.probedAt[s.MachineID] = s.ProbedAt
 	}
 
 	if err := c.step(ctx, ts, d); err != nil {
@@ -785,7 +788,8 @@ func (c *Controller) hopFailed(ts *tickState, id string, m *MachineProgress, msg
 		return
 	}
 	c.metrics.CountAttempt(ts.r.Kind, StepUpgrade, AttemptExhausted)
-	m.Status = MachineFailed
+	now := c.now().UTC()
+	m.Status, m.FailedAt = MachineFailed, &now
 	c.logger.Error("rollout machine step failed; retries exhausted", "rollout_id", ts.r.ID, "machine_id", id, "error", msg)
 }
 
@@ -919,6 +923,21 @@ func (c *Controller) anyDispatched(ts *tickState, w *ActiveWave) bool {
 func (c *Controller) canaryFailed(ctx context.Context, ts *tickState, failed []string) error {
 	if c.anyDispatched(ts, ts.prog.Wave) {
 		return nil // let the rest of the canary wave finish first
+	}
+	// The verdict needs a health probe taken after the failure; health recorded before it says
+	// nothing about where the node ended up. Without one within the health timeout, the failure
+	// cannot be verified safe and the rollout pauses.
+	for _, id := range failed {
+		pm := ts.prog.Machines[id]
+		probed := ts.probedAt[id]
+		if pm.FailedAt != nil && (probed == nil || probed.Before(*pm.FailedAt)) {
+			if c.now().Sub(*pm.FailedAt) < ts.policy.Health.Timeout.D() {
+				return nil
+			}
+			c.metrics.CountCanary(ts.r.Kind, "unrecovered")
+			c.transition(ts, store.RolloutPaused, ReasonCanaryUnrecovered, map[string]any{"machine_ids": failed, "cause": "no health probe after the failure"})
+			return nil
+		}
 	}
 	recovered := true
 	var unrecovered []string

@@ -118,6 +118,8 @@ func (e *env) setHealth(name, h string) {
 		st = &store.MachineStatus{MachineID: m.ID, ClusterID: e.cluster.ID}
 	}
 	st.Health = h
+	probed := e.now
+	st.ProbedAt = &probed
 	if err := e.st.UpsertMachineStatus(e.ctx, st); err != nil {
 		e.t.Fatal(err)
 	}
@@ -290,6 +292,10 @@ func TestControllerRolloutLifecycle(t *testing.T) {
 		}
 		e.finish(map[string]bool{"w-1": true}, map[string]string{"w-1": "v1.14.2"})
 		e.tick()
+		// No verdict before a health probe taken after the failure.
+		e.expectState(store.RolloutProgressing, "")
+		e.setHealth("w-1", store.HealthHealthy)
+		e.tick()
 		e.expectState(store.RolloutAborted, rollout.ReasonCanaryFailed)
 		if _, err := e.st.GetRolloutSuppression(e.ctx, e.cluster.ID, rollout.KindTalos); err != nil {
 			t.Fatalf("target not suppressed: %v", err)
@@ -311,7 +317,21 @@ func TestControllerRolloutLifecycle(t *testing.T) {
 		e.setDesired("v1.14.9")
 		e.tick()
 		e.finish(map[string]bool{"w-1": true}, map[string]string{"w-1": "v1.14.9"})
+		e.tick()
+		e.now = e.now.Add(time.Second)
 		e.setHealth("w-1", store.HealthUnreachable)
+		e.tick()
+		e.expectState(store.RolloutPaused, rollout.ReasonCanaryUnrecovered)
+	})
+
+	t.Run("a canary with no health probe after the failure pauses after the health timeout", func(t *testing.T) {
+		e := newEnv(t, auto+"canary: {selector: {count: 1}}\nhealth: {timeout: 5m}\n", base)
+		e.setDesired("v1.14.9")
+		e.tick()
+		e.finish(map[string]bool{"w-1": true}, map[string]string{"w-1": "v1.14.2"})
+		e.tick()
+		e.expectState(store.RolloutProgressing, "")
+		e.now = e.now.Add(6 * time.Minute)
 		e.tick()
 		e.expectState(store.RolloutPaused, rollout.ReasonCanaryUnrecovered)
 	})

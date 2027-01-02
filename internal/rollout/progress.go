@@ -62,9 +62,12 @@ type MachineProgress struct {
 	WaitingSync   bool       `json:"waiting_sync,omitempty"`
 	NextAttemptAt *time.Time `json:"next_attempt_at,omitempty"`
 	StartedAt     *time.Time `json:"started_at,omitempty"`
-	FinishedAt    *time.Time `json:"finished_at,omitempty"`
-	SkipReason    string     `json:"skip_reason,omitempty"`
-	Wave          int        `json:"wave"`
+	// FailedAt is when the machine's retries ran out; canary verification waits for a health
+	// probe taken after it.
+	FailedAt   *time.Time `json:"failed_at,omitempty"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	SkipReason string     `json:"skip_reason,omitempty"`
+	Wave       int        `json:"wave"`
 }
 
 // CurrentHop returns the hop the machine is on (the last one once finished).

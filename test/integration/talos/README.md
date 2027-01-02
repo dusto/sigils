@@ -14,6 +14,7 @@ make test-integration-multi      # 1 CP + 2 workers: webhook -> static enricher 
 make test-integration-ha         # 3 CP + 1 worker: multi + etcd quorum guard (pause / unpause / EtcdLeave)
 make test-integration-scenarios  # topology/pool/label precedence, multi-cluster isolation + state migrate, USERDATA + Boot HTTP
 make test-integration-versions   # version policy, migration, local mirror and upgrade checks
+make test-integration-rollouts   # declarative rollouts against a simulated Talos fleet (no containers)
 make test-integration-k8s-upgrade  # opt-in live UpgradeKubernetes (v1.37.0 -> v1.37.1 by default; bridge mode)
 make test-integration-bench      # smoke + multi + HA + scenarios, recording SIGILS_IT_BENCH results
 ```
@@ -27,6 +28,12 @@ make test-integration-bench      # smoke + multi + HA + scenarios, recording SIG
 | `TestStagedUserDataAndBootHTTPProvisioning` | 1 CP + 2 W | Stage-1 `USERDATA` + `auto_post_bootstrap`, Boot HTTP `503 Retry-After` → `200` |
 | `TestKubernetesUpgradeLive` (opt-in) | 1 CP | `CheckVersions`, bare target normalized by `UpgradeKubernetes`, convergence without reboot |
 | `TestVersionMatrix*` | 0 | Authenticated control plane, stale pins, SDK ceiling on restore, minor skips, mirror sync, rate limiting and staggered PostgreSQL replicas |
+| `TestRollout*` | 0 (simulated fleet) | Declarative rollouts end to end: nested site/rack limits, pre-failed node blocks then resumes, canary fallback → `aborted` + suppression, unreachable canary → `paused`, later-wave failure, maintenance window, supersede on desired change, minor-skip and `missing_extension` edit gates, `extension_data_missing` → import → resume, catch-up hops in one slot, `no_intermediate_release` → add-release → resume, Kubernetes-first ordering, no kubelet leak before the Kubernetes rollout, legacy `failure_domain_kind` order. Every step asserts `sigils_rollout_safety_violations_total == 0` and budget utilization ≤ 1 |
+
+The rollout tests drive the real control plane (ConnectRPC, store, planner, rollout controller, local executor,
+health observer, reconcile loop) against a simulated Talos fleet injected as the node client: the Talos container
+platform cannot run OS upgrades, so live containers cannot exercise Talos rollouts. Live Kubernetes upgrades stay
+covered by `TestKubernetesUpgradeLive`.
 
 The version tests use an in-process control plane and a loopback HTTPS mirror with a temporary CA.
 They run without a Talos container or access to public release sources.
