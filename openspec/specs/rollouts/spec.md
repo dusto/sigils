@@ -168,3 +168,17 @@ operation SHALL nudge its cluster's rollout so the next wave does not wait for t
 - **WHEN** a cluster is held against desired Talos `v1.14.9` and desired then changes
 - **THEN** the hold is cleared on the next tick and declarative rollouts toward the new desired state may start
 
+### Requirement: Kubernetes version reconciliation
+The controller SHALL reconcile Kubernetes declaratively: when the control plane's observed Kubernetes version differs
+from desired, it SHALL create a cluster-wide Kubernetes rollout that dispatches one `UPGRADE_KUBERNETES` operation for
+every cluster machine, after checking the target against every observed Talos version and the etcd margin. When both
+versions change, the SDK-derived order SHALL decide which rollout runs first (Kubernetes first when the new Talos no
+longer supports the observed Kubernetes), and the other rollout SHALL follow once the first succeeds. Observed Kubernetes
+SHALL be seeded from the Kubernetes version of each machine's last applied config, so a desired bump never changes a
+rendered kubelet image before the Kubernetes rollout runs.
+(Constrained by: `S-0014 R1`, `S-0014 R2`, `S-0015 R1`, `S-0015 R3`)
+
+#### Scenario: Kubernetes must go first
+- **WHEN** a cluster observing Talos `v1.13.5` / Kubernetes `v1.31.4` is edited to Talos `v1.14.9` / Kubernetes `v1.32.3`
+- **THEN** a Kubernetes rollout runs first, then a Talos rollout, and no dispatched step pairs a Talos version with an unsupported Kubernetes version
+

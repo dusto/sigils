@@ -794,6 +794,14 @@ func (c *ReconcileController) ReconcileMachineOnce(ctx context.Context, machineI
 		if strings.TrimSpace(fresh.ManagementAddress) == mgmtAddr {
 			fresh.AppliedConfigHash = res.DesiredConfigHash
 			fresh.SyncStatus = "in_sync"
+			// The applied config sets the node's Kubernetes version; seed Talos only before
+			// anything was observed (S-0015 R1).
+			if res.KubernetesVersion != "" {
+				fresh.ObservedK8sVersion = res.KubernetesVersion
+			}
+			if strings.TrimSpace(fresh.ObservedTalosVersion) == "" && res.TalosVersion != "" {
+				fresh.ObservedTalosVersion = res.TalosVersion
+			}
 		} else {
 			if policy == "auto_post_bootstrap" && initialStatus == "bootstrap_applied" {
 				fresh.SyncStatus = "bootstrap_applied"

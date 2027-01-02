@@ -344,10 +344,6 @@ func (d *Drift) desiredKind() (string, bool) {
 	return "", false
 }
 
-// KubernetesRolloutsEnabled gates declarative Kubernetes rollouts (wired by the Kubernetes
-// reconciliation slice); until then Kubernetes drift is only reported.
-var KubernetesRolloutsEnabled = false
-
 // clearStaleSuppressions removes any rollout suppression whose target no longer matches the
 // cluster's current desired target, even when no drift currently exists (S-0015 R5).
 func (c *Controller) clearStaleSuppressions(ctx context.Context, clusterID string, d *Drift) error {
@@ -376,9 +372,6 @@ func (c *Controller) clearStaleSuppressions(ctx context.Context, clusterID strin
 func (c *Controller) maybeCreate(ctx context.Context, cl *store.Cluster, policy Policy, d *Drift) (*store.Rollout, error) {
 	kind, ok := d.desiredKind()
 	if !ok {
-		return nil, nil
-	}
-	if kind == KindKubernetes && !KubernetesRolloutsEnabled {
 		return nil, nil
 	}
 	if st, err := c.store.GetClusterStatus(ctx, cl.ID); err == nil && st.Hold.Active(c.now()) {

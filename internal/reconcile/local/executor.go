@@ -525,12 +525,12 @@ func (e *Executor) runApplyConfig(ctx context.Context, req *pluginv1.StartOperat
 			if latestRes.DesiredConfigHash != res.DesiredConfigHash {
 				return reportFail(fmt.Errorf("machine %q configuration changed during apply (applied %s, current desired %s)", latestMachine.Name, res.DesiredConfigHash, latestRes.DesiredConfigHash))
 			}
-			var clusterVer, k8sVer string
-			if latestMachine.ClusterID != nil {
-				if c, err := e.store.GetCluster(ctx, *latestMachine.ClusterID); err == nil {
-					clusterVer = c.TalosVersion
-					k8sVer = c.KubernetesVersion
-				}
+			// Record what the applied config runs: its Kubernetes version always (the kubelet and
+			// control-plane images follow the config), and its Talos version only before anything
+			// was observed (a maintenance-mode install). Never the cluster's desired versions (S-0015 R1).
+			clusterVer, k8sVer := "", res.KubernetesVersion
+			if strings.TrimSpace(latestMachine.ObservedTalosVersion) == "" {
+				clusterVer = res.TalosVersion
 			}
 			if err := e.report(ctx, &ProgressUpdate{
 				OperationID:          req.GetOperationId(),
@@ -1156,6 +1156,9 @@ func (e *Executor) runMoveMachine(ctx context.Context, req *pluginv1.StartOperat
 			Step:              "move_machine",
 			Message:           "moved " + latestMachine.Name + " in place via Talos Reset + ApplyConfiguration",
 			AppliedConfigHash: res.DesiredConfigHash,
+			// A reset reinstalls from the rendered config.
+			ObservedTalosVersion: res.TalosVersion,
+			ObservedK8sVersion:   res.KubernetesVersion,
 		}); err != nil {
 			return err
 		}
