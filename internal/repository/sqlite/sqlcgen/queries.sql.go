@@ -124,6 +124,15 @@ func (q *Queries) DeleteSchematicRule(ctx context.Context, id string) (int64, er
 	return result.RowsAffected()
 }
 
+const deleteTalosReleaseArtifacts = `-- name: DeleteTalosReleaseArtifacts :exec
+DELETE FROM talos_release_artifacts WHERE talos_version = ?
+`
+
+func (q *Queries) DeleteTalosReleaseArtifacts(ctx context.Context, talosVersion string) error {
+	_, err := q.db.ExecContext(ctx, deleteTalosReleaseArtifacts, talosVersion)
+	return err
+}
+
 const deleteTopologyNode = `-- name: DeleteTopologyNode :execrows
 DELETE FROM topology_nodes WHERE id = ?
 `
@@ -134,6 +143,34 @@ func (q *Queries) DeleteTopologyNode(ctx context.Context, id string) (int64, err
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const fillKubernetesReleaseReleasedAt = `-- name: FillKubernetesReleaseReleasedAt :exec
+UPDATE kubernetes_releases SET released_at = ? WHERE version = ? AND released_at IS NULL
+`
+
+type FillKubernetesReleaseReleasedAtParams struct {
+	ReleasedAt sql.NullString
+	Version    string
+}
+
+func (q *Queries) FillKubernetesReleaseReleasedAt(ctx context.Context, arg FillKubernetesReleaseReleasedAtParams) error {
+	_, err := q.db.ExecContext(ctx, fillKubernetesReleaseReleasedAt, arg.ReleasedAt, arg.Version)
+	return err
+}
+
+const fillTalosReleaseReleasedAt = `-- name: FillTalosReleaseReleasedAt :exec
+UPDATE talos_releases SET released_at = ? WHERE version = ? AND released_at IS NULL
+`
+
+type FillTalosReleaseReleasedAtParams struct {
+	ReleasedAt sql.NullString
+	Version    string
+}
+
+func (q *Queries) FillTalosReleaseReleasedAt(ctx context.Context, arg FillTalosReleaseReleasedAtParams) error {
+	_, err := q.db.ExecContext(ctx, fillTalosReleaseReleasedAt, arg.ReleasedAt, arg.Version)
+	return err
 }
 
 const findMachineByIdentifier = `-- name: FindMachineByIdentifier :one
@@ -324,6 +361,23 @@ func (q *Queries) GetClusterByName(ctx context.Context, name string) (Cluster, e
 		&i.Revision,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getKubernetesRelease = `-- name: GetKubernetesRelease :one
+SELECT version, minor, source, released_at, discovered_at FROM kubernetes_releases WHERE version = ?
+`
+
+func (q *Queries) GetKubernetesRelease(ctx context.Context, version string) (KubernetesRelease, error) {
+	row := q.db.QueryRowContext(ctx, getKubernetesRelease, version)
+	var i KubernetesRelease
+	err := row.Scan(
+		&i.Version,
+		&i.Minor,
+		&i.Source,
+		&i.ReleasedAt,
+		&i.DiscoveredAt,
 	)
 	return i, err
 }
@@ -616,6 +670,23 @@ func (q *Queries) GetServiceToken(ctx context.Context, id string) (ServiceToken,
 	return i, err
 }
 
+const getTalosRelease = `-- name: GetTalosRelease :one
+SELECT version, minor, source, released_at, discovered_at FROM talos_releases WHERE version = ?
+`
+
+func (q *Queries) GetTalosRelease(ctx context.Context, version string) (TalosRelease, error) {
+	row := q.db.QueryRowContext(ctx, getTalosRelease, version)
+	var i TalosRelease
+	err := row.Scan(
+		&i.Version,
+		&i.Minor,
+		&i.Source,
+		&i.ReleasedAt,
+		&i.DiscoveredAt,
+	)
+	return i, err
+}
+
 const getTopologyNode = `-- name: GetTopologyNode :one
 SELECT id, kind, name, parent_id, labels_json, metadata_json, source, external_id, created_at, updated_at
 FROM topology_nodes WHERE id = ?
@@ -634,6 +705,24 @@ func (q *Queries) GetTopologyNode(ctx context.Context, id string) (TopologyNode,
 		&i.Source,
 		&i.ExternalID,
 		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getVersionDefaults = `-- name: GetVersionDefaults :one
+SELECT id, mode, talos_version, kubernetes_version, updated_by, updated_at FROM version_defaults WHERE id = 1
+`
+
+func (q *Queries) GetVersionDefaults(ctx context.Context) (VersionDefault, error) {
+	row := q.db.QueryRowContext(ctx, getVersionDefaults)
+	var i VersionDefault
+	err := row.Scan(
+		&i.ID,
+		&i.Mode,
+		&i.TalosVersion,
+		&i.KubernetesVersion,
+		&i.UpdatedBy,
 		&i.UpdatedAt,
 	)
 	return i, err
@@ -732,6 +821,34 @@ func (q *Queries) InsertCluster(ctx context.Context, arg InsertClusterParams) er
 		arg.UpdatedAt,
 	)
 	return err
+}
+
+const insertKubernetesRelease = `-- name: InsertKubernetesRelease :execrows
+INSERT INTO kubernetes_releases (version, minor, source, released_at, discovered_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(version) DO NOTHING
+`
+
+type InsertKubernetesReleaseParams struct {
+	Version      string
+	Minor        string
+	Source       string
+	ReleasedAt   sql.NullString
+	DiscoveredAt string
+}
+
+func (q *Queries) InsertKubernetesRelease(ctx context.Context, arg InsertKubernetesReleaseParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertKubernetesRelease,
+		arg.Version,
+		arg.Minor,
+		arg.Source,
+		arg.ReleasedAt,
+		arg.DiscoveredAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const insertLabelRule = `-- name: InsertLabelRule :exec
@@ -1109,6 +1226,62 @@ func (q *Queries) InsertServiceToken(ctx context.Context, arg InsertServiceToken
 	return err
 }
 
+const insertTalosRelease = `-- name: InsertTalosRelease :execrows
+
+INSERT INTO talos_releases (version, minor, source, released_at, discovered_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(version) DO NOTHING
+`
+
+type InsertTalosReleaseParams struct {
+	Version      string
+	Minor        string
+	Source       string
+	ReleasedAt   sql.NullString
+	DiscoveredAt string
+}
+
+// Version inventory, defaults, and sync runs (S-0014)
+func (q *Queries) InsertTalosRelease(ctx context.Context, arg InsertTalosReleaseParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertTalosRelease,
+		arg.Version,
+		arg.Minor,
+		arg.Source,
+		arg.ReleasedAt,
+		arg.DiscoveredAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const insertTalosReleaseArtifact = `-- name: InsertTalosReleaseArtifact :exec
+INSERT INTO talos_release_artifacts (talos_version, kind, name, ref, digest, description)
+VALUES (?, ?, ?, ?, ?, ?)
+`
+
+type InsertTalosReleaseArtifactParams struct {
+	TalosVersion string
+	Kind         string
+	Name         string
+	Ref          string
+	Digest       string
+	Description  string
+}
+
+func (q *Queries) InsertTalosReleaseArtifact(ctx context.Context, arg InsertTalosReleaseArtifactParams) error {
+	_, err := q.db.ExecContext(ctx, insertTalosReleaseArtifact,
+		arg.TalosVersion,
+		arg.Kind,
+		arg.Name,
+		arg.Ref,
+		arg.Digest,
+		arg.Description,
+	)
+	return err
+}
+
 const insertTopologyNode = `-- name: InsertTopologyNode :exec
 INSERT INTO topology_nodes (id, kind, name, parent_id, labels_json, metadata_json, source, external_id, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1139,6 +1312,67 @@ func (q *Queries) InsertTopologyNode(ctx context.Context, arg InsertTopologyNode
 		arg.ExternalID,
 		arg.CreatedAt,
 		arg.UpdatedAt,
+	)
+	return err
+}
+
+const insertVersionDefaultsIfAbsent = `-- name: InsertVersionDefaultsIfAbsent :execrows
+INSERT INTO version_defaults (id, mode, talos_version, kubernetes_version, updated_by, updated_at)
+VALUES (1, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO NOTHING
+`
+
+type InsertVersionDefaultsIfAbsentParams struct {
+	Mode              string
+	TalosVersion      string
+	KubernetesVersion string
+	UpdatedBy         string
+	UpdatedAt         string
+}
+
+func (q *Queries) InsertVersionDefaultsIfAbsent(ctx context.Context, arg InsertVersionDefaultsIfAbsentParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertVersionDefaultsIfAbsent,
+		arg.Mode,
+		arg.TalosVersion,
+		arg.KubernetesVersion,
+		arg.UpdatedBy,
+		arg.UpdatedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const insertVersionSyncRun = `-- name: InsertVersionSyncRun :exec
+INSERT INTO version_sync_runs (
+    id, source, trigger_kind, started_at, finished_at, result, error, added_count, above_ceiling_count
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type InsertVersionSyncRunParams struct {
+	ID                string
+	Source            string
+	TriggerKind       string
+	StartedAt         string
+	FinishedAt        sql.NullString
+	Result            string
+	Error             string
+	AddedCount        int64
+	AboveCeilingCount int64
+}
+
+func (q *Queries) InsertVersionSyncRun(ctx context.Context, arg InsertVersionSyncRunParams) error {
+	_, err := q.db.ExecContext(ctx, insertVersionSyncRun,
+		arg.ID,
+		arg.Source,
+		arg.TriggerKind,
+		arg.StartedAt,
+		arg.FinishedAt,
+		arg.Result,
+		arg.Error,
+		arg.AddedCount,
+		arg.AboveCeilingCount,
 	)
 	return err
 }
@@ -1288,6 +1522,39 @@ func (q *Queries) ListClusters(ctx context.Context) ([]Cluster, error) {
 	return items, nil
 }
 
+const listKubernetesReleases = `-- name: ListKubernetesReleases :many
+SELECT version, minor, source, released_at, discovered_at FROM kubernetes_releases ORDER BY version
+`
+
+func (q *Queries) ListKubernetesReleases(ctx context.Context) ([]KubernetesRelease, error) {
+	rows, err := q.db.QueryContext(ctx, listKubernetesReleases)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []KubernetesRelease{}
+	for rows.Next() {
+		var i KubernetesRelease
+		if err := rows.Scan(
+			&i.Version,
+			&i.Minor,
+			&i.Source,
+			&i.ReleasedAt,
+			&i.DiscoveredAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listLabelRules = `-- name: ListLabelRules :many
 SELECT id, name, description, expression, priority, enabled, created_at, updated_at FROM label_rules ORDER BY priority ASC, name ASC
 `
@@ -1310,6 +1577,50 @@ func (q *Queries) ListLabelRules(ctx context.Context) ([]LabelRule, error) {
 			&i.Enabled,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLatestVersionSyncRuns = `-- name: ListLatestVersionSyncRuns :many
+SELECT r.id, r.source, r.trigger_kind, r.started_at, r.finished_at, r.result, r.error, r.added_count, r.above_ceiling_count FROM version_sync_runs r
+WHERE (CAST(?1 AS TEXT) = '' OR r.result = CAST(?1 AS TEXT))
+  AND r.started_at = (
+    SELECT MAX(x.started_at) FROM version_sync_runs x
+    WHERE x.source = r.source
+      AND (CAST(?1 AS TEXT) = '' OR x.result = CAST(?1 AS TEXT))
+  )
+ORDER BY r.source
+`
+
+func (q *Queries) ListLatestVersionSyncRuns(ctx context.Context, result string) ([]VersionSyncRun, error) {
+	rows, err := q.db.QueryContext(ctx, listLatestVersionSyncRuns, result)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []VersionSyncRun{}
+	for rows.Next() {
+		var i VersionSyncRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.Source,
+			&i.TriggerKind,
+			&i.StartedAt,
+			&i.FinishedAt,
+			&i.Result,
+			&i.Error,
+			&i.AddedCount,
+			&i.AboveCeilingCount,
 		); err != nil {
 			return nil, err
 		}
@@ -1759,6 +2070,100 @@ func (q *Queries) ListServiceTokensByPrefix(ctx context.Context, prefix string) 
 	return items, nil
 }
 
+const listTalosReleaseArtifacts = `-- name: ListTalosReleaseArtifacts :many
+SELECT talos_version, kind, name, ref, digest, description FROM talos_release_artifacts WHERE talos_version = ? ORDER BY kind, name
+`
+
+func (q *Queries) ListTalosReleaseArtifacts(ctx context.Context, talosVersion string) ([]TalosReleaseArtifact, error) {
+	rows, err := q.db.QueryContext(ctx, listTalosReleaseArtifacts, talosVersion)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []TalosReleaseArtifact{}
+	for rows.Next() {
+		var i TalosReleaseArtifact
+		if err := rows.Scan(
+			&i.TalosVersion,
+			&i.Kind,
+			&i.Name,
+			&i.Ref,
+			&i.Digest,
+			&i.Description,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTalosReleases = `-- name: ListTalosReleases :many
+SELECT version, minor, source, released_at, discovered_at FROM talos_releases ORDER BY version
+`
+
+func (q *Queries) ListTalosReleases(ctx context.Context) ([]TalosRelease, error) {
+	rows, err := q.db.QueryContext(ctx, listTalosReleases)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []TalosRelease{}
+	for rows.Next() {
+		var i TalosRelease
+		if err := rows.Scan(
+			&i.Version,
+			&i.Minor,
+			&i.Source,
+			&i.ReleasedAt,
+			&i.DiscoveredAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTalosVersionsWithArtifacts = `-- name: ListTalosVersionsWithArtifacts :many
+SELECT DISTINCT talos_version FROM talos_release_artifacts ORDER BY talos_version
+`
+
+func (q *Queries) ListTalosVersionsWithArtifacts(ctx context.Context) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listTalosVersionsWithArtifacts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var talos_version string
+		if err := rows.Scan(&talos_version); err != nil {
+			return nil, err
+		}
+		items = append(items, talos_version)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listTopologyNodes = `-- name: ListTopologyNodes :many
 SELECT id, kind, name, parent_id, labels_json, metadata_json, source, external_id, created_at, updated_at
 FROM topology_nodes ORDER BY kind, name
@@ -1796,6 +2201,75 @@ func (q *Queries) ListTopologyNodes(ctx context.Context) ([]TopologyNode, error)
 		return nil, err
 	}
 	return items, nil
+}
+
+const listVersionSyncRuns = `-- name: ListVersionSyncRuns :many
+SELECT id, source, trigger_kind, started_at, finished_at, result, error, added_count, above_ceiling_count FROM version_sync_runs
+WHERE (CAST(?1 AS TEXT) = '' OR source = CAST(?1 AS TEXT))
+ORDER BY started_at DESC, id DESC
+LIMIT ?2
+`
+
+type ListVersionSyncRunsParams struct {
+	Source     string
+	LimitCount int64
+}
+
+func (q *Queries) ListVersionSyncRuns(ctx context.Context, arg ListVersionSyncRunsParams) ([]VersionSyncRun, error) {
+	rows, err := q.db.QueryContext(ctx, listVersionSyncRuns, arg.Source, arg.LimitCount)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []VersionSyncRun{}
+	for rows.Next() {
+		var i VersionSyncRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.Source,
+			&i.TriggerKind,
+			&i.StartedAt,
+			&i.FinishedAt,
+			&i.Result,
+			&i.Error,
+			&i.AddedCount,
+			&i.AboveCeilingCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const pruneVersionSyncRuns = `-- name: PruneVersionSyncRuns :execrows
+DELETE FROM version_sync_runs
+WHERE version_sync_runs.source = ?1
+  AND version_sync_runs.id NOT IN (
+    SELECT k.id FROM version_sync_runs k
+    WHERE k.source = ?1
+    ORDER BY k.started_at DESC, k.id DESC
+    LIMIT ?2
+  )
+`
+
+type PruneVersionSyncRunsParams struct {
+	Source    string
+	KeepCount int64
+}
+
+func (q *Queries) PruneVersionSyncRuns(ctx context.Context, arg PruneVersionSyncRunsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, pruneVersionSyncRuns, arg.Source, arg.KeepCount)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const revokeServiceToken = `-- name: RevokeServiceToken :execrows
@@ -2254,6 +2728,36 @@ func (q *Queries) UpsertClusterAccessPolicy(ctx context.Context, arg UpsertClust
 		arg.MaxTalosTtlSeconds,
 		arg.MaxK8sTtlSeconds,
 		arg.CreatedAt,
+		arg.UpdatedAt,
+	)
+	return err
+}
+
+const upsertVersionDefaults = `-- name: UpsertVersionDefaults :exec
+INSERT INTO version_defaults (id, mode, talos_version, kubernetes_version, updated_by, updated_at)
+VALUES (1, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    mode = excluded.mode,
+    talos_version = excluded.talos_version,
+    kubernetes_version = excluded.kubernetes_version,
+    updated_by = excluded.updated_by,
+    updated_at = excluded.updated_at
+`
+
+type UpsertVersionDefaultsParams struct {
+	Mode              string
+	TalosVersion      string
+	KubernetesVersion string
+	UpdatedBy         string
+	UpdatedAt         string
+}
+
+func (q *Queries) UpsertVersionDefaults(ctx context.Context, arg UpsertVersionDefaultsParams) error {
+	_, err := q.db.ExecContext(ctx, upsertVersionDefaults,
+		arg.Mode,
+		arg.TalosVersion,
+		arg.KubernetesVersion,
+		arg.UpdatedBy,
 		arg.UpdatedAt,
 	)
 	return err

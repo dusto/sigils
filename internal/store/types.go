@@ -339,3 +339,80 @@ type AuditFilter struct {
 	Outcome string
 	Limit   int
 }
+
+// Release kinds stored in the version inventory (S-0014).
+const (
+	ReleaseKindTalos      = "talos"
+	ReleaseKindKubernetes = "kubernetes"
+)
+
+// Release sources recorded in the version inventory.
+const (
+	ReleaseSourceSeed   = "seed"
+	ReleaseSourceSync   = "sync"
+	ReleaseSourceManual = "manual"
+)
+
+// Release is a known Talos or Kubernetes patch release. The inventory records which releases
+// exist; it never decides whether a release is supported (S-0014 R1).
+type Release struct {
+	Kind         string     `json:"kind"`
+	Version      string     `json:"version"` // canonical "v1.14.9"
+	Minor        string     `json:"minor"`   // "1.14"
+	Source       string     `json:"source"`
+	ReleasedAt   *time.Time `json:"released_at,omitempty"`
+	DiscoveredAt time.Time  `json:"discovered_at"`
+}
+
+// Image Factory artifact kinds stored per Talos release.
+const (
+	ArtifactKindExtension = "extension"
+	ArtifactKindOverlay   = "overlay"
+)
+
+// ReleaseArtifact is an Image Factory system extension or overlay available for a Talos release.
+type ReleaseArtifact struct {
+	TalosVersion string `json:"talos_version"`
+	Kind         string `json:"kind"`
+	Name         string `json:"name"`
+	Ref          string `json:"ref,omitempty"`
+	Digest       string `json:"digest,omitempty"`
+	Description  string `json:"description,omitempty"`
+}
+
+// Version default modes.
+const (
+	VersionDefaultModeLatest = "latest"
+	VersionDefaultModePinned = "pinned"
+)
+
+// VersionDefaults is the singleton global default version policy. In "latest" mode the pair
+// is resolved from the inventory on use; in "pinned" mode the stored pair is used after being
+// re-checked against the SDK (S-0014 R4).
+type VersionDefaults struct {
+	Mode              string    `json:"mode"`
+	TalosVersion      string    `json:"talos_version,omitempty"`
+	KubernetesVersion string    `json:"kubernetes_version,omitempty"`
+	UpdatedBy         string    `json:"updated_by,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+// Version sync run results persisted in version_sync_runs.
+const (
+	SyncResultSuccess = "success"
+	SyncResultPartial = "partial"
+	SyncResultFailed  = "failed"
+)
+
+// VersionSyncRun records one attempt to sync releases from one upstream source.
+type VersionSyncRun struct {
+	ID                string     `json:"id"`
+	Source            string     `json:"source"`
+	Trigger           string     `json:"trigger"`
+	StartedAt         time.Time  `json:"started_at"`
+	FinishedAt        *time.Time `json:"finished_at,omitempty"`
+	Result            string     `json:"result"`
+	Error             string     `json:"error,omitempty"`
+	AddedCount        int        `json:"added_count"`
+	AboveCeilingCount int        `json:"above_ceiling_count"`
+}

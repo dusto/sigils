@@ -37,6 +37,11 @@ type Snapshot struct {
 	PatchBindings         []store.PatchBinding        `json:"patch_bindings"`
 	SchematicRules        []store.SchematicRule       `json:"schematic_rules"`
 	ClusterAccessPolicies []store.ClusterAccessPolicy `json:"cluster_access_policies"`
+	// ManualReleases carries operator-added releases (air-gapped installs); seeded and synced
+	// releases are rebuilt by the target server (S-0014).
+	ManualReleases []store.Release `json:"manual_releases,omitempty"`
+	// VersionDefaults carries an operator-pinned default version pair (S-0014 R4).
+	VersionDefaults *store.VersionDefaults `json:"version_defaults,omitempty"`
 }
 
 // ExportOptions controls logical state export encryption and optional ML-DSA-87 signing.
@@ -116,6 +121,10 @@ func (m *Manager) Export(ctx context.Context, opts ExportOptions) (*ExportedStat
 	if err != nil {
 		return nil, err
 	}
+	manualReleases, defaults, err := exportVersionPolicy(ctx, m.store)
+	if err != nil {
+		return nil, err
+	}
 
 	snap := Snapshot{
 		Version:    SnapshotVersion,
@@ -163,6 +172,8 @@ func (m *Manager) Export(ctx context.Context, opts ExportOptions) (*ExportedStat
 	for _, pol := range policies {
 		snap.ClusterAccessPolicies = append(snap.ClusterAccessPolicies, *pol)
 	}
+	snap.ManualReleases = manualReleases
+	snap.VersionDefaults = defaults
 
 	rawJSON, err := json.Marshal(snap)
 	if err != nil {
@@ -288,6 +299,7 @@ func (m *Manager) Import(ctx context.Context, snapshotBytes []byte, checksum str
 				conflicts = append(conflicts, fmt.Sprintf("patch %q already exists", p.Name))
 			}
 		}
+		conflicts = append(conflicts, versionDefaultsConflicts(ctx, tx, snap.VersionDefaults)...)
 		if len(conflicts) > 0 {
 			res.Conflicts = conflicts
 			return errDryRunRollback
@@ -359,6 +371,9 @@ func (m *Manager) Import(ctx context.Context, snapshotBytes []byte, checksum str
 			if err := tx.UpsertClusterAccessPolicy(ctx, &pol); err != nil {
 				return fmt.Errorf("import policy %q: %w", pol.Name, err)
 			}
+		}
+		if err := importVersionPolicy(ctx, tx, snap.ManualReleases, snap.VersionDefaults); err != nil {
+			return err
 		}
 
 		// Validate combined source + target cluster membership invariants before committing (S-0005 R1, R2, R3).

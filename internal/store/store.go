@@ -105,4 +105,31 @@ type Store interface {
 
 	InsertAuditEvent(ctx context.Context, ev *AuditEvent) error
 	ListAuditEvents(ctx context.Context, filter AuditFilter) ([]*AuditEvent, error)
+
+	// Version inventory, defaults, and sync history (S-0014). The inventory records which
+	// releases exist; support is always computed from the compiled Talos SDK (S-0014 R1).
+
+	// InsertRelease records a release if its version is not yet known, reporting whether it
+	// was inserted. An existing row keeps its source; a missing released_at is filled in.
+	InsertRelease(ctx context.Context, r *Release) (bool, error)
+	GetRelease(ctx context.Context, kind, version string) (*Release, error)
+	ListReleases(ctx context.Context, kind string) ([]*Release, error)
+	// ReplaceTalosReleaseArtifacts atomically replaces the Image Factory artifacts of a known Talos release.
+	ReplaceTalosReleaseArtifacts(ctx context.Context, talosVersion string, artifacts []ReleaseArtifact) error
+	ListTalosReleaseArtifacts(ctx context.Context, talosVersion string) ([]ReleaseArtifact, error)
+	ListTalosVersionsWithArtifacts(ctx context.Context) ([]string, error)
+
+	// GetVersionDefaults returns ErrNotFound until defaults are initialized.
+	GetVersionDefaults(ctx context.Context) (*VersionDefaults, error)
+	SetVersionDefaults(ctx context.Context, d *VersionDefaults) error
+	// InitVersionDefaults stores d only when no defaults exist yet, reporting whether it did.
+	InitVersionDefaults(ctx context.Context, d *VersionDefaults) (bool, error)
+
+	InsertVersionSyncRun(ctx context.Context, r *VersionSyncRun) error
+	// ListVersionSyncRuns lists runs newest first, optionally filtered by source.
+	ListVersionSyncRuns(ctx context.Context, source string, limit int) ([]*VersionSyncRun, error)
+	// ListLatestVersionSyncRuns returns the newest run per source, optionally only runs with the given result.
+	ListLatestVersionSyncRuns(ctx context.Context, result string) ([]*VersionSyncRun, error)
+	// PruneVersionSyncRuns keeps only the newest keep runs for source.
+	PruneVersionSyncRuns(ctx context.Context, source string, keep int) (int64, error)
 }
