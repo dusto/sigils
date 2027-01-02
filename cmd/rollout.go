@@ -11,6 +11,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/spf13/cobra"
+	"google.golang.org/protobuf/proto"
 
 	sigilsv1 "github.com/dusto/sigils/gen/proto/sigils/v1"
 	"github.com/dusto/sigils/gen/proto/sigils/v1/sigilsv1connect"
@@ -72,8 +73,183 @@ func readSpecFile(path string) (string, error) {
 
 func newRolloutCmd(gf *globalFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "rollout", Short: "Plan and operate declarative, topology-aware rollouts"}
-	cmd.AddCommand(newRolloutPlanCmd(gf))
+	cmd.AddCommand(newRolloutPlanCmd(gf), newRolloutGetCmd(gf), newRolloutListCmd(gf), newRolloutWatchCmd(gf))
+	cmd.AddCommand(newRolloutActionCmds(gf)...)
 	return cmd
+}
+
+func newRolloutGetCmd(gf *globalFlags) *cobra.Command {
+	return &cobra.Command{
+		Use:   "get <rollout-id>",
+		Short: "Show a rollout: state, per-machine hops and attempts, skipped machines, blocking violations",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cli, err := newRolloutClients(gf)
+			if err != nil {
+				return err
+			}
+			resp, err := cli.rollout.GetRollout(cmd.Context(), connect.NewRequest(&sigilsv1.GetRolloutRequest{Id: args[0]}))
+			if err != nil {
+				return err
+			}
+			return printProto(cmd, resp.Msg)
+		},
+	}
+}
+
+func newRolloutListCmd(gf *globalFlags) *cobra.Command {
+	var cluster string
+	var active bool
+	var limit int32
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "List rollouts, newest first",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cli, err := newRolloutClients(gf)
+			if err != nil {
+				return err
+			}
+			req := &sigilsv1.ListRolloutsRequest{ActiveOnly: active, Limit: limit}
+			if cluster != "" {
+				if req.ClusterId, err = cli.clusterID(cmd.Context(), cluster); err != nil {
+					return err
+				}
+			}
+			resp, err := cli.rollout.ListRollouts(cmd.Context(), connect.NewRequest(req))
+			if err != nil {
+				return err
+			}
+			return printProto(cmd, resp.Msg)
+		},
+	}
+	cmd.Flags().StringVar(&cluster, "cluster", "", "Cluster ID or name")
+	cmd.Flags().BoolVar(&active, "active", false, "Only non-terminal rollouts")
+	cmd.Flags().Int32Var(&limit, "limit", 20, "Maximum rollouts to list")
+	return cmd
+}
+
+func newRolloutWatchCmd(gf *globalFlags) *cobra.Command {
+	return &cobra.Command{
+		Use:   "watch <rollout-id>",
+		Short: "Stream a rollout until it finishes",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cli, err := newRolloutClients(gf)
+			if err != nil {
+				return err
+			}
+			stream, err := cli.rollout.WatchRollout(cmd.Context(), connect.NewRequest(&sigilsv1.WatchRolloutRequest{Id: args[0]}))
+			if err != nil {
+				return err
+			}
+			for stream.Receive() {
+				r := stream.Msg().GetRollout()
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s  %s(%s)  %.0f%%  waves=%d\n",
+					r.GetUpdatedAt().AsTime().Format("15:04:05"), r.GetState(), r.GetStateReason(), r.GetProgressRatio()*100, r.GetWavesCompleted())
+			}
+			return stream.Err()
+		},
+	}
+}
+
+// newRolloutActionCmds builds the operator commands: approve, pause, resume, abort, retry, skip.
+func newRolloutActionCmds(gf *globalFlags) []*cobra.Command {
+	type action struct {
+		use, short string
+		machine    bool // --machine required / supported
+		run        func(ctx context.Context, cli *rolloutClients, id, machine, reason string) (proto.Message, error)
+	}
+	actions := []action{
+		{use: "approve", short: "Approve a pending rollout (manual trigger)", run: func(ctx context.Context, c *rolloutClients, id, _, _ string) (proto.Message, error) {
+			r, err := c.rollout.ApproveRollout(ctx, connect.NewRequest(&sigilsv1.ApproveRolloutRequest{Id: id}))
+			return respMsg(r, err)
+		}},
+		{use: "pause", short: "Pause a rollout (the wave in flight finishes)", run: func(ctx context.Context, c *rolloutClients, id, _, reason string) (proto.Message, error) {
+			r, err := c.rollout.PauseRollout(ctx, connect.NewRequest(&sigilsv1.PauseRolloutRequest{Id: id, Reason: reason}))
+			return respMsg(r, err)
+		}},
+		{use: "resume", short: "Resume a paused rollout", run: func(ctx context.Context, c *rolloutClients, id, _, _ string) (proto.Message, error) {
+			r, err := c.rollout.ResumeRollout(ctx, connect.NewRequest(&sigilsv1.ResumeRolloutRequest{Id: id}))
+			return respMsg(r, err)
+		}},
+		{use: "abort", short: "Abort a rollout and suppress its target until desired changes or retry", run: func(ctx context.Context, c *rolloutClients, id, _, reason string) (proto.Message, error) {
+			r, err := c.rollout.AbortRollout(ctx, connect.NewRequest(&sigilsv1.AbortRolloutRequest{Id: id, Reason: reason}))
+			return respMsg(r, err)
+		}},
+		{use: "skip", short: "Skip a machine in a rollout", machine: true, run: func(ctx context.Context, c *rolloutClients, id, machine, reason string) (proto.Message, error) {
+			r, err := c.rollout.SkipRolloutMachine(ctx, connect.NewRequest(&sigilsv1.SkipRolloutMachineRequest{Id: id, MachineId: machine, Reason: reason}))
+			return respMsg(r, err)
+		}},
+	}
+	var cmds []*cobra.Command
+	for _, a := range actions {
+		var machine, reason string
+		cmd := &cobra.Command{
+			Use:   a.use + " <rollout-id>",
+			Short: a.short,
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				cli, err := newRolloutClients(gf)
+				if err != nil {
+					return err
+				}
+				out, err := a.run(cmd.Context(), cli, args[0], machine, reason)
+				if err != nil {
+					return err
+				}
+				return printProto(cmd, out)
+			},
+		}
+		cmd.Flags().StringVar(&reason, "reason", "", "Reason recorded with the action")
+		if a.machine {
+			cmd.Flags().StringVar(&machine, "machine", "", "Machine ID")
+			_ = cmd.MarkFlagRequired("machine")
+		}
+		cmds = append(cmds, cmd)
+	}
+	var cluster, kind, machine string
+	retry := &cobra.Command{
+		Use:   "retry [<rollout-id>]",
+		Short: "Retry a failed machine (--machine) or clear a cluster's suppressed target (--cluster)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cli, err := newRolloutClients(gf)
+			if err != nil {
+				return err
+			}
+			if machine != "" {
+				if len(args) != 1 {
+					return errors.New("retry --machine needs the rollout ID")
+				}
+				r, err := cli.rollout.RetryRolloutMachine(cmd.Context(), connect.NewRequest(&sigilsv1.RetryRolloutMachineRequest{Id: args[0], MachineId: machine}))
+				if err != nil {
+					return err
+				}
+				return printProto(cmd, r.Msg)
+			}
+			id, err := cli.clusterID(cmd.Context(), cluster)
+			if err != nil {
+				return err
+			}
+			if _, err := cli.rollout.RetryRollout(cmd.Context(), connect.NewRequest(&sigilsv1.RetryRolloutRequest{ClusterId: id, Kind: kind})); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), "suppressed target cleared")
+			return err
+		},
+	}
+	retry.Flags().StringVar(&machine, "machine", "", "Machine ID to retry within the rollout")
+	retry.Flags().StringVar(&cluster, "cluster", "", "Cluster ID or name whose suppressed target to clear")
+	retry.Flags().StringVar(&kind, "kind", "talos", "Rollout kind: talos or kubernetes")
+	return append(cmds, retry)
+}
+
+func respMsg[T any](r *connect.Response[T], err error) (proto.Message, error) {
+	if err != nil {
+		return nil, err
+	}
+	m, _ := any(r.Msg).(proto.Message)
+	return m, nil
 }
 
 func newRolloutPlanCmd(gf *globalFlags) *cobra.Command {

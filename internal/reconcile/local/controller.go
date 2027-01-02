@@ -2,6 +2,7 @@ package local
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 	pluginv1 "github.com/dusto/sigils/gen/proto/sigils/plugin/v1"
 	"github.com/dusto/sigils/internal/inventory"
+	"github.com/dusto/sigils/internal/rollout"
 	"github.com/dusto/sigils/internal/store"
 	"github.com/dusto/sigils/internal/talos"
 )
@@ -86,7 +88,18 @@ type ReconcileController struct {
 
 	mu       sync.Mutex
 	inFlight map[string]struct{}
+
+	// afterSweep runs after every machine sweep (the rollout controller, S-0015).
+	afterSweep func(ctx context.Context) error
+	metrics    *rollout.Metrics
 }
+
+// SetAfterSweep registers a function run after every reconcile sweep, so rollouts share the
+// loop, its hot-reloadable interval, and its disabled switch (S-0013 R3).
+func (c *ReconcileController) SetAfterSweep(fn func(ctx context.Context) error) { c.afterSweep = fn }
+
+// SetMetrics configures reconcile loop metrics.
+func (c *ReconcileController) SetMetrics(m *rollout.Metrics) { c.metrics = m }
 
 // NewReconcileController constructs NewReconcileController.
 func NewReconcileController(s store.Store, engine *talos.Engine, nodeClient NodeClient, exec *Executor) *ReconcileController {
@@ -275,8 +288,22 @@ func (c *ReconcileController) RecoverStaleApplying(ctx context.Context) error {
 	return nil
 }
 
-// ReconcileAllOnce evaluates every cluster-assigned machine once according to its cluster's reconcile_policy.
+// ReconcileAllOnce evaluates every cluster-assigned machine once according to its cluster's
+// reconcile_policy, then steps rollouts.
 func (c *ReconcileController) ReconcileAllOnce(ctx context.Context) error {
+	started := time.Now()
+	err := c.reconcileMachines(ctx)
+	if c.afterSweep != nil && ctx.Err() == nil {
+		if rErr := c.afterSweep(ctx); rErr != nil && ctx.Err() == nil {
+			c.logger.Warn("rollout controller tick failed", "error", rErr)
+			err = errors.Join(err, rErr)
+		}
+	}
+	c.metrics.ObserveReconcileTick(err, time.Since(started), time.Now())
+	return err
+}
+
+func (c *ReconcileController) reconcileMachines(ctx context.Context) error {
 	if err := c.RecoverStaleApplying(ctx); err != nil && ctx.Err() == nil {
 		c.logger.Warn("stale applying recovery check failed", "error", err)
 	}

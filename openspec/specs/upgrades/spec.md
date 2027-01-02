@@ -77,6 +77,10 @@ versions or re-check the pair at finalization, whichever executor ran the operat
 - **WHEN** `UpgradeTalos` targets `v1.14.9` on a cluster running Talos `v1.14.2` with a supported Kubernetes version
 - **THEN** the check passes and the upgrade is planned
 
+#### Scenario: The other component is mid-change before a wave
+- **WHEN** a Talos rollout is about to dispatch a wave and a machine's rendered pair (its hop's Talos with the cluster's observed Kubernetes) fails `CheckPair`
+- **THEN** the wave is not dispatched and the rollout is `blocked(version_check)`; rollouts re-plan from each machine's observed version before every wave instead of re-checking at finalization (`S-0015 R6`)
+
 #### Scenario: Finished upgrades leave desired versions alone
 - **WHEN** a local or remote `UpgradeTalos` to `v1.14.1` or `UpgradeKubernetes` to `v1.37.1` succeeds on every machine
 - **THEN** the operation is `SUCCEEDED`, the machines report the new observed version, and `cluster.talos_version` / `kubernetes_version` keep the values last applied through the API

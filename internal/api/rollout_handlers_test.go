@@ -128,3 +128,99 @@ func TestRolloutPolicyCRUDAndPlanRollout(t *testing.T) {
 		t.Fatalf("delete detached policy: %v", err)
 	}
 }
+
+func TestRolloutOperatorActions(t *testing.T) {
+	ctx := context.Background()
+	st, _, srv, _ := newTestControlPlane(t, &spyExecutor{status: "RUNNING"})
+	cli := sigilsv1connect.NewRolloutServiceClient(http.DefaultClient, srv.URL)
+	c := &store.Cluster{Name: "ops", Endpoint: "https://ops:6443", TalosVersion: "v1.14.9", KubernetesVersion: "v1.36.2",
+		SecretsBundleEnc: []byte("enc"), SecretsNonce: []byte("nonce"), SecretsKeyID: "k1"}
+	if err := st.CreateCluster(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	r := &store.Rollout{ClusterID: c.ID, Kind: "talos", TargetTalosVersion: "v1.14.9", TargetKey: "talos=v1.14.9", Trigger: store.RolloutTriggerDeclarative,
+		State: store.RolloutPending, ProgressJSON: `{"machines":{"m1":{"name":"w-1","role":"worker","status":"failed","hops":[{"talos":"v1.14.9"}],"attempts":[2]}}}`}
+	if err := st.CreateRollout(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	steps := []struct {
+		name      string
+		call      func() (*sigilsv1.Rollout, error)
+		wantCode  connect.Code
+		wantState string
+	}{
+		{name: "approve a pending rollout", call: func() (*sigilsv1.Rollout, error) {
+			resp, err := cli.ApproveRollout(ctx, connect.NewRequest(&sigilsv1.ApproveRolloutRequest{Id: r.ID}))
+			return msgRollout(resp, err)
+		}, wantState: store.RolloutPending},
+		{name: "approving twice is refused", call: func() (*sigilsv1.Rollout, error) {
+			resp, err := cli.ApproveRollout(ctx, connect.NewRequest(&sigilsv1.ApproveRolloutRequest{Id: r.ID}))
+			return msgRollout(resp, err)
+		}, wantCode: connect.CodeFailedPrecondition},
+		{name: "pause", call: func() (*sigilsv1.Rollout, error) {
+			resp, err := cli.PauseRollout(ctx, connect.NewRequest(&sigilsv1.PauseRolloutRequest{Id: r.ID}))
+			return msgRollout(resp, err)
+		}, wantState: store.RolloutPaused},
+		{name: "retry the failed machine", call: func() (*sigilsv1.Rollout, error) {
+			resp, err := cli.RetryRolloutMachine(ctx, connect.NewRequest(&sigilsv1.RetryRolloutMachineRequest{Id: r.ID, MachineId: "m1"}))
+			return msgRollout(resp, err)
+		}, wantState: store.RolloutPaused},
+		{name: "resume", call: func() (*sigilsv1.Rollout, error) {
+			resp, err := cli.ResumeRollout(ctx, connect.NewRequest(&sigilsv1.ResumeRolloutRequest{Id: r.ID}))
+			return msgRollout(resp, err)
+		}, wantState: store.RolloutProgressing},
+		{name: "abort suppresses the target", call: func() (*sigilsv1.Rollout, error) {
+			resp, err := cli.AbortRollout(ctx, connect.NewRequest(&sigilsv1.AbortRolloutRequest{Id: r.ID}))
+			return msgRollout(resp, err)
+		}, wantState: store.RolloutAborted},
+		{name: "a terminal rollout refuses actions", call: func() (*sigilsv1.Rollout, error) {
+			resp, err := cli.PauseRollout(ctx, connect.NewRequest(&sigilsv1.PauseRolloutRequest{Id: r.ID}))
+			return msgRollout(resp, err)
+		}, wantCode: connect.CodeFailedPrecondition},
+	}
+	for _, s := range steps {
+		got, err := s.call()
+		if s.wantCode != 0 {
+			if connect.CodeOf(err) != s.wantCode {
+				t.Fatalf("%s: err = %v, want %v", s.name, err, s.wantCode)
+			}
+			continue
+		}
+		if err != nil || got.GetState() != s.wantState {
+			t.Fatalf("%s: rollout = %v, %v; want state %s", s.name, got.GetState(), err, s.wantState)
+		}
+	}
+	got, err := cli.GetRollout(ctx, connect.NewRequest(&sigilsv1.GetRolloutRequest{Id: r.ID}))
+	if err != nil || got.Msg.GetRollout().GetSuppressedTarget().GetReason() != "operator" || got.Msg.GetRollout().GetMachines()[0].GetStatus() != "pending" {
+		t.Fatalf("GetRollout = %+v, %v", got, err)
+	}
+	// Watch ends immediately on a terminal rollout after one snapshot.
+	stream, err := cli.WatchRollout(ctx, connect.NewRequest(&sigilsv1.WatchRolloutRequest{Id: r.ID}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for stream.Receive() {
+		n++
+	}
+	if n != 1 || stream.Err() != nil {
+		t.Fatalf("watch messages = %d, err %v", n, stream.Err())
+	}
+	if _, err := cli.RetryRollout(ctx, connect.NewRequest(&sigilsv1.RetryRolloutRequest{ClusterId: c.ID, Kind: "talos"})); err != nil {
+		t.Fatalf("RetryRollout: %v", err)
+	}
+	if _, err := st.GetRolloutSuppression(ctx, c.ID, "talos"); err == nil {
+		t.Fatal("RetryRollout left the suppression")
+	}
+	list, err := cli.ListRollouts(ctx, connect.NewRequest(&sigilsv1.ListRolloutsRequest{ClusterId: c.ID}))
+	if err != nil || len(list.Msg.GetRollouts()) != 1 {
+		t.Fatalf("ListRollouts = %v, %v", list, err)
+	}
+}
+
+func msgRollout[T any](resp *connect.Response[T], err error) (*sigilsv1.Rollout, error) {
+	if err != nil {
+		return nil, err
+	}
+	return any(resp.Msg).(interface{ GetRollout() *sigilsv1.Rollout }).GetRollout(), nil
+}

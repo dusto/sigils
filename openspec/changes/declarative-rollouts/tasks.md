@@ -25,7 +25,7 @@ One PR per slice, stacked in order. Each slice ships the metrics for the code it
    `sigils_rollout_planner_duration_seconds`.
 7. [x] Health observer: periodic Talos-only probe filling `machine_status` and observed versions. Adds the health and
    etcd-margin metrics.
-8. [ ] Rollout controller: drift detection, rollout creation, windows, wave stepping, catch-up hops holding one slot,
+8. [x] Rollout controller: drift detection, rollout creation, windows, wave stepping, catch-up hops holding one slot,
    soak, retries, blocked/paused/aborted rules, targeted artifact fetch, suppression, supersede-on-edit, lease, and
    the safety self-check (`S-0015 R2`–`R7`). `Get/List/Watch/Approve/Pause/Resume/Abort/Retry/RetryMachine/SkipMachine`
    RPCs and `sigils rollout` commands. Adds the scrape-time collector and lifecycle, safety, controller, lease,

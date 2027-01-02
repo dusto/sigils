@@ -145,6 +145,166 @@ message PlanRolloutResponse {
   string policy_json = 2;
 }
 
+// RolloutMachine is one machine's progress within a rollout.
+message RolloutMachine {
+  string machine_id = 1;
+  string name = 2;
+  string role = 3;
+  // pending, in_progress, succeeded, failed, skipped, awaiting_reprovision, reprovisioning.
+  string status = 4;
+  // Observed version before the rollout touched the machine.
+  string from_version = 5;
+  repeated RolloutHop hops = 6;
+  int32 hop_index = 7;
+  // Dispatch attempts per hop.
+  repeated int32 attempts = 8;
+  string operation_id = 9;
+  string last_error = 10;
+  bool canary = 11;
+  // Between catch-up hops: waiting for health and the re-rendered config to apply.
+  bool waiting_sync = 12;
+  string skip_reason = 13;
+  google.protobuf.Timestamp started_at = 14;
+  google.protobuf.Timestamp finished_at = 15;
+  int32 wave = 16;
+  // "upgrade" or "reprovision".
+  string action = 17;
+}
+
+// SuppressedTarget is an aborted target that is not retried automatically (S-0015 R5).
+message SuppressedTarget {
+  string kind = 1;
+  string target_key = 2;
+  string rollout_id = 3;
+  string reason = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+message Rollout {
+  string id = 1;
+  string cluster_id = 2;
+  // "talos" or "kubernetes".
+  string kind = 3;
+  string target_talos_version = 4;
+  string target_kubernetes_version = 5;
+  // "declarative" or "imperative".
+  string trigger = 6;
+  // pending, waiting_for_window, progressing, soaking, blocked, paused, succeeded,
+  // succeeded_with_skips, aborted, failed, superseded.
+  string state = 7;
+  string state_reason = 8;
+  google.protobuf.Timestamp state_entered_at = 9;
+  bool approved = 10;
+  repeated RolloutMachine machines = 11;
+  repeated SkippedMachine skipped = 12;
+  // Live planner output while blocked.
+  repeated RolloutViolation blocked_violations = 13;
+  SuppressedTarget suppressed_target = 14;
+  int32 waves_completed = 15;
+  // Phase of the wave in flight, if any.
+  string current_wave_phase = 16;
+  double progress_ratio = 17;
+  google.protobuf.Timestamp soak_until = 18;
+  string order = 19;
+  // Effective policy as JSON.
+  string policy_json = 20;
+  // Replica holding the lease.
+  string owner = 21;
+  string created_by = 22;
+  google.protobuf.Timestamp created_at = 23;
+  google.protobuf.Timestamp updated_at = 24;
+  google.protobuf.Timestamp finished_at = 25;
+  int64 revision = 26;
+}
+
+message GetRolloutRequest {
+  string id = 1;
+}
+
+message GetRolloutResponse {
+  Rollout rollout = 1;
+}
+
+message ListRolloutsRequest {
+  string cluster_id = 1;
+  bool active_only = 2;
+  int32 limit = 3;
+}
+
+message ListRolloutsResponse {
+  repeated Rollout rollouts = 1;
+}
+
+message WatchRolloutRequest {
+  string id = 1;
+}
+
+message WatchRolloutResponse {
+  Rollout rollout = 1;
+}
+
+message ApproveRolloutRequest {
+  string id = 1;
+}
+
+message PauseRolloutRequest {
+  string id = 1;
+  string reason = 2;
+}
+
+message ResumeRolloutRequest {
+  string id = 1;
+}
+
+message AbortRolloutRequest {
+  string id = 1;
+  string reason = 2;
+}
+
+message ApproveRolloutResponse {
+  Rollout rollout = 1;
+}
+
+message PauseRolloutResponse {
+  Rollout rollout = 1;
+}
+
+message ResumeRolloutResponse {
+  Rollout rollout = 1;
+}
+
+message AbortRolloutResponse {
+  Rollout rollout = 1;
+}
+
+message RetryRolloutMachineResponse {
+  Rollout rollout = 1;
+}
+
+message SkipRolloutMachineResponse {
+  Rollout rollout = 1;
+}
+
+
+message RetryRolloutRequest {
+  // Clears the suppressed target of (cluster_id, kind) so the controller may retry it.
+  string cluster_id = 1;
+  string kind = 2;
+}
+
+message RetryRolloutResponse {}
+
+message RetryRolloutMachineRequest {
+  string id = 1;
+  string machine_id = 2;
+}
+
+message SkipRolloutMachineRequest {
+  string id = 1;
+  string machine_id = 2;
+  string reason = 3;
+}
+
 service RolloutService {
   rpc PlanRollout(PlanRolloutRequest) returns (PlanRolloutResponse) {
     option (sigils.v1.rpc_auth) = {
@@ -192,6 +352,87 @@ service RolloutService {
       read_only: false
       audit_policy: AUDIT_POLICY_ALWAYS
       resource_type: "rollout_policy"
+    };
+  }
+  rpc GetRollout(GetRolloutRequest) returns (GetRolloutResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "rollout"
+    };
+  }
+  rpc ListRollouts(ListRolloutsRequest) returns (ListRolloutsResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "rollout"
+    };
+  }
+  rpc WatchRollout(WatchRolloutRequest) returns (stream WatchRolloutResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER]
+      read_only: true
+      audit_policy: AUDIT_POLICY_ON_FAILURE
+      resource_type: "rollout"
+      note: "Server-streaming; closed on server drain (S-0013 R1)"
+    };
+  }
+  rpc ApproveRollout(ApproveRolloutRequest) returns (ApproveRolloutResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "rollout"
+    };
+  }
+  rpc PauseRollout(PauseRolloutRequest) returns (PauseRolloutResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "rollout"
+    };
+  }
+  rpc ResumeRollout(ResumeRolloutRequest) returns (ResumeRolloutResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "rollout"
+    };
+  }
+  rpc AbortRollout(AbortRolloutRequest) returns (AbortRolloutResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "rollout"
+    };
+  }
+  rpc RetryRollout(RetryRolloutRequest) returns (RetryRolloutResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "rollout"
+    };
+  }
+  rpc RetryRolloutMachine(RetryRolloutMachineRequest) returns (RetryRolloutMachineResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "rollout"
+    };
+  }
+  rpc SkipRolloutMachine(SkipRolloutMachineRequest) returns (SkipRolloutMachineResponse) {
+    option (sigils.v1.rpc_auth) = {
+      allowed_roles: [ROLE_ADMIN, ROLE_OPERATOR]
+      read_only: false
+      audit_policy: AUDIT_POLICY_ALWAYS
+      resource_type: "rollout"
     };
   }
 }

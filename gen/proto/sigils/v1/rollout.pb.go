@@ -1232,6 +1232,1450 @@ func (x *PlanRolloutResponse) GetPolicyJson() string {
 	return ""
 }
 
+// RolloutMachine is one machine's progress within a rollout.
+type RolloutMachine struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	MachineId string                 `protobuf:"bytes,1,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
+	Name      string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Role      string                 `protobuf:"bytes,3,opt,name=role,proto3" json:"role,omitempty"`
+	// pending, in_progress, succeeded, failed, skipped, awaiting_reprovision, reprovisioning.
+	Status string `protobuf:"bytes,4,opt,name=status,proto3" json:"status,omitempty"`
+	// Observed version before the rollout touched the machine.
+	FromVersion string        `protobuf:"bytes,5,opt,name=from_version,json=fromVersion,proto3" json:"from_version,omitempty"`
+	Hops        []*RolloutHop `protobuf:"bytes,6,rep,name=hops,proto3" json:"hops,omitempty"`
+	HopIndex    int32         `protobuf:"varint,7,opt,name=hop_index,json=hopIndex,proto3" json:"hop_index,omitempty"`
+	// Dispatch attempts per hop.
+	Attempts    []int32 `protobuf:"varint,8,rep,packed,name=attempts,proto3" json:"attempts,omitempty"`
+	OperationId string  `protobuf:"bytes,9,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
+	LastError   string  `protobuf:"bytes,10,opt,name=last_error,json=lastError,proto3" json:"last_error,omitempty"`
+	Canary      bool    `protobuf:"varint,11,opt,name=canary,proto3" json:"canary,omitempty"`
+	// Between catch-up hops: waiting for health and the re-rendered config to apply.
+	WaitingSync bool                   `protobuf:"varint,12,opt,name=waiting_sync,json=waitingSync,proto3" json:"waiting_sync,omitempty"`
+	SkipReason  string                 `protobuf:"bytes,13,opt,name=skip_reason,json=skipReason,proto3" json:"skip_reason,omitempty"`
+	StartedAt   *timestamppb.Timestamp `protobuf:"bytes,14,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
+	FinishedAt  *timestamppb.Timestamp `protobuf:"bytes,15,opt,name=finished_at,json=finishedAt,proto3" json:"finished_at,omitempty"`
+	Wave        int32                  `protobuf:"varint,16,opt,name=wave,proto3" json:"wave,omitempty"`
+	// "upgrade" or "reprovision".
+	Action        string `protobuf:"bytes,17,opt,name=action,proto3" json:"action,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RolloutMachine) Reset() {
+	*x = RolloutMachine{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RolloutMachine) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RolloutMachine) ProtoMessage() {}
+
+func (x *RolloutMachine) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RolloutMachine.ProtoReflect.Descriptor instead.
+func (*RolloutMachine) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *RolloutMachine) GetMachineId() string {
+	if x != nil {
+		return x.MachineId
+	}
+	return ""
+}
+
+func (x *RolloutMachine) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *RolloutMachine) GetRole() string {
+	if x != nil {
+		return x.Role
+	}
+	return ""
+}
+
+func (x *RolloutMachine) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *RolloutMachine) GetFromVersion() string {
+	if x != nil {
+		return x.FromVersion
+	}
+	return ""
+}
+
+func (x *RolloutMachine) GetHops() []*RolloutHop {
+	if x != nil {
+		return x.Hops
+	}
+	return nil
+}
+
+func (x *RolloutMachine) GetHopIndex() int32 {
+	if x != nil {
+		return x.HopIndex
+	}
+	return 0
+}
+
+func (x *RolloutMachine) GetAttempts() []int32 {
+	if x != nil {
+		return x.Attempts
+	}
+	return nil
+}
+
+func (x *RolloutMachine) GetOperationId() string {
+	if x != nil {
+		return x.OperationId
+	}
+	return ""
+}
+
+func (x *RolloutMachine) GetLastError() string {
+	if x != nil {
+		return x.LastError
+	}
+	return ""
+}
+
+func (x *RolloutMachine) GetCanary() bool {
+	if x != nil {
+		return x.Canary
+	}
+	return false
+}
+
+func (x *RolloutMachine) GetWaitingSync() bool {
+	if x != nil {
+		return x.WaitingSync
+	}
+	return false
+}
+
+func (x *RolloutMachine) GetSkipReason() string {
+	if x != nil {
+		return x.SkipReason
+	}
+	return ""
+}
+
+func (x *RolloutMachine) GetStartedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.StartedAt
+	}
+	return nil
+}
+
+func (x *RolloutMachine) GetFinishedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.FinishedAt
+	}
+	return nil
+}
+
+func (x *RolloutMachine) GetWave() int32 {
+	if x != nil {
+		return x.Wave
+	}
+	return 0
+}
+
+func (x *RolloutMachine) GetAction() string {
+	if x != nil {
+		return x.Action
+	}
+	return ""
+}
+
+// SuppressedTarget is an aborted target that is not retried automatically (S-0015 R5).
+type SuppressedTarget struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Kind          string                 `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`
+	TargetKey     string                 `protobuf:"bytes,2,opt,name=target_key,json=targetKey,proto3" json:"target_key,omitempty"`
+	RolloutId     string                 `protobuf:"bytes,3,opt,name=rollout_id,json=rolloutId,proto3" json:"rollout_id,omitempty"`
+	Reason        string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
+	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SuppressedTarget) Reset() {
+	*x = SuppressedTarget{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SuppressedTarget) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SuppressedTarget) ProtoMessage() {}
+
+func (x *SuppressedTarget) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SuppressedTarget.ProtoReflect.Descriptor instead.
+func (*SuppressedTarget) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *SuppressedTarget) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *SuppressedTarget) GetTargetKey() string {
+	if x != nil {
+		return x.TargetKey
+	}
+	return ""
+}
+
+func (x *SuppressedTarget) GetRolloutId() string {
+	if x != nil {
+		return x.RolloutId
+	}
+	return ""
+}
+
+func (x *SuppressedTarget) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *SuppressedTarget) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
+type Rollout struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Id        string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	ClusterId string                 `protobuf:"bytes,2,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
+	// "talos" or "kubernetes".
+	Kind                    string `protobuf:"bytes,3,opt,name=kind,proto3" json:"kind,omitempty"`
+	TargetTalosVersion      string `protobuf:"bytes,4,opt,name=target_talos_version,json=targetTalosVersion,proto3" json:"target_talos_version,omitempty"`
+	TargetKubernetesVersion string `protobuf:"bytes,5,opt,name=target_kubernetes_version,json=targetKubernetesVersion,proto3" json:"target_kubernetes_version,omitempty"`
+	// "declarative" or "imperative".
+	Trigger string `protobuf:"bytes,6,opt,name=trigger,proto3" json:"trigger,omitempty"`
+	// pending, waiting_for_window, progressing, soaking, blocked, paused, succeeded,
+	// succeeded_with_skips, aborted, failed, superseded.
+	State          string                 `protobuf:"bytes,7,opt,name=state,proto3" json:"state,omitempty"`
+	StateReason    string                 `protobuf:"bytes,8,opt,name=state_reason,json=stateReason,proto3" json:"state_reason,omitempty"`
+	StateEnteredAt *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=state_entered_at,json=stateEnteredAt,proto3" json:"state_entered_at,omitempty"`
+	Approved       bool                   `protobuf:"varint,10,opt,name=approved,proto3" json:"approved,omitempty"`
+	Machines       []*RolloutMachine      `protobuf:"bytes,11,rep,name=machines,proto3" json:"machines,omitempty"`
+	Skipped        []*SkippedMachine      `protobuf:"bytes,12,rep,name=skipped,proto3" json:"skipped,omitempty"`
+	// Live planner output while blocked.
+	BlockedViolations []*RolloutViolation `protobuf:"bytes,13,rep,name=blocked_violations,json=blockedViolations,proto3" json:"blocked_violations,omitempty"`
+	SuppressedTarget  *SuppressedTarget   `protobuf:"bytes,14,opt,name=suppressed_target,json=suppressedTarget,proto3" json:"suppressed_target,omitempty"`
+	WavesCompleted    int32               `protobuf:"varint,15,opt,name=waves_completed,json=wavesCompleted,proto3" json:"waves_completed,omitempty"`
+	// Phase of the wave in flight, if any.
+	CurrentWavePhase string                 `protobuf:"bytes,16,opt,name=current_wave_phase,json=currentWavePhase,proto3" json:"current_wave_phase,omitempty"`
+	ProgressRatio    float64                `protobuf:"fixed64,17,opt,name=progress_ratio,json=progressRatio,proto3" json:"progress_ratio,omitempty"`
+	SoakUntil        *timestamppb.Timestamp `protobuf:"bytes,18,opt,name=soak_until,json=soakUntil,proto3" json:"soak_until,omitempty"`
+	Order            string                 `protobuf:"bytes,19,opt,name=order,proto3" json:"order,omitempty"`
+	// Effective policy as JSON.
+	PolicyJson string `protobuf:"bytes,20,opt,name=policy_json,json=policyJson,proto3" json:"policy_json,omitempty"`
+	// Replica holding the lease.
+	Owner         string                 `protobuf:"bytes,21,opt,name=owner,proto3" json:"owner,omitempty"`
+	CreatedBy     string                 `protobuf:"bytes,22,opt,name=created_by,json=createdBy,proto3" json:"created_by,omitempty"`
+	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,23,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	UpdatedAt     *timestamppb.Timestamp `protobuf:"bytes,24,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	FinishedAt    *timestamppb.Timestamp `protobuf:"bytes,25,opt,name=finished_at,json=finishedAt,proto3" json:"finished_at,omitempty"`
+	Revision      int64                  `protobuf:"varint,26,opt,name=revision,proto3" json:"revision,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Rollout) Reset() {
+	*x = Rollout{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Rollout) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Rollout) ProtoMessage() {}
+
+func (x *Rollout) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Rollout.ProtoReflect.Descriptor instead.
+func (*Rollout) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *Rollout) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *Rollout) GetClusterId() string {
+	if x != nil {
+		return x.ClusterId
+	}
+	return ""
+}
+
+func (x *Rollout) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *Rollout) GetTargetTalosVersion() string {
+	if x != nil {
+		return x.TargetTalosVersion
+	}
+	return ""
+}
+
+func (x *Rollout) GetTargetKubernetesVersion() string {
+	if x != nil {
+		return x.TargetKubernetesVersion
+	}
+	return ""
+}
+
+func (x *Rollout) GetTrigger() string {
+	if x != nil {
+		return x.Trigger
+	}
+	return ""
+}
+
+func (x *Rollout) GetState() string {
+	if x != nil {
+		return x.State
+	}
+	return ""
+}
+
+func (x *Rollout) GetStateReason() string {
+	if x != nil {
+		return x.StateReason
+	}
+	return ""
+}
+
+func (x *Rollout) GetStateEnteredAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.StateEnteredAt
+	}
+	return nil
+}
+
+func (x *Rollout) GetApproved() bool {
+	if x != nil {
+		return x.Approved
+	}
+	return false
+}
+
+func (x *Rollout) GetMachines() []*RolloutMachine {
+	if x != nil {
+		return x.Machines
+	}
+	return nil
+}
+
+func (x *Rollout) GetSkipped() []*SkippedMachine {
+	if x != nil {
+		return x.Skipped
+	}
+	return nil
+}
+
+func (x *Rollout) GetBlockedViolations() []*RolloutViolation {
+	if x != nil {
+		return x.BlockedViolations
+	}
+	return nil
+}
+
+func (x *Rollout) GetSuppressedTarget() *SuppressedTarget {
+	if x != nil {
+		return x.SuppressedTarget
+	}
+	return nil
+}
+
+func (x *Rollout) GetWavesCompleted() int32 {
+	if x != nil {
+		return x.WavesCompleted
+	}
+	return 0
+}
+
+func (x *Rollout) GetCurrentWavePhase() string {
+	if x != nil {
+		return x.CurrentWavePhase
+	}
+	return ""
+}
+
+func (x *Rollout) GetProgressRatio() float64 {
+	if x != nil {
+		return x.ProgressRatio
+	}
+	return 0
+}
+
+func (x *Rollout) GetSoakUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.SoakUntil
+	}
+	return nil
+}
+
+func (x *Rollout) GetOrder() string {
+	if x != nil {
+		return x.Order
+	}
+	return ""
+}
+
+func (x *Rollout) GetPolicyJson() string {
+	if x != nil {
+		return x.PolicyJson
+	}
+	return ""
+}
+
+func (x *Rollout) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
+func (x *Rollout) GetCreatedBy() string {
+	if x != nil {
+		return x.CreatedBy
+	}
+	return ""
+}
+
+func (x *Rollout) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
+func (x *Rollout) GetUpdatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.UpdatedAt
+	}
+	return nil
+}
+
+func (x *Rollout) GetFinishedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.FinishedAt
+	}
+	return nil
+}
+
+func (x *Rollout) GetRevision() int64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+type GetRolloutRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetRolloutRequest) Reset() {
+	*x = GetRolloutRequest{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetRolloutRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetRolloutRequest) ProtoMessage() {}
+
+func (x *GetRolloutRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetRolloutRequest.ProtoReflect.Descriptor instead.
+func (*GetRolloutRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *GetRolloutRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+type GetRolloutResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rollout       *Rollout               `protobuf:"bytes,1,opt,name=rollout,proto3" json:"rollout,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetRolloutResponse) Reset() {
+	*x = GetRolloutResponse{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetRolloutResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetRolloutResponse) ProtoMessage() {}
+
+func (x *GetRolloutResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetRolloutResponse.ProtoReflect.Descriptor instead.
+func (*GetRolloutResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *GetRolloutResponse) GetRollout() *Rollout {
+	if x != nil {
+		return x.Rollout
+	}
+	return nil
+}
+
+type ListRolloutsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ClusterId     string                 `protobuf:"bytes,1,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
+	ActiveOnly    bool                   `protobuf:"varint,2,opt,name=active_only,json=activeOnly,proto3" json:"active_only,omitempty"`
+	Limit         int32                  `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRolloutsRequest) Reset() {
+	*x = ListRolloutsRequest{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRolloutsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRolloutsRequest) ProtoMessage() {}
+
+func (x *ListRolloutsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRolloutsRequest.ProtoReflect.Descriptor instead.
+func (*ListRolloutsRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *ListRolloutsRequest) GetClusterId() string {
+	if x != nil {
+		return x.ClusterId
+	}
+	return ""
+}
+
+func (x *ListRolloutsRequest) GetActiveOnly() bool {
+	if x != nil {
+		return x.ActiveOnly
+	}
+	return false
+}
+
+func (x *ListRolloutsRequest) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type ListRolloutsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rollouts      []*Rollout             `protobuf:"bytes,1,rep,name=rollouts,proto3" json:"rollouts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRolloutsResponse) Reset() {
+	*x = ListRolloutsResponse{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRolloutsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRolloutsResponse) ProtoMessage() {}
+
+func (x *ListRolloutsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRolloutsResponse.ProtoReflect.Descriptor instead.
+func (*ListRolloutsResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *ListRolloutsResponse) GetRollouts() []*Rollout {
+	if x != nil {
+		return x.Rollouts
+	}
+	return nil
+}
+
+type WatchRolloutRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WatchRolloutRequest) Reset() {
+	*x = WatchRolloutRequest{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WatchRolloutRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WatchRolloutRequest) ProtoMessage() {}
+
+func (x *WatchRolloutRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WatchRolloutRequest.ProtoReflect.Descriptor instead.
+func (*WatchRolloutRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *WatchRolloutRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+type WatchRolloutResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rollout       *Rollout               `protobuf:"bytes,1,opt,name=rollout,proto3" json:"rollout,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WatchRolloutResponse) Reset() {
+	*x = WatchRolloutResponse{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WatchRolloutResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WatchRolloutResponse) ProtoMessage() {}
+
+func (x *WatchRolloutResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WatchRolloutResponse.ProtoReflect.Descriptor instead.
+func (*WatchRolloutResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *WatchRolloutResponse) GetRollout() *Rollout {
+	if x != nil {
+		return x.Rollout
+	}
+	return nil
+}
+
+type ApproveRolloutRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApproveRolloutRequest) Reset() {
+	*x = ApproveRolloutRequest{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApproveRolloutRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApproveRolloutRequest) ProtoMessage() {}
+
+func (x *ApproveRolloutRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApproveRolloutRequest.ProtoReflect.Descriptor instead.
+func (*ApproveRolloutRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *ApproveRolloutRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+type PauseRolloutRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PauseRolloutRequest) Reset() {
+	*x = PauseRolloutRequest{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PauseRolloutRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PauseRolloutRequest) ProtoMessage() {}
+
+func (x *PauseRolloutRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PauseRolloutRequest.ProtoReflect.Descriptor instead.
+func (*PauseRolloutRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *PauseRolloutRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *PauseRolloutRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+type ResumeRolloutRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeRolloutRequest) Reset() {
+	*x = ResumeRolloutRequest{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeRolloutRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeRolloutRequest) ProtoMessage() {}
+
+func (x *ResumeRolloutRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeRolloutRequest.ProtoReflect.Descriptor instead.
+func (*ResumeRolloutRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *ResumeRolloutRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+type AbortRolloutRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AbortRolloutRequest) Reset() {
+	*x = AbortRolloutRequest{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AbortRolloutRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AbortRolloutRequest) ProtoMessage() {}
+
+func (x *AbortRolloutRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AbortRolloutRequest.ProtoReflect.Descriptor instead.
+func (*AbortRolloutRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *AbortRolloutRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *AbortRolloutRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+type ApproveRolloutResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rollout       *Rollout               `protobuf:"bytes,1,opt,name=rollout,proto3" json:"rollout,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApproveRolloutResponse) Reset() {
+	*x = ApproveRolloutResponse{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApproveRolloutResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApproveRolloutResponse) ProtoMessage() {}
+
+func (x *ApproveRolloutResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApproveRolloutResponse.ProtoReflect.Descriptor instead.
+func (*ApproveRolloutResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *ApproveRolloutResponse) GetRollout() *Rollout {
+	if x != nil {
+		return x.Rollout
+	}
+	return nil
+}
+
+type PauseRolloutResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rollout       *Rollout               `protobuf:"bytes,1,opt,name=rollout,proto3" json:"rollout,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PauseRolloutResponse) Reset() {
+	*x = PauseRolloutResponse{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PauseRolloutResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PauseRolloutResponse) ProtoMessage() {}
+
+func (x *PauseRolloutResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PauseRolloutResponse.ProtoReflect.Descriptor instead.
+func (*PauseRolloutResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *PauseRolloutResponse) GetRollout() *Rollout {
+	if x != nil {
+		return x.Rollout
+	}
+	return nil
+}
+
+type ResumeRolloutResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rollout       *Rollout               `protobuf:"bytes,1,opt,name=rollout,proto3" json:"rollout,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeRolloutResponse) Reset() {
+	*x = ResumeRolloutResponse{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeRolloutResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeRolloutResponse) ProtoMessage() {}
+
+func (x *ResumeRolloutResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeRolloutResponse.ProtoReflect.Descriptor instead.
+func (*ResumeRolloutResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *ResumeRolloutResponse) GetRollout() *Rollout {
+	if x != nil {
+		return x.Rollout
+	}
+	return nil
+}
+
+type AbortRolloutResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rollout       *Rollout               `protobuf:"bytes,1,opt,name=rollout,proto3" json:"rollout,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AbortRolloutResponse) Reset() {
+	*x = AbortRolloutResponse{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AbortRolloutResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AbortRolloutResponse) ProtoMessage() {}
+
+func (x *AbortRolloutResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AbortRolloutResponse.ProtoReflect.Descriptor instead.
+func (*AbortRolloutResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *AbortRolloutResponse) GetRollout() *Rollout {
+	if x != nil {
+		return x.Rollout
+	}
+	return nil
+}
+
+type RetryRolloutMachineResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rollout       *Rollout               `protobuf:"bytes,1,opt,name=rollout,proto3" json:"rollout,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RetryRolloutMachineResponse) Reset() {
+	*x = RetryRolloutMachineResponse{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RetryRolloutMachineResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RetryRolloutMachineResponse) ProtoMessage() {}
+
+func (x *RetryRolloutMachineResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RetryRolloutMachineResponse.ProtoReflect.Descriptor instead.
+func (*RetryRolloutMachineResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *RetryRolloutMachineResponse) GetRollout() *Rollout {
+	if x != nil {
+		return x.Rollout
+	}
+	return nil
+}
+
+type SkipRolloutMachineResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rollout       *Rollout               `protobuf:"bytes,1,opt,name=rollout,proto3" json:"rollout,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SkipRolloutMachineResponse) Reset() {
+	*x = SkipRolloutMachineResponse{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SkipRolloutMachineResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SkipRolloutMachineResponse) ProtoMessage() {}
+
+func (x *SkipRolloutMachineResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SkipRolloutMachineResponse.ProtoReflect.Descriptor instead.
+func (*SkipRolloutMachineResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *SkipRolloutMachineResponse) GetRollout() *Rollout {
+	if x != nil {
+		return x.Rollout
+	}
+	return nil
+}
+
+type RetryRolloutRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Clears the suppressed target of (cluster_id, kind) so the controller may retry it.
+	ClusterId     string `protobuf:"bytes,1,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
+	Kind          string `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RetryRolloutRequest) Reset() {
+	*x = RetryRolloutRequest{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RetryRolloutRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RetryRolloutRequest) ProtoMessage() {}
+
+func (x *RetryRolloutRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RetryRolloutRequest.ProtoReflect.Descriptor instead.
+func (*RetryRolloutRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{38}
+}
+
+func (x *RetryRolloutRequest) GetClusterId() string {
+	if x != nil {
+		return x.ClusterId
+	}
+	return ""
+}
+
+func (x *RetryRolloutRequest) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+type RetryRolloutResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RetryRolloutResponse) Reset() {
+	*x = RetryRolloutResponse{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[39]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RetryRolloutResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RetryRolloutResponse) ProtoMessage() {}
+
+func (x *RetryRolloutResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[39]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RetryRolloutResponse.ProtoReflect.Descriptor instead.
+func (*RetryRolloutResponse) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{39}
+}
+
+type RetryRolloutMachineRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	MachineId     string                 `protobuf:"bytes,2,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RetryRolloutMachineRequest) Reset() {
+	*x = RetryRolloutMachineRequest{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RetryRolloutMachineRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RetryRolloutMachineRequest) ProtoMessage() {}
+
+func (x *RetryRolloutMachineRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RetryRolloutMachineRequest.ProtoReflect.Descriptor instead.
+func (*RetryRolloutMachineRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *RetryRolloutMachineRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *RetryRolloutMachineRequest) GetMachineId() string {
+	if x != nil {
+		return x.MachineId
+	}
+	return ""
+}
+
+type SkipRolloutMachineRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	MachineId     string                 `protobuf:"bytes,2,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
+	Reason        string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SkipRolloutMachineRequest) Reset() {
+	*x = SkipRolloutMachineRequest{}
+	mi := &file_sigils_v1_rollout_proto_msgTypes[41]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SkipRolloutMachineRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SkipRolloutMachineRequest) ProtoMessage() {}
+
+func (x *SkipRolloutMachineRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sigils_v1_rollout_proto_msgTypes[41]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SkipRolloutMachineRequest.ProtoReflect.Descriptor instead.
+func (*SkipRolloutMachineRequest) Descriptor() ([]byte, []int) {
+	return file_sigils_v1_rollout_proto_rawDescGZIP(), []int{41}
+}
+
+func (x *SkipRolloutMachineRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *SkipRolloutMachineRequest) GetMachineId() string {
+	if x != nil {
+		return x.MachineId
+	}
+	return ""
+}
+
+func (x *SkipRolloutMachineRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
 var File_sigils_v1_rollout_proto protoreflect.FileDescriptor
 
 const file_sigils_v1_rollout_proto_rawDesc = "" +
@@ -1334,7 +2778,127 @@ const file_sigils_v1_rollout_proto_rawDesc = "" +
 	"\x13PlanRolloutResponse\x12*\n" +
 	"\x04plan\x18\x01 \x01(\v2\x16.sigils.v1.RolloutPlanR\x04plan\x12\x1f\n" +
 	"\vpolicy_json\x18\x02 \x01(\tR\n" +
-	"policyJson2\x81\x06\n" +
+	"policyJson\"\xb8\x04\n" +
+	"\x0eRolloutMachine\x12\x1d\n" +
+	"\n" +
+	"machine_id\x18\x01 \x01(\tR\tmachineId\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
+	"\x04role\x18\x03 \x01(\tR\x04role\x12\x16\n" +
+	"\x06status\x18\x04 \x01(\tR\x06status\x12!\n" +
+	"\ffrom_version\x18\x05 \x01(\tR\vfromVersion\x12)\n" +
+	"\x04hops\x18\x06 \x03(\v2\x15.sigils.v1.RolloutHopR\x04hops\x12\x1b\n" +
+	"\thop_index\x18\a \x01(\x05R\bhopIndex\x12\x1a\n" +
+	"\battempts\x18\b \x03(\x05R\battempts\x12!\n" +
+	"\foperation_id\x18\t \x01(\tR\voperationId\x12\x1d\n" +
+	"\n" +
+	"last_error\x18\n" +
+	" \x01(\tR\tlastError\x12\x16\n" +
+	"\x06canary\x18\v \x01(\bR\x06canary\x12!\n" +
+	"\fwaiting_sync\x18\f \x01(\bR\vwaitingSync\x12\x1f\n" +
+	"\vskip_reason\x18\r \x01(\tR\n" +
+	"skipReason\x129\n" +
+	"\n" +
+	"started_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\tstartedAt\x12;\n" +
+	"\vfinished_at\x18\x0f \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"finishedAt\x12\x12\n" +
+	"\x04wave\x18\x10 \x01(\x05R\x04wave\x12\x16\n" +
+	"\x06action\x18\x11 \x01(\tR\x06action\"\xb7\x01\n" +
+	"\x10SuppressedTarget\x12\x12\n" +
+	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x1d\n" +
+	"\n" +
+	"target_key\x18\x02 \x01(\tR\ttargetKey\x12\x1d\n" +
+	"\n" +
+	"rollout_id\x18\x03 \x01(\tR\trolloutId\x12\x16\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\x129\n" +
+	"\n" +
+	"created_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\xe5\b\n" +
+	"\aRollout\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1d\n" +
+	"\n" +
+	"cluster_id\x18\x02 \x01(\tR\tclusterId\x12\x12\n" +
+	"\x04kind\x18\x03 \x01(\tR\x04kind\x120\n" +
+	"\x14target_talos_version\x18\x04 \x01(\tR\x12targetTalosVersion\x12:\n" +
+	"\x19target_kubernetes_version\x18\x05 \x01(\tR\x17targetKubernetesVersion\x12\x18\n" +
+	"\atrigger\x18\x06 \x01(\tR\atrigger\x12\x14\n" +
+	"\x05state\x18\a \x01(\tR\x05state\x12!\n" +
+	"\fstate_reason\x18\b \x01(\tR\vstateReason\x12D\n" +
+	"\x10state_entered_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\x0estateEnteredAt\x12\x1a\n" +
+	"\bapproved\x18\n" +
+	" \x01(\bR\bapproved\x125\n" +
+	"\bmachines\x18\v \x03(\v2\x19.sigils.v1.RolloutMachineR\bmachines\x123\n" +
+	"\askipped\x18\f \x03(\v2\x19.sigils.v1.SkippedMachineR\askipped\x12J\n" +
+	"\x12blocked_violations\x18\r \x03(\v2\x1b.sigils.v1.RolloutViolationR\x11blockedViolations\x12H\n" +
+	"\x11suppressed_target\x18\x0e \x01(\v2\x1b.sigils.v1.SuppressedTargetR\x10suppressedTarget\x12'\n" +
+	"\x0fwaves_completed\x18\x0f \x01(\x05R\x0ewavesCompleted\x12,\n" +
+	"\x12current_wave_phase\x18\x10 \x01(\tR\x10currentWavePhase\x12%\n" +
+	"\x0eprogress_ratio\x18\x11 \x01(\x01R\rprogressRatio\x129\n" +
+	"\n" +
+	"soak_until\x18\x12 \x01(\v2\x1a.google.protobuf.TimestampR\tsoakUntil\x12\x14\n" +
+	"\x05order\x18\x13 \x01(\tR\x05order\x12\x1f\n" +
+	"\vpolicy_json\x18\x14 \x01(\tR\n" +
+	"policyJson\x12\x14\n" +
+	"\x05owner\x18\x15 \x01(\tR\x05owner\x12\x1d\n" +
+	"\n" +
+	"created_by\x18\x16 \x01(\tR\tcreatedBy\x129\n" +
+	"\n" +
+	"created_at\x18\x17 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
+	"\n" +
+	"updated_at\x18\x18 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12;\n" +
+	"\vfinished_at\x18\x19 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"finishedAt\x12\x1a\n" +
+	"\brevision\x18\x1a \x01(\x03R\brevision\"#\n" +
+	"\x11GetRolloutRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\"B\n" +
+	"\x12GetRolloutResponse\x12,\n" +
+	"\arollout\x18\x01 \x01(\v2\x12.sigils.v1.RolloutR\arollout\"k\n" +
+	"\x13ListRolloutsRequest\x12\x1d\n" +
+	"\n" +
+	"cluster_id\x18\x01 \x01(\tR\tclusterId\x12\x1f\n" +
+	"\vactive_only\x18\x02 \x01(\bR\n" +
+	"activeOnly\x12\x14\n" +
+	"\x05limit\x18\x03 \x01(\x05R\x05limit\"F\n" +
+	"\x14ListRolloutsResponse\x12.\n" +
+	"\brollouts\x18\x01 \x03(\v2\x12.sigils.v1.RolloutR\brollouts\"%\n" +
+	"\x13WatchRolloutRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\"D\n" +
+	"\x14WatchRolloutResponse\x12,\n" +
+	"\arollout\x18\x01 \x01(\v2\x12.sigils.v1.RolloutR\arollout\"'\n" +
+	"\x15ApproveRolloutRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\"=\n" +
+	"\x13PauseRolloutRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\"&\n" +
+	"\x14ResumeRolloutRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\"=\n" +
+	"\x13AbortRolloutRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\"F\n" +
+	"\x16ApproveRolloutResponse\x12,\n" +
+	"\arollout\x18\x01 \x01(\v2\x12.sigils.v1.RolloutR\arollout\"D\n" +
+	"\x14PauseRolloutResponse\x12,\n" +
+	"\arollout\x18\x01 \x01(\v2\x12.sigils.v1.RolloutR\arollout\"E\n" +
+	"\x15ResumeRolloutResponse\x12,\n" +
+	"\arollout\x18\x01 \x01(\v2\x12.sigils.v1.RolloutR\arollout\"D\n" +
+	"\x14AbortRolloutResponse\x12,\n" +
+	"\arollout\x18\x01 \x01(\v2\x12.sigils.v1.RolloutR\arollout\"K\n" +
+	"\x1bRetryRolloutMachineResponse\x12,\n" +
+	"\arollout\x18\x01 \x01(\v2\x12.sigils.v1.RolloutR\arollout\"J\n" +
+	"\x1aSkipRolloutMachineResponse\x12,\n" +
+	"\arollout\x18\x01 \x01(\v2\x12.sigils.v1.RolloutR\arollout\"H\n" +
+	"\x13RetryRolloutRequest\x12\x1d\n" +
+	"\n" +
+	"cluster_id\x18\x01 \x01(\tR\tclusterId\x12\x12\n" +
+	"\x04kind\x18\x02 \x01(\tR\x04kind\"\x16\n" +
+	"\x14RetryRolloutResponse\"K\n" +
+	"\x1aRetryRolloutMachineRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1d\n" +
+	"\n" +
+	"machine_id\x18\x02 \x01(\tR\tmachineId\"b\n" +
+	"\x19SkipRolloutMachineRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1d\n" +
+	"\n" +
+	"machine_id\x18\x02 \x01(\tR\tmachineId\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason2\xe9\x0e\n" +
 	"\x0eRolloutService\x12d\n" +
 	"\vPlanRollout\x12\x1d.sigils.v1.PlanRolloutRequest\x1a\x1e.sigils.v1.PlanRolloutResponse\"\x16\x8a\xb5\x18\x12\n" +
 	"\x03\x01\x02\x03\x18\x01 \x01*\arollout\x12\x80\x01\n" +
@@ -1347,7 +2911,28 @@ const file_sigils_v1_rollout_proto_rawDesc = "" +
 	"\x13UpdateRolloutPolicy\x12%.sigils.v1.UpdateRolloutPolicyRequest\x1a&.sigils.v1.UpdateRolloutPolicyResponse\"\x1a\x8a\xb5\x18\x16\n" +
 	"\x02\x01\x02 \x02*\x0erollout_policy\x12\x80\x01\n" +
 	"\x13DeleteRolloutPolicy\x12%.sigils.v1.DeleteRolloutPolicyRequest\x1a&.sigils.v1.DeleteRolloutPolicyResponse\"\x1a\x8a\xb5\x18\x16\n" +
-	"\x02\x01\x02 \x02*\x0erollout_policyB\x98\x01\n" +
+	"\x02\x01\x02 \x02*\x0erollout_policy\x12a\n" +
+	"\n" +
+	"GetRollout\x12\x1c.sigils.v1.GetRolloutRequest\x1a\x1d.sigils.v1.GetRolloutResponse\"\x16\x8a\xb5\x18\x12\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\arollout\x12g\n" +
+	"\fListRollouts\x12\x1e.sigils.v1.ListRolloutsRequest\x1a\x1f.sigils.v1.ListRolloutsResponse\"\x16\x8a\xb5\x18\x12\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\arollout\x12\x9f\x01\n" +
+	"\fWatchRollout\x12\x1e.sigils.v1.WatchRolloutRequest\x1a\x1f.sigils.v1.WatchRolloutResponse\"L\x8a\xb5\x18H\n" +
+	"\x03\x01\x02\x03\x18\x01 \x01*\arolloutJ4Server-streaming; closed on server drain (S-0013 R1)0\x01\x12j\n" +
+	"\x0eApproveRollout\x12 .sigils.v1.ApproveRolloutRequest\x1a!.sigils.v1.ApproveRolloutResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\arollout\x12d\n" +
+	"\fPauseRollout\x12\x1e.sigils.v1.PauseRolloutRequest\x1a\x1f.sigils.v1.PauseRolloutResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\arollout\x12g\n" +
+	"\rResumeRollout\x12\x1f.sigils.v1.ResumeRolloutRequest\x1a .sigils.v1.ResumeRolloutResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\arollout\x12d\n" +
+	"\fAbortRollout\x12\x1e.sigils.v1.AbortRolloutRequest\x1a\x1f.sigils.v1.AbortRolloutResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\arollout\x12d\n" +
+	"\fRetryRollout\x12\x1e.sigils.v1.RetryRolloutRequest\x1a\x1f.sigils.v1.RetryRolloutResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\arollout\x12y\n" +
+	"\x13RetryRolloutMachine\x12%.sigils.v1.RetryRolloutMachineRequest\x1a&.sigils.v1.RetryRolloutMachineResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\arollout\x12v\n" +
+	"\x12SkipRolloutMachine\x12$.sigils.v1.SkipRolloutMachineRequest\x1a%.sigils.v1.SkipRolloutMachineResponse\"\x13\x8a\xb5\x18\x0f\n" +
+	"\x02\x01\x02 \x02*\arolloutB\x98\x01\n" +
 	"\rcom.sigils.v1B\fRolloutProtoP\x01Z4github.com/dusto/sigils/gen/proto/sigils/v1;sigilsv1\xa2\x02\x03SXX\xaa\x02\tSigils.V1\xca\x02\tSigils\\V1\xe2\x02\x15Sigils\\V1\\GPBMetadata\xea\x02\n" +
 	"Sigils::V1b\x06proto3"
 
@@ -1363,7 +2948,7 @@ func file_sigils_v1_rollout_proto_rawDescGZIP() []byte {
 	return file_sigils_v1_rollout_proto_rawDescData
 }
 
-var file_sigils_v1_rollout_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
+var file_sigils_v1_rollout_proto_msgTypes = make([]protoimpl.MessageInfo, 42)
 var file_sigils_v1_rollout_proto_goTypes = []any{
 	(*RolloutPolicy)(nil),               // 0: sigils.v1.RolloutPolicy
 	(*CreateRolloutPolicyRequest)(nil),  // 1: sigils.v1.CreateRolloutPolicyRequest
@@ -1384,11 +2969,34 @@ var file_sigils_v1_rollout_proto_goTypes = []any{
 	(*RolloutPlan)(nil),                 // 16: sigils.v1.RolloutPlan
 	(*PlanRolloutRequest)(nil),          // 17: sigils.v1.PlanRolloutRequest
 	(*PlanRolloutResponse)(nil),         // 18: sigils.v1.PlanRolloutResponse
-	(*timestamppb.Timestamp)(nil),       // 19: google.protobuf.Timestamp
+	(*RolloutMachine)(nil),              // 19: sigils.v1.RolloutMachine
+	(*SuppressedTarget)(nil),            // 20: sigils.v1.SuppressedTarget
+	(*Rollout)(nil),                     // 21: sigils.v1.Rollout
+	(*GetRolloutRequest)(nil),           // 22: sigils.v1.GetRolloutRequest
+	(*GetRolloutResponse)(nil),          // 23: sigils.v1.GetRolloutResponse
+	(*ListRolloutsRequest)(nil),         // 24: sigils.v1.ListRolloutsRequest
+	(*ListRolloutsResponse)(nil),        // 25: sigils.v1.ListRolloutsResponse
+	(*WatchRolloutRequest)(nil),         // 26: sigils.v1.WatchRolloutRequest
+	(*WatchRolloutResponse)(nil),        // 27: sigils.v1.WatchRolloutResponse
+	(*ApproveRolloutRequest)(nil),       // 28: sigils.v1.ApproveRolloutRequest
+	(*PauseRolloutRequest)(nil),         // 29: sigils.v1.PauseRolloutRequest
+	(*ResumeRolloutRequest)(nil),        // 30: sigils.v1.ResumeRolloutRequest
+	(*AbortRolloutRequest)(nil),         // 31: sigils.v1.AbortRolloutRequest
+	(*ApproveRolloutResponse)(nil),      // 32: sigils.v1.ApproveRolloutResponse
+	(*PauseRolloutResponse)(nil),        // 33: sigils.v1.PauseRolloutResponse
+	(*ResumeRolloutResponse)(nil),       // 34: sigils.v1.ResumeRolloutResponse
+	(*AbortRolloutResponse)(nil),        // 35: sigils.v1.AbortRolloutResponse
+	(*RetryRolloutMachineResponse)(nil), // 36: sigils.v1.RetryRolloutMachineResponse
+	(*SkipRolloutMachineResponse)(nil),  // 37: sigils.v1.SkipRolloutMachineResponse
+	(*RetryRolloutRequest)(nil),         // 38: sigils.v1.RetryRolloutRequest
+	(*RetryRolloutResponse)(nil),        // 39: sigils.v1.RetryRolloutResponse
+	(*RetryRolloutMachineRequest)(nil),  // 40: sigils.v1.RetryRolloutMachineRequest
+	(*SkipRolloutMachineRequest)(nil),   // 41: sigils.v1.SkipRolloutMachineRequest
+	(*timestamppb.Timestamp)(nil),       // 42: google.protobuf.Timestamp
 }
 var file_sigils_v1_rollout_proto_depIdxs = []int32{
-	19, // 0: sigils.v1.RolloutPolicy.created_at:type_name -> google.protobuf.Timestamp
-	19, // 1: sigils.v1.RolloutPolicy.updated_at:type_name -> google.protobuf.Timestamp
+	42, // 0: sigils.v1.RolloutPolicy.created_at:type_name -> google.protobuf.Timestamp
+	42, // 1: sigils.v1.RolloutPolicy.updated_at:type_name -> google.protobuf.Timestamp
 	0,  // 2: sigils.v1.CreateRolloutPolicyResponse.policy:type_name -> sigils.v1.RolloutPolicy
 	0,  // 3: sigils.v1.GetRolloutPolicyResponse.policy:type_name -> sigils.v1.RolloutPolicy
 	0,  // 4: sigils.v1.ListRolloutPoliciesResponse.policies:type_name -> sigils.v1.RolloutPolicy
@@ -1399,23 +3007,65 @@ var file_sigils_v1_rollout_proto_depIdxs = []int32{
 	14, // 9: sigils.v1.RolloutPlan.skipped:type_name -> sigils.v1.SkippedMachine
 	15, // 10: sigils.v1.RolloutPlan.violations:type_name -> sigils.v1.RolloutViolation
 	16, // 11: sigils.v1.PlanRolloutResponse.plan:type_name -> sigils.v1.RolloutPlan
-	17, // 12: sigils.v1.RolloutService.PlanRollout:input_type -> sigils.v1.PlanRolloutRequest
-	1,  // 13: sigils.v1.RolloutService.CreateRolloutPolicy:input_type -> sigils.v1.CreateRolloutPolicyRequest
-	3,  // 14: sigils.v1.RolloutService.GetRolloutPolicy:input_type -> sigils.v1.GetRolloutPolicyRequest
-	5,  // 15: sigils.v1.RolloutService.ListRolloutPolicies:input_type -> sigils.v1.ListRolloutPoliciesRequest
-	7,  // 16: sigils.v1.RolloutService.UpdateRolloutPolicy:input_type -> sigils.v1.UpdateRolloutPolicyRequest
-	9,  // 17: sigils.v1.RolloutService.DeleteRolloutPolicy:input_type -> sigils.v1.DeleteRolloutPolicyRequest
-	18, // 18: sigils.v1.RolloutService.PlanRollout:output_type -> sigils.v1.PlanRolloutResponse
-	2,  // 19: sigils.v1.RolloutService.CreateRolloutPolicy:output_type -> sigils.v1.CreateRolloutPolicyResponse
-	4,  // 20: sigils.v1.RolloutService.GetRolloutPolicy:output_type -> sigils.v1.GetRolloutPolicyResponse
-	6,  // 21: sigils.v1.RolloutService.ListRolloutPolicies:output_type -> sigils.v1.ListRolloutPoliciesResponse
-	8,  // 22: sigils.v1.RolloutService.UpdateRolloutPolicy:output_type -> sigils.v1.UpdateRolloutPolicyResponse
-	10, // 23: sigils.v1.RolloutService.DeleteRolloutPolicy:output_type -> sigils.v1.DeleteRolloutPolicyResponse
-	18, // [18:24] is the sub-list for method output_type
-	12, // [12:18] is the sub-list for method input_type
-	12, // [12:12] is the sub-list for extension type_name
-	12, // [12:12] is the sub-list for extension extendee
-	0,  // [0:12] is the sub-list for field type_name
+	11, // 12: sigils.v1.RolloutMachine.hops:type_name -> sigils.v1.RolloutHop
+	42, // 13: sigils.v1.RolloutMachine.started_at:type_name -> google.protobuf.Timestamp
+	42, // 14: sigils.v1.RolloutMachine.finished_at:type_name -> google.protobuf.Timestamp
+	42, // 15: sigils.v1.SuppressedTarget.created_at:type_name -> google.protobuf.Timestamp
+	42, // 16: sigils.v1.Rollout.state_entered_at:type_name -> google.protobuf.Timestamp
+	19, // 17: sigils.v1.Rollout.machines:type_name -> sigils.v1.RolloutMachine
+	14, // 18: sigils.v1.Rollout.skipped:type_name -> sigils.v1.SkippedMachine
+	15, // 19: sigils.v1.Rollout.blocked_violations:type_name -> sigils.v1.RolloutViolation
+	20, // 20: sigils.v1.Rollout.suppressed_target:type_name -> sigils.v1.SuppressedTarget
+	42, // 21: sigils.v1.Rollout.soak_until:type_name -> google.protobuf.Timestamp
+	42, // 22: sigils.v1.Rollout.created_at:type_name -> google.protobuf.Timestamp
+	42, // 23: sigils.v1.Rollout.updated_at:type_name -> google.protobuf.Timestamp
+	42, // 24: sigils.v1.Rollout.finished_at:type_name -> google.protobuf.Timestamp
+	21, // 25: sigils.v1.GetRolloutResponse.rollout:type_name -> sigils.v1.Rollout
+	21, // 26: sigils.v1.ListRolloutsResponse.rollouts:type_name -> sigils.v1.Rollout
+	21, // 27: sigils.v1.WatchRolloutResponse.rollout:type_name -> sigils.v1.Rollout
+	21, // 28: sigils.v1.ApproveRolloutResponse.rollout:type_name -> sigils.v1.Rollout
+	21, // 29: sigils.v1.PauseRolloutResponse.rollout:type_name -> sigils.v1.Rollout
+	21, // 30: sigils.v1.ResumeRolloutResponse.rollout:type_name -> sigils.v1.Rollout
+	21, // 31: sigils.v1.AbortRolloutResponse.rollout:type_name -> sigils.v1.Rollout
+	21, // 32: sigils.v1.RetryRolloutMachineResponse.rollout:type_name -> sigils.v1.Rollout
+	21, // 33: sigils.v1.SkipRolloutMachineResponse.rollout:type_name -> sigils.v1.Rollout
+	17, // 34: sigils.v1.RolloutService.PlanRollout:input_type -> sigils.v1.PlanRolloutRequest
+	1,  // 35: sigils.v1.RolloutService.CreateRolloutPolicy:input_type -> sigils.v1.CreateRolloutPolicyRequest
+	3,  // 36: sigils.v1.RolloutService.GetRolloutPolicy:input_type -> sigils.v1.GetRolloutPolicyRequest
+	5,  // 37: sigils.v1.RolloutService.ListRolloutPolicies:input_type -> sigils.v1.ListRolloutPoliciesRequest
+	7,  // 38: sigils.v1.RolloutService.UpdateRolloutPolicy:input_type -> sigils.v1.UpdateRolloutPolicyRequest
+	9,  // 39: sigils.v1.RolloutService.DeleteRolloutPolicy:input_type -> sigils.v1.DeleteRolloutPolicyRequest
+	22, // 40: sigils.v1.RolloutService.GetRollout:input_type -> sigils.v1.GetRolloutRequest
+	24, // 41: sigils.v1.RolloutService.ListRollouts:input_type -> sigils.v1.ListRolloutsRequest
+	26, // 42: sigils.v1.RolloutService.WatchRollout:input_type -> sigils.v1.WatchRolloutRequest
+	28, // 43: sigils.v1.RolloutService.ApproveRollout:input_type -> sigils.v1.ApproveRolloutRequest
+	29, // 44: sigils.v1.RolloutService.PauseRollout:input_type -> sigils.v1.PauseRolloutRequest
+	30, // 45: sigils.v1.RolloutService.ResumeRollout:input_type -> sigils.v1.ResumeRolloutRequest
+	31, // 46: sigils.v1.RolloutService.AbortRollout:input_type -> sigils.v1.AbortRolloutRequest
+	38, // 47: sigils.v1.RolloutService.RetryRollout:input_type -> sigils.v1.RetryRolloutRequest
+	40, // 48: sigils.v1.RolloutService.RetryRolloutMachine:input_type -> sigils.v1.RetryRolloutMachineRequest
+	41, // 49: sigils.v1.RolloutService.SkipRolloutMachine:input_type -> sigils.v1.SkipRolloutMachineRequest
+	18, // 50: sigils.v1.RolloutService.PlanRollout:output_type -> sigils.v1.PlanRolloutResponse
+	2,  // 51: sigils.v1.RolloutService.CreateRolloutPolicy:output_type -> sigils.v1.CreateRolloutPolicyResponse
+	4,  // 52: sigils.v1.RolloutService.GetRolloutPolicy:output_type -> sigils.v1.GetRolloutPolicyResponse
+	6,  // 53: sigils.v1.RolloutService.ListRolloutPolicies:output_type -> sigils.v1.ListRolloutPoliciesResponse
+	8,  // 54: sigils.v1.RolloutService.UpdateRolloutPolicy:output_type -> sigils.v1.UpdateRolloutPolicyResponse
+	10, // 55: sigils.v1.RolloutService.DeleteRolloutPolicy:output_type -> sigils.v1.DeleteRolloutPolicyResponse
+	23, // 56: sigils.v1.RolloutService.GetRollout:output_type -> sigils.v1.GetRolloutResponse
+	25, // 57: sigils.v1.RolloutService.ListRollouts:output_type -> sigils.v1.ListRolloutsResponse
+	27, // 58: sigils.v1.RolloutService.WatchRollout:output_type -> sigils.v1.WatchRolloutResponse
+	32, // 59: sigils.v1.RolloutService.ApproveRollout:output_type -> sigils.v1.ApproveRolloutResponse
+	33, // 60: sigils.v1.RolloutService.PauseRollout:output_type -> sigils.v1.PauseRolloutResponse
+	34, // 61: sigils.v1.RolloutService.ResumeRollout:output_type -> sigils.v1.ResumeRolloutResponse
+	35, // 62: sigils.v1.RolloutService.AbortRollout:output_type -> sigils.v1.AbortRolloutResponse
+	39, // 63: sigils.v1.RolloutService.RetryRollout:output_type -> sigils.v1.RetryRolloutResponse
+	36, // 64: sigils.v1.RolloutService.RetryRolloutMachine:output_type -> sigils.v1.RetryRolloutMachineResponse
+	37, // 65: sigils.v1.RolloutService.SkipRolloutMachine:output_type -> sigils.v1.SkipRolloutMachineResponse
+	50, // [50:66] is the sub-list for method output_type
+	34, // [34:50] is the sub-list for method input_type
+	34, // [34:34] is the sub-list for extension type_name
+	34, // [34:34] is the sub-list for extension extendee
+	0,  // [0:34] is the sub-list for field type_name
 }
 
 func init() { file_sigils_v1_rollout_proto_init() }
@@ -1431,7 +3081,7 @@ func file_sigils_v1_rollout_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sigils_v1_rollout_proto_rawDesc), len(file_sigils_v1_rollout_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   19,
+			NumMessages:   42,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

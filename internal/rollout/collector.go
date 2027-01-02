@@ -147,9 +147,210 @@ func (c *Collector) snapshot(ctx context.Context) ([]prometheus.Metric, error) {
 	return out, nil
 }
 
-// describeRolloutGauges and rolloutGauges are extended by the rollout controller.
-func describeRolloutGauges(chan<- *prometheus.Desc) {}
+var (
+	descDriftMachines = prometheus.NewDesc("sigils_cluster_drift_machines",
+		"Machines whose observed state differs from desired, by drift kind (talos|schematic|kubernetes).", []string{"cluster", "kind"}, nil)
+	descDriftAge = prometheus.NewDesc("sigils_cluster_drift_age_seconds",
+		"Time since drift was first detected and is still unresolved.", []string{"cluster", "kind"}, nil)
+	descLagging = prometheus.NewDesc("sigils_cluster_lagging_machines",
+		"Machines more than one minor behind desired, by status (catching_up|awaiting_reprovision|reprovisioning).", []string{"cluster", "status"}, nil)
+	descObservedVersions = prometheus.NewDesc("sigils_cluster_observed_talos_version_machines",
+		"Machines per observed Talos version.", []string{"cluster", "version"}, nil)
+	descSuppressed = prometheus.NewDesc("sigils_cluster_target_suppressed",
+		"1 when an aborted target suppresses automatic rollouts.", []string{"cluster", "kind"}, nil)
+	descHold = prometheus.NewDesc("sigils_cluster_rollout_hold",
+		"1 when an operator hold suppresses declarative rollouts.", []string{"cluster"}, nil)
+	descTrigger = prometheus.NewDesc("sigils_cluster_rollout_trigger",
+		"1 for the cluster's effective rollout policy trigger.", []string{"cluster", "trigger"}, nil)
+	descActive = prometheus.NewDesc("sigils_rollouts_active",
+		"1 for the active rollout's current state.", []string{"cluster", "kind", "state"}, nil)
+	descStateAge = prometheus.NewDesc("sigils_rollout_state_age_seconds",
+		"Time the active rollout has spent in its current state.", []string{"cluster", "kind", "state"}, nil)
+	descProgressRatio = prometheus.NewDesc("sigils_rollout_progress_ratio",
+		"Machines done over machines targeted (a catch-up machine counts after its final hop).", []string{"cluster", "kind"}, nil)
+	descRolloutMachines = prometheus.NewDesc("sigils_rollout_machines",
+		"Machines of the active rollout per status.", []string{"cluster", "kind", "status"}, nil)
+	descBlocked = prometheus.NewDesc("sigils_rollout_blocked_violations",
+		"Blocking violations keeping the active rollout blocked, by constraint.", []string{"cluster", "constraint"}, nil)
+	descBudgetUtilization = prometheus.NewDesc("sigils_rollout_budget_utilization_ratio",
+		"Max over the nodes of a policy level of unavailable over allowed machines; should stay at or below 1.", []string{"cluster", "level"}, nil)
+	descPreexisting = prometheus.NewDesc("sigils_rollout_preexisting_unavailable_machines",
+		"Machines unavailable for reasons other than the rollout, consuming budget.", []string{"cluster"}, nil)
+)
 
-func (c *Collector) rolloutGauges(context.Context, clusterSnapshot, time.Time) []prometheus.Metric {
-	return nil
+func describeRolloutGauges(ch chan<- *prometheus.Desc) {
+	for _, d := range []*prometheus.Desc{descDriftMachines, descDriftAge, descLagging, descObservedVersions, descSuppressed,
+		descHold, descTrigger, descActive, descStateAge, descProgressRatio, descRolloutMachines, descBlocked,
+		descBudgetUtilization, descPreexisting} {
+		ch <- d
+	}
+}
+
+// rolloutGauges derives drift, rollout, and budget gauges for one cluster.
+func (c *Collector) rolloutGauges(ctx context.Context, s clusterSnapshot, now time.Time) []prometheus.Metric {
+	var out []prometheus.Metric
+	gauge := func(d *prometheus.Desc, v float64, labels ...string) {
+		out = append(out, prometheus.MustNewConstMetric(d, prometheus.GaugeValue, v, labels...))
+	}
+	cl := s.cluster
+	name := cl.Name
+	policy, err := EffectivePolicy(ctx, c.store, cl)
+	if err != nil {
+		policy = DefaultPolicy()
+	}
+	for _, t := range []string{TriggerManual, TriggerAuto, TriggerMaintenanceWindow} {
+		v := 0.0
+		if policy.Trigger == t {
+			v = 1
+		}
+		gauge(descTrigger, v, name, t)
+	}
+	// Drift counts from observed vs desired (schematic drift needs the resolver: reported by
+	// the controller's drift_since and counted here from observed schematics when recorded).
+	versionsSeen := map[string]int{}
+	talosDrift, k8sDrift := 0, 0
+	for _, m := range s.machines {
+		if m.ObservedTalosVersion != "" {
+			versionsSeen[m.ObservedTalosVersion]++
+			if m.ObservedTalosVersion != cl.TalosVersion {
+				talosDrift++
+			}
+		}
+		if strings.EqualFold(m.Role, "controlplane") && m.ObservedK8sVersion != "" && m.ObservedK8sVersion != cl.KubernetesVersion {
+			k8sDrift++
+		}
+	}
+	for v, n := range versionsSeen {
+		gauge(descObservedVersions, float64(n), name, v)
+	}
+	st, _ := c.store.GetClusterStatus(ctx, cl.ID)
+	for _, kind := range []string{KindTalos, "schematic", KindKubernetes} {
+		n := 0
+		switch kind {
+		case KindTalos:
+			n = talosDrift
+		case KindKubernetes:
+			n = k8sDrift
+		}
+		age := 0.0
+		if st != nil {
+			if since, ok := st.DriftSince[kind]; ok {
+				age = now.Sub(since).Seconds()
+				if kind == "schematic" {
+					n = max(n, 1)
+				}
+			}
+		}
+		gauge(descDriftMachines, float64(n), name, kind)
+		gauge(descDriftAge, age, name, kind)
+	}
+	hold := 0.0
+	if st != nil && st.Hold.Active(now) {
+		hold = 1
+	}
+	gauge(descHold, hold, name)
+	for _, kind := range []string{KindTalos, KindKubernetes} {
+		v := 0.0
+		if _, err := c.store.GetRolloutSuppression(ctx, cl.ID, kind); err == nil {
+			v = 1
+		}
+		gauge(descSuppressed, v, name, kind)
+	}
+
+	r, err := c.store.GetActiveRollout(ctx, cl.ID)
+	lagging := map[string]int{"catching_up": 0, "awaiting_reprovision": 0, "reprovisioning": 0}
+	preexisting := 0
+	inFlight := map[string]bool{}
+	if err == nil {
+		prog := ParseProgress(r.ProgressJSON)
+		gauge(descActive, 1, name, r.Kind, r.State)
+		gauge(descStateAge, now.Sub(r.StateEnteredAt).Seconds(), name, r.Kind, r.State)
+		gauge(descProgressRatio, prog.Ratio(), name, r.Kind)
+		for status, n := range prog.Counts() {
+			gauge(descRolloutMachines, float64(n), name, r.Kind, status)
+		}
+		for _, v := range prog.BlockedViolations {
+			if r.State == "blocked" {
+				gauge(descBlocked, 1, name, v.Constraint)
+			}
+		}
+		for id, m := range prog.Machines {
+			switch m.Status {
+			case MachineAwaitingReprovision:
+				lagging["awaiting_reprovision"]++
+			case MachineReprovisioning:
+				lagging["reprovisioning"]++
+			case MachineInProgress, MachinePending:
+				if m.Lagging() {
+					lagging["catching_up"]++
+				}
+			}
+			if m.Status == MachineInProgress || m.Status == MachineReprovisioning {
+				inFlight[id] = true
+			}
+		}
+		if pol, err := ParsePolicy([]byte(r.PolicyJSON)); err == nil {
+			policy = pol
+		}
+	}
+	for status, n := range lagging {
+		gauge(descLagging, float64(n), name, status)
+	}
+	// Budget utilization per policy level: unavailable (down or in flight) over allowed.
+	workers := 0
+	for _, m := range s.machines {
+		if !strings.EqualFold(m.Role, "controlplane") {
+			workers++
+		}
+	}
+	perLevel := make([]map[string]int, len(policy.Workers.Levels))
+	for i := range perLevel {
+		perLevel[i] = map[string]int{}
+	}
+	unavailable := 0
+	for _, m := range s.machines {
+		if strings.EqualFold(m.Role, "controlplane") {
+			continue
+		}
+		down := false
+		if st := s.statuses[m.ID]; st != nil && (st.Health == store.HealthDegraded || st.Health == store.HealthUnreachable) {
+			down = true
+			if !inFlight[m.ID] {
+				preexisting++
+			}
+		}
+		if !down && !inFlight[m.ID] {
+			continue
+		}
+		unavailable++
+		if m.TopologyNodeID == nil {
+			continue
+		}
+		anc, err := ancestorsOf(ctx, c.store, *m.TopologyNodeID)
+		if err != nil {
+			continue
+		}
+		for i, l := range policy.Workers.Levels {
+			for _, n := range anc {
+				if n.Kind == l.Kind {
+					perLevel[i][n.ID]++
+				}
+			}
+		}
+	}
+	if allowed := policy.Workers.MaxUnavailable.Resolve(workers); allowed > 0 {
+		gauge(descBudgetUtilization, float64(unavailable)/float64(allowed), name, "cluster")
+	}
+	for i, l := range policy.Workers.Levels {
+		if l.MaxUnavailablePerNode == 0 {
+			continue
+		}
+		worst := 0.0
+		for _, n := range perLevel[i] {
+			worst = max(worst, float64(n)/float64(l.MaxUnavailablePerNode))
+		}
+		gauge(descBudgetUtilization, worst, name, l.Kind)
+	}
+	gauge(descPreexisting, float64(preexisting), name)
+	return out
 }

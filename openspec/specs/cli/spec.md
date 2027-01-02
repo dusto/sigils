@@ -8,6 +8,7 @@ Flow), `state` (`export`/`import`/`migrate`/`rotate-key`), `topology`, `machine`
 `pool`, `cluster`, `patch`, `label-rule`, `schematic`, `config` (`render`/`diff`),
 `reconcile`/`apply`, `talosconfig`, `kubeconfig`, `exec-credential`, `auth`, and `versions`
 (`list`, `check`, `default get`, `default set --pin|--latest`, `add-release`, `import-artifacts`, `release`, `sync`, `sync status`), `rollout plan`, and
+`rollout` (`plan`, `get`, `list`, `watch`, `approve`, `pause`, `resume`, `abort`, `retry`, `skip`), and
 `rollout-policy` (`create`/`get`/`list`/`update`/`delete`).
 (Constrained by: `S-0003 R1`, `S-0007 R3`, `S-0009 R1`, `S-0009 R2`, `S-0014 R1`)
 

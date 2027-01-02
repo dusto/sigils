@@ -51,6 +51,36 @@ const (
 	// RolloutServiceDeleteRolloutPolicyProcedure is the fully-qualified name of the RolloutService's
 	// DeleteRolloutPolicy RPC.
 	RolloutServiceDeleteRolloutPolicyProcedure = "/sigils.v1.RolloutService/DeleteRolloutPolicy"
+	// RolloutServiceGetRolloutProcedure is the fully-qualified name of the RolloutService's GetRollout
+	// RPC.
+	RolloutServiceGetRolloutProcedure = "/sigils.v1.RolloutService/GetRollout"
+	// RolloutServiceListRolloutsProcedure is the fully-qualified name of the RolloutService's
+	// ListRollouts RPC.
+	RolloutServiceListRolloutsProcedure = "/sigils.v1.RolloutService/ListRollouts"
+	// RolloutServiceWatchRolloutProcedure is the fully-qualified name of the RolloutService's
+	// WatchRollout RPC.
+	RolloutServiceWatchRolloutProcedure = "/sigils.v1.RolloutService/WatchRollout"
+	// RolloutServiceApproveRolloutProcedure is the fully-qualified name of the RolloutService's
+	// ApproveRollout RPC.
+	RolloutServiceApproveRolloutProcedure = "/sigils.v1.RolloutService/ApproveRollout"
+	// RolloutServicePauseRolloutProcedure is the fully-qualified name of the RolloutService's
+	// PauseRollout RPC.
+	RolloutServicePauseRolloutProcedure = "/sigils.v1.RolloutService/PauseRollout"
+	// RolloutServiceResumeRolloutProcedure is the fully-qualified name of the RolloutService's
+	// ResumeRollout RPC.
+	RolloutServiceResumeRolloutProcedure = "/sigils.v1.RolloutService/ResumeRollout"
+	// RolloutServiceAbortRolloutProcedure is the fully-qualified name of the RolloutService's
+	// AbortRollout RPC.
+	RolloutServiceAbortRolloutProcedure = "/sigils.v1.RolloutService/AbortRollout"
+	// RolloutServiceRetryRolloutProcedure is the fully-qualified name of the RolloutService's
+	// RetryRollout RPC.
+	RolloutServiceRetryRolloutProcedure = "/sigils.v1.RolloutService/RetryRollout"
+	// RolloutServiceRetryRolloutMachineProcedure is the fully-qualified name of the RolloutService's
+	// RetryRolloutMachine RPC.
+	RolloutServiceRetryRolloutMachineProcedure = "/sigils.v1.RolloutService/RetryRolloutMachine"
+	// RolloutServiceSkipRolloutMachineProcedure is the fully-qualified name of the RolloutService's
+	// SkipRolloutMachine RPC.
+	RolloutServiceSkipRolloutMachineProcedure = "/sigils.v1.RolloutService/SkipRolloutMachine"
 )
 
 // RolloutServiceClient is a client for the sigils.v1.RolloutService service.
@@ -61,6 +91,16 @@ type RolloutServiceClient interface {
 	ListRolloutPolicies(context.Context, *connect.Request[v1.ListRolloutPoliciesRequest]) (*connect.Response[v1.ListRolloutPoliciesResponse], error)
 	UpdateRolloutPolicy(context.Context, *connect.Request[v1.UpdateRolloutPolicyRequest]) (*connect.Response[v1.UpdateRolloutPolicyResponse], error)
 	DeleteRolloutPolicy(context.Context, *connect.Request[v1.DeleteRolloutPolicyRequest]) (*connect.Response[v1.DeleteRolloutPolicyResponse], error)
+	GetRollout(context.Context, *connect.Request[v1.GetRolloutRequest]) (*connect.Response[v1.GetRolloutResponse], error)
+	ListRollouts(context.Context, *connect.Request[v1.ListRolloutsRequest]) (*connect.Response[v1.ListRolloutsResponse], error)
+	WatchRollout(context.Context, *connect.Request[v1.WatchRolloutRequest]) (*connect.ServerStreamForClient[v1.WatchRolloutResponse], error)
+	ApproveRollout(context.Context, *connect.Request[v1.ApproveRolloutRequest]) (*connect.Response[v1.ApproveRolloutResponse], error)
+	PauseRollout(context.Context, *connect.Request[v1.PauseRolloutRequest]) (*connect.Response[v1.PauseRolloutResponse], error)
+	ResumeRollout(context.Context, *connect.Request[v1.ResumeRolloutRequest]) (*connect.Response[v1.ResumeRolloutResponse], error)
+	AbortRollout(context.Context, *connect.Request[v1.AbortRolloutRequest]) (*connect.Response[v1.AbortRolloutResponse], error)
+	RetryRollout(context.Context, *connect.Request[v1.RetryRolloutRequest]) (*connect.Response[v1.RetryRolloutResponse], error)
+	RetryRolloutMachine(context.Context, *connect.Request[v1.RetryRolloutMachineRequest]) (*connect.Response[v1.RetryRolloutMachineResponse], error)
+	SkipRolloutMachine(context.Context, *connect.Request[v1.SkipRolloutMachineRequest]) (*connect.Response[v1.SkipRolloutMachineResponse], error)
 }
 
 // NewRolloutServiceClient constructs a client for the sigils.v1.RolloutService service. By default,
@@ -110,6 +150,66 @@ func NewRolloutServiceClient(httpClient connect.HTTPClient, baseURL string, opts
 			connect.WithSchema(rolloutServiceMethods.ByName("DeleteRolloutPolicy")),
 			connect.WithClientOptions(opts...),
 		),
+		getRollout: connect.NewClient[v1.GetRolloutRequest, v1.GetRolloutResponse](
+			httpClient,
+			baseURL+RolloutServiceGetRolloutProcedure,
+			connect.WithSchema(rolloutServiceMethods.ByName("GetRollout")),
+			connect.WithClientOptions(opts...),
+		),
+		listRollouts: connect.NewClient[v1.ListRolloutsRequest, v1.ListRolloutsResponse](
+			httpClient,
+			baseURL+RolloutServiceListRolloutsProcedure,
+			connect.WithSchema(rolloutServiceMethods.ByName("ListRollouts")),
+			connect.WithClientOptions(opts...),
+		),
+		watchRollout: connect.NewClient[v1.WatchRolloutRequest, v1.WatchRolloutResponse](
+			httpClient,
+			baseURL+RolloutServiceWatchRolloutProcedure,
+			connect.WithSchema(rolloutServiceMethods.ByName("WatchRollout")),
+			connect.WithClientOptions(opts...),
+		),
+		approveRollout: connect.NewClient[v1.ApproveRolloutRequest, v1.ApproveRolloutResponse](
+			httpClient,
+			baseURL+RolloutServiceApproveRolloutProcedure,
+			connect.WithSchema(rolloutServiceMethods.ByName("ApproveRollout")),
+			connect.WithClientOptions(opts...),
+		),
+		pauseRollout: connect.NewClient[v1.PauseRolloutRequest, v1.PauseRolloutResponse](
+			httpClient,
+			baseURL+RolloutServicePauseRolloutProcedure,
+			connect.WithSchema(rolloutServiceMethods.ByName("PauseRollout")),
+			connect.WithClientOptions(opts...),
+		),
+		resumeRollout: connect.NewClient[v1.ResumeRolloutRequest, v1.ResumeRolloutResponse](
+			httpClient,
+			baseURL+RolloutServiceResumeRolloutProcedure,
+			connect.WithSchema(rolloutServiceMethods.ByName("ResumeRollout")),
+			connect.WithClientOptions(opts...),
+		),
+		abortRollout: connect.NewClient[v1.AbortRolloutRequest, v1.AbortRolloutResponse](
+			httpClient,
+			baseURL+RolloutServiceAbortRolloutProcedure,
+			connect.WithSchema(rolloutServiceMethods.ByName("AbortRollout")),
+			connect.WithClientOptions(opts...),
+		),
+		retryRollout: connect.NewClient[v1.RetryRolloutRequest, v1.RetryRolloutResponse](
+			httpClient,
+			baseURL+RolloutServiceRetryRolloutProcedure,
+			connect.WithSchema(rolloutServiceMethods.ByName("RetryRollout")),
+			connect.WithClientOptions(opts...),
+		),
+		retryRolloutMachine: connect.NewClient[v1.RetryRolloutMachineRequest, v1.RetryRolloutMachineResponse](
+			httpClient,
+			baseURL+RolloutServiceRetryRolloutMachineProcedure,
+			connect.WithSchema(rolloutServiceMethods.ByName("RetryRolloutMachine")),
+			connect.WithClientOptions(opts...),
+		),
+		skipRolloutMachine: connect.NewClient[v1.SkipRolloutMachineRequest, v1.SkipRolloutMachineResponse](
+			httpClient,
+			baseURL+RolloutServiceSkipRolloutMachineProcedure,
+			connect.WithSchema(rolloutServiceMethods.ByName("SkipRolloutMachine")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -121,6 +221,16 @@ type rolloutServiceClient struct {
 	listRolloutPolicies *connect.Client[v1.ListRolloutPoliciesRequest, v1.ListRolloutPoliciesResponse]
 	updateRolloutPolicy *connect.Client[v1.UpdateRolloutPolicyRequest, v1.UpdateRolloutPolicyResponse]
 	deleteRolloutPolicy *connect.Client[v1.DeleteRolloutPolicyRequest, v1.DeleteRolloutPolicyResponse]
+	getRollout          *connect.Client[v1.GetRolloutRequest, v1.GetRolloutResponse]
+	listRollouts        *connect.Client[v1.ListRolloutsRequest, v1.ListRolloutsResponse]
+	watchRollout        *connect.Client[v1.WatchRolloutRequest, v1.WatchRolloutResponse]
+	approveRollout      *connect.Client[v1.ApproveRolloutRequest, v1.ApproveRolloutResponse]
+	pauseRollout        *connect.Client[v1.PauseRolloutRequest, v1.PauseRolloutResponse]
+	resumeRollout       *connect.Client[v1.ResumeRolloutRequest, v1.ResumeRolloutResponse]
+	abortRollout        *connect.Client[v1.AbortRolloutRequest, v1.AbortRolloutResponse]
+	retryRollout        *connect.Client[v1.RetryRolloutRequest, v1.RetryRolloutResponse]
+	retryRolloutMachine *connect.Client[v1.RetryRolloutMachineRequest, v1.RetryRolloutMachineResponse]
+	skipRolloutMachine  *connect.Client[v1.SkipRolloutMachineRequest, v1.SkipRolloutMachineResponse]
 }
 
 // PlanRollout calls sigils.v1.RolloutService.PlanRollout.
@@ -153,6 +263,56 @@ func (c *rolloutServiceClient) DeleteRolloutPolicy(ctx context.Context, req *con
 	return c.deleteRolloutPolicy.CallUnary(ctx, req)
 }
 
+// GetRollout calls sigils.v1.RolloutService.GetRollout.
+func (c *rolloutServiceClient) GetRollout(ctx context.Context, req *connect.Request[v1.GetRolloutRequest]) (*connect.Response[v1.GetRolloutResponse], error) {
+	return c.getRollout.CallUnary(ctx, req)
+}
+
+// ListRollouts calls sigils.v1.RolloutService.ListRollouts.
+func (c *rolloutServiceClient) ListRollouts(ctx context.Context, req *connect.Request[v1.ListRolloutsRequest]) (*connect.Response[v1.ListRolloutsResponse], error) {
+	return c.listRollouts.CallUnary(ctx, req)
+}
+
+// WatchRollout calls sigils.v1.RolloutService.WatchRollout.
+func (c *rolloutServiceClient) WatchRollout(ctx context.Context, req *connect.Request[v1.WatchRolloutRequest]) (*connect.ServerStreamForClient[v1.WatchRolloutResponse], error) {
+	return c.watchRollout.CallServerStream(ctx, req)
+}
+
+// ApproveRollout calls sigils.v1.RolloutService.ApproveRollout.
+func (c *rolloutServiceClient) ApproveRollout(ctx context.Context, req *connect.Request[v1.ApproveRolloutRequest]) (*connect.Response[v1.ApproveRolloutResponse], error) {
+	return c.approveRollout.CallUnary(ctx, req)
+}
+
+// PauseRollout calls sigils.v1.RolloutService.PauseRollout.
+func (c *rolloutServiceClient) PauseRollout(ctx context.Context, req *connect.Request[v1.PauseRolloutRequest]) (*connect.Response[v1.PauseRolloutResponse], error) {
+	return c.pauseRollout.CallUnary(ctx, req)
+}
+
+// ResumeRollout calls sigils.v1.RolloutService.ResumeRollout.
+func (c *rolloutServiceClient) ResumeRollout(ctx context.Context, req *connect.Request[v1.ResumeRolloutRequest]) (*connect.Response[v1.ResumeRolloutResponse], error) {
+	return c.resumeRollout.CallUnary(ctx, req)
+}
+
+// AbortRollout calls sigils.v1.RolloutService.AbortRollout.
+func (c *rolloutServiceClient) AbortRollout(ctx context.Context, req *connect.Request[v1.AbortRolloutRequest]) (*connect.Response[v1.AbortRolloutResponse], error) {
+	return c.abortRollout.CallUnary(ctx, req)
+}
+
+// RetryRollout calls sigils.v1.RolloutService.RetryRollout.
+func (c *rolloutServiceClient) RetryRollout(ctx context.Context, req *connect.Request[v1.RetryRolloutRequest]) (*connect.Response[v1.RetryRolloutResponse], error) {
+	return c.retryRollout.CallUnary(ctx, req)
+}
+
+// RetryRolloutMachine calls sigils.v1.RolloutService.RetryRolloutMachine.
+func (c *rolloutServiceClient) RetryRolloutMachine(ctx context.Context, req *connect.Request[v1.RetryRolloutMachineRequest]) (*connect.Response[v1.RetryRolloutMachineResponse], error) {
+	return c.retryRolloutMachine.CallUnary(ctx, req)
+}
+
+// SkipRolloutMachine calls sigils.v1.RolloutService.SkipRolloutMachine.
+func (c *rolloutServiceClient) SkipRolloutMachine(ctx context.Context, req *connect.Request[v1.SkipRolloutMachineRequest]) (*connect.Response[v1.SkipRolloutMachineResponse], error) {
+	return c.skipRolloutMachine.CallUnary(ctx, req)
+}
+
 // RolloutServiceHandler is an implementation of the sigils.v1.RolloutService service.
 type RolloutServiceHandler interface {
 	PlanRollout(context.Context, *connect.Request[v1.PlanRolloutRequest]) (*connect.Response[v1.PlanRolloutResponse], error)
@@ -161,6 +321,16 @@ type RolloutServiceHandler interface {
 	ListRolloutPolicies(context.Context, *connect.Request[v1.ListRolloutPoliciesRequest]) (*connect.Response[v1.ListRolloutPoliciesResponse], error)
 	UpdateRolloutPolicy(context.Context, *connect.Request[v1.UpdateRolloutPolicyRequest]) (*connect.Response[v1.UpdateRolloutPolicyResponse], error)
 	DeleteRolloutPolicy(context.Context, *connect.Request[v1.DeleteRolloutPolicyRequest]) (*connect.Response[v1.DeleteRolloutPolicyResponse], error)
+	GetRollout(context.Context, *connect.Request[v1.GetRolloutRequest]) (*connect.Response[v1.GetRolloutResponse], error)
+	ListRollouts(context.Context, *connect.Request[v1.ListRolloutsRequest]) (*connect.Response[v1.ListRolloutsResponse], error)
+	WatchRollout(context.Context, *connect.Request[v1.WatchRolloutRequest], *connect.ServerStream[v1.WatchRolloutResponse]) error
+	ApproveRollout(context.Context, *connect.Request[v1.ApproveRolloutRequest]) (*connect.Response[v1.ApproveRolloutResponse], error)
+	PauseRollout(context.Context, *connect.Request[v1.PauseRolloutRequest]) (*connect.Response[v1.PauseRolloutResponse], error)
+	ResumeRollout(context.Context, *connect.Request[v1.ResumeRolloutRequest]) (*connect.Response[v1.ResumeRolloutResponse], error)
+	AbortRollout(context.Context, *connect.Request[v1.AbortRolloutRequest]) (*connect.Response[v1.AbortRolloutResponse], error)
+	RetryRollout(context.Context, *connect.Request[v1.RetryRolloutRequest]) (*connect.Response[v1.RetryRolloutResponse], error)
+	RetryRolloutMachine(context.Context, *connect.Request[v1.RetryRolloutMachineRequest]) (*connect.Response[v1.RetryRolloutMachineResponse], error)
+	SkipRolloutMachine(context.Context, *connect.Request[v1.SkipRolloutMachineRequest]) (*connect.Response[v1.SkipRolloutMachineResponse], error)
 }
 
 // NewRolloutServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -206,6 +376,66 @@ func NewRolloutServiceHandler(svc RolloutServiceHandler, opts ...connect.Handler
 		connect.WithSchema(rolloutServiceMethods.ByName("DeleteRolloutPolicy")),
 		connect.WithHandlerOptions(opts...),
 	)
+	rolloutServiceGetRolloutHandler := connect.NewUnaryHandler(
+		RolloutServiceGetRolloutProcedure,
+		svc.GetRollout,
+		connect.WithSchema(rolloutServiceMethods.ByName("GetRollout")),
+		connect.WithHandlerOptions(opts...),
+	)
+	rolloutServiceListRolloutsHandler := connect.NewUnaryHandler(
+		RolloutServiceListRolloutsProcedure,
+		svc.ListRollouts,
+		connect.WithSchema(rolloutServiceMethods.ByName("ListRollouts")),
+		connect.WithHandlerOptions(opts...),
+	)
+	rolloutServiceWatchRolloutHandler := connect.NewServerStreamHandler(
+		RolloutServiceWatchRolloutProcedure,
+		svc.WatchRollout,
+		connect.WithSchema(rolloutServiceMethods.ByName("WatchRollout")),
+		connect.WithHandlerOptions(opts...),
+	)
+	rolloutServiceApproveRolloutHandler := connect.NewUnaryHandler(
+		RolloutServiceApproveRolloutProcedure,
+		svc.ApproveRollout,
+		connect.WithSchema(rolloutServiceMethods.ByName("ApproveRollout")),
+		connect.WithHandlerOptions(opts...),
+	)
+	rolloutServicePauseRolloutHandler := connect.NewUnaryHandler(
+		RolloutServicePauseRolloutProcedure,
+		svc.PauseRollout,
+		connect.WithSchema(rolloutServiceMethods.ByName("PauseRollout")),
+		connect.WithHandlerOptions(opts...),
+	)
+	rolloutServiceResumeRolloutHandler := connect.NewUnaryHandler(
+		RolloutServiceResumeRolloutProcedure,
+		svc.ResumeRollout,
+		connect.WithSchema(rolloutServiceMethods.ByName("ResumeRollout")),
+		connect.WithHandlerOptions(opts...),
+	)
+	rolloutServiceAbortRolloutHandler := connect.NewUnaryHandler(
+		RolloutServiceAbortRolloutProcedure,
+		svc.AbortRollout,
+		connect.WithSchema(rolloutServiceMethods.ByName("AbortRollout")),
+		connect.WithHandlerOptions(opts...),
+	)
+	rolloutServiceRetryRolloutHandler := connect.NewUnaryHandler(
+		RolloutServiceRetryRolloutProcedure,
+		svc.RetryRollout,
+		connect.WithSchema(rolloutServiceMethods.ByName("RetryRollout")),
+		connect.WithHandlerOptions(opts...),
+	)
+	rolloutServiceRetryRolloutMachineHandler := connect.NewUnaryHandler(
+		RolloutServiceRetryRolloutMachineProcedure,
+		svc.RetryRolloutMachine,
+		connect.WithSchema(rolloutServiceMethods.ByName("RetryRolloutMachine")),
+		connect.WithHandlerOptions(opts...),
+	)
+	rolloutServiceSkipRolloutMachineHandler := connect.NewUnaryHandler(
+		RolloutServiceSkipRolloutMachineProcedure,
+		svc.SkipRolloutMachine,
+		connect.WithSchema(rolloutServiceMethods.ByName("SkipRolloutMachine")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/sigils.v1.RolloutService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case RolloutServicePlanRolloutProcedure:
@@ -220,6 +450,26 @@ func NewRolloutServiceHandler(svc RolloutServiceHandler, opts ...connect.Handler
 			rolloutServiceUpdateRolloutPolicyHandler.ServeHTTP(w, r)
 		case RolloutServiceDeleteRolloutPolicyProcedure:
 			rolloutServiceDeleteRolloutPolicyHandler.ServeHTTP(w, r)
+		case RolloutServiceGetRolloutProcedure:
+			rolloutServiceGetRolloutHandler.ServeHTTP(w, r)
+		case RolloutServiceListRolloutsProcedure:
+			rolloutServiceListRolloutsHandler.ServeHTTP(w, r)
+		case RolloutServiceWatchRolloutProcedure:
+			rolloutServiceWatchRolloutHandler.ServeHTTP(w, r)
+		case RolloutServiceApproveRolloutProcedure:
+			rolloutServiceApproveRolloutHandler.ServeHTTP(w, r)
+		case RolloutServicePauseRolloutProcedure:
+			rolloutServicePauseRolloutHandler.ServeHTTP(w, r)
+		case RolloutServiceResumeRolloutProcedure:
+			rolloutServiceResumeRolloutHandler.ServeHTTP(w, r)
+		case RolloutServiceAbortRolloutProcedure:
+			rolloutServiceAbortRolloutHandler.ServeHTTP(w, r)
+		case RolloutServiceRetryRolloutProcedure:
+			rolloutServiceRetryRolloutHandler.ServeHTTP(w, r)
+		case RolloutServiceRetryRolloutMachineProcedure:
+			rolloutServiceRetryRolloutMachineHandler.ServeHTTP(w, r)
+		case RolloutServiceSkipRolloutMachineProcedure:
+			rolloutServiceSkipRolloutMachineHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -251,4 +501,44 @@ func (UnimplementedRolloutServiceHandler) UpdateRolloutPolicy(context.Context, *
 
 func (UnimplementedRolloutServiceHandler) DeleteRolloutPolicy(context.Context, *connect.Request[v1.DeleteRolloutPolicyRequest]) (*connect.Response[v1.DeleteRolloutPolicyResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.RolloutService.DeleteRolloutPolicy is not implemented"))
+}
+
+func (UnimplementedRolloutServiceHandler) GetRollout(context.Context, *connect.Request[v1.GetRolloutRequest]) (*connect.Response[v1.GetRolloutResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.RolloutService.GetRollout is not implemented"))
+}
+
+func (UnimplementedRolloutServiceHandler) ListRollouts(context.Context, *connect.Request[v1.ListRolloutsRequest]) (*connect.Response[v1.ListRolloutsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.RolloutService.ListRollouts is not implemented"))
+}
+
+func (UnimplementedRolloutServiceHandler) WatchRollout(context.Context, *connect.Request[v1.WatchRolloutRequest], *connect.ServerStream[v1.WatchRolloutResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.RolloutService.WatchRollout is not implemented"))
+}
+
+func (UnimplementedRolloutServiceHandler) ApproveRollout(context.Context, *connect.Request[v1.ApproveRolloutRequest]) (*connect.Response[v1.ApproveRolloutResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.RolloutService.ApproveRollout is not implemented"))
+}
+
+func (UnimplementedRolloutServiceHandler) PauseRollout(context.Context, *connect.Request[v1.PauseRolloutRequest]) (*connect.Response[v1.PauseRolloutResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.RolloutService.PauseRollout is not implemented"))
+}
+
+func (UnimplementedRolloutServiceHandler) ResumeRollout(context.Context, *connect.Request[v1.ResumeRolloutRequest]) (*connect.Response[v1.ResumeRolloutResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.RolloutService.ResumeRollout is not implemented"))
+}
+
+func (UnimplementedRolloutServiceHandler) AbortRollout(context.Context, *connect.Request[v1.AbortRolloutRequest]) (*connect.Response[v1.AbortRolloutResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.RolloutService.AbortRollout is not implemented"))
+}
+
+func (UnimplementedRolloutServiceHandler) RetryRollout(context.Context, *connect.Request[v1.RetryRolloutRequest]) (*connect.Response[v1.RetryRolloutResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.RolloutService.RetryRollout is not implemented"))
+}
+
+func (UnimplementedRolloutServiceHandler) RetryRolloutMachine(context.Context, *connect.Request[v1.RetryRolloutMachineRequest]) (*connect.Response[v1.RetryRolloutMachineResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.RolloutService.RetryRolloutMachine is not implemented"))
+}
+
+func (UnimplementedRolloutServiceHandler) SkipRolloutMachine(context.Context, *connect.Request[v1.SkipRolloutMachineRequest]) (*connect.Response[v1.SkipRolloutMachineResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sigils.v1.RolloutService.SkipRolloutMachine is not implemented"))
 }
