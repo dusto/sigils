@@ -42,6 +42,8 @@ type Metrics struct {
 	machineAttempts        *prometheus.CounterVec
 	extensionRejections    *prometheus.CounterVec
 	plannerDuration        prometheus.Histogram
+	probes                 *prometheus.CounterVec
+	probeDuration          prometheus.Histogram
 }
 
 // NewMetrics registers (or reuses) the rollout collectors on reg. A nil reg returns nil.
@@ -72,7 +74,35 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help:      "Rollout planner cost per plan (dry runs, controller re-plans, imperative upgrades).",
 			Buckets:   []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5},
 		})),
+		probes: versions.RegisterOrReuse(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "sigils",
+			Name:      "health_probes_total",
+			Help:      "Talos apid health probe outcomes.",
+		}, []string{"result"})),
+		probeDuration: versions.RegisterOrReuse(reg, prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: "sigils",
+			Name:      "health_probe_duration_seconds",
+			Help:      "Talos apid health probe latency.",
+			Buckets:   prometheus.DefBuckets,
+		})),
 	}
+}
+
+// Probe results reported in sigils_health_probes_total{result}.
+const (
+	ProbeOK       = "ok"
+	ProbeTimeout  = "timeout"
+	ProbeTLSError = "tls_error"
+	ProbeError    = "error"
+)
+
+// ObserveProbe records one health probe.
+func (m *Metrics) ObserveProbe(result string, d time.Duration) {
+	if m == nil {
+		return
+	}
+	m.probes.WithLabelValues(result).Inc()
+	m.probeDuration.Observe(d.Seconds())
 }
 
 // Extension-gate stages reported in sigils_extension_check_rejections_total{stage}.
